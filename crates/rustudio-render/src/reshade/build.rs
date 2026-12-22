@@ -442,6 +442,7 @@ pub fn chain(
     let info = gpu.adapter.get_info();
     let mut on: Vec<(Option<usize>, usize, String)> = Vec::new();
     let mut failed = HashSet::new();
+    let mut images = Vec::new();
     for id in config.files() {
         let file = config.library.file_name(id).to_owned();
         let mut options = options(&config.library, &config.preset, id, size);
@@ -477,7 +478,7 @@ pub fn chain(
                 on.push((config.preset.order(&t.name, &file), index, t.name.clone()));
             }
         }
-        add_textures(gpu, &mut c, config, id, &file, &effect);
+        add_textures(gpu, &mut c, id, &file, &effect, &mut images);
         let uniforms = effect.uniform_block();
         let uniform_layout =
             layout(&gpu.device, &[(0, UNIFORM)], wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE);
@@ -505,6 +506,20 @@ pub fn chain(
     if !check_memory(gpu, &mut c) {
         return c;
     }
+    for i in images {
+        if cancelled.load(Ordering::Relaxed) {
+            return c;
+        }
+        // (another effect may draw into a texture of that name)
+        if c.textures[i.texture].content != Content::Shared {
+            continue;
+        }
+        let made = load_image(config, &i).and_then(|pixels| scoped(&gpu.device, || upload(gpu, &c.textures[i.texture], &pixels)));
+        match made {
+            Ok(t) => c.textures[i.texture].shared = Some(t),
+            Err(e) => c.problem(&i.file, "", false, format!("the image '{}' is missing: {e}", i.source)),
+        }
+    }
     let mut modules: HashMap<(usize, Stage), Result<wgpu::ShaderModule, String>> = HashMap::new();
     for (_, effect, name) in on {
         if cancelled.load(Ordering::Relaxed) {
@@ -524,8 +539,19 @@ pub fn chain(
     c
 }
 
+/// An image to load once every effect has said how its texture is used and
+/// all of them fit.
+struct Image {
+    texture: usize,
+    id: FileId,
+    file: String,
+    source: String,
+    size: [u32; 2],
+    format: fx::Format,
+}
+
 /// Adds the textures an effect declares; ones of the same name are shared.
-fn add_textures(gpu: &Gpu, c: &mut Chain, config: &Config, id: FileId, file: &str, effect: &Effect) {
+fn add_textures(gpu: &Gpu, c: &mut Chain, id: FileId, file: &str, effect: &Effect, images: &mut Vec<Image>) {
     use wgpu::TextureUsages as U;
     let srgb: HashSet<&str> = effect.samplers.iter().filter(|s| s.srgb).map(|s| s.texture.as_str()).collect();
     for t in &effect.textures {
@@ -556,7 +582,7 @@ fn add_textures(gpu: &Gpu, c: &mut Chain, config: &Config, id: FileId, file: &st
             continue;
         }
         let is_3d = t.dim == Some(fx::Dim::D3);
-        let mut texture = ChainTexture {
+        let texture = ChainTexture {
             name: t.unique_name.clone(),
             content,
             size: wgpu::Extent3d { width: t.width, height: t.height, depth_or_array_layers: t.depth },
@@ -573,27 +599,29 @@ fn add_textures(gpu: &Gpu, c: &mut Chain, config: &Config, id: FileId, file: &st
                 c.problem(file, "", false, format!("nothing provides the texture {}: it is black", t.semantic));
             }
         } else if !source.is_empty() {
-            match load_image(config, id, source, t) {
-                Ok(pixels) => texture.shared = Some(upload(gpu, &texture, &pixels)),
-                Err(e) => c.problem(file, "", false, format!("the image '{source}' is missing: {e}")),
-            }
+            images.push(Image {
+                texture: c.textures.len(),
+                id,
+                file: file.to_owned(),
+                source: source.to_owned(),
+                size: [t.width, t.height],
+                format: t.format,
+            });
         }
         c.textures.push(texture);
     }
 }
 
 /// An image file in the size and format a texture is declared with.
-fn load_image(config: &Config, id: FileId, source: &str, t: &fx::Texture) -> Result<Vec<u8>, String> {
-    let file = config.library.resolve(id, source).ok_or("it is not in the effect folders")?;
+fn load_image(config: &Config, i: &Image) -> Result<Vec<u8>, String> {
+    let file = config.library.resolve(i.id, &i.source).ok_or("it is not in the effect folders")?;
     let image = rustudio_core::texture::decode(&config.library.read(file)?)?;
     let pixels = image::RgbaImage::from_raw(image.width, image.height, image.pixels).ok_or("it is damaged")?;
-    if u64::from(t.width) * u64::from(t.height) > 1 << 28 {
-        return Err("it is declared too large".into());
-    }
-    let pixels = if (pixels.width(), pixels.height()) == (t.width, t.height) {
+    let [width, height] = i.size;
+    let pixels = if (pixels.width(), pixels.height()) == (width, height) {
         pixels
     } else {
-        image::imageops::resize(&pixels, t.width, t.height, image::imageops::FilterType::Triangle)
+        image::imageops::resize(&pixels, width, height, image::imageops::FilterType::Triangle)
     };
     let channels = |n: usize| pixels.pixels().flat_map(|p| p.0.into_iter().take(n)).collect::<Vec<u8>>();
     // (8-bit images are read as linear light into float textures, as
@@ -603,7 +631,7 @@ fn load_image(config: &Config, id: FileId, source: &str, t: &fx::Texture) -> Res
         let color = |(i, v): (usize, u8)| if i == 3 { (f32::from(v) / 255.0).to_ne_bytes() } else { one(v) };
         pixels.pixels().flat_map(|p| p.0.into_iter().enumerate().take(n).flat_map(color)).collect::<Vec<u8>>()
     };
-    Ok(match t.format {
+    Ok(match i.format {
         fx::Format::R8 => channels(1),
         fx::Format::Rg8 => channels(2),
         fx::Format::Rgba8 => pixels.into_raw(),

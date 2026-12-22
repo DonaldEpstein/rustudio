@@ -391,6 +391,48 @@ fn images_load_from_the_folder() {
     check(&b.frame(&mut r, &mut None, SIZE), 0, |x, _| [if x < 32 { 0.0 } else { 200.0 }, 50.0, 25.0]);
 }
 
+/// An image is loaded after what the effects declare was checked, and for all
+/// the ways they use it.
+#[test]
+fn images_wait_for_every_effect_and_the_size_check() {
+    let Some(b) = bench() else { return };
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(1, 1, image::Rgba([188; 4]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let effect = |width: u32, sampler: &str| {
+        format!(
+            "#include \"Common.fxh\"
+            texture ITex < source = \"one.png\"; > {{ Width = {width}; Height = 1; }};
+            sampler I {{ Texture = ITex; {sampler} }};
+            PS(Show) {{ return tex2D(I, uv); }} SIMPLE(T, Show)"
+        )
+    };
+    let run = |a: String, c: String| {
+        let files = [("A.fx", a.into_bytes()), ("B.fx", c.into_bytes()), ("one.png", png.clone())];
+        let files = files.map(|(n, bytes)| (n.to_owned(), bytes)).to_vec();
+        let validation = b.rs.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut r = b.start(files_config(files, "Techniques=T@A.fx,T@B.fx"));
+        assert!(crate::gpu_caps::pop_error_scope(validation).is_none());
+        let shown = b.frame(&mut r, &mut None, SIZE);
+        (r.problems().iter().map(|p| p.to_string()).collect::<Vec<_>>(), shown)
+    };
+    // The second effect alone reads it as sRGB.
+    let (problems, shown) = run(effect(1, ""), effect(1, "SRGBTexture = true;"));
+    assert!(problems.is_empty(), "{problems:?}");
+    check(&shown, 1, |_, _| [128.0; 3]);
+    // No GPU takes a texture this wide.
+    let caught = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let count = caught.clone();
+    b.rs.device.on_uncaptured_error(std::sync::Arc::new(move |_| {
+        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }));
+    let (problems, shown) = run(effect(200_000, ""), effect(1, ""));
+    assert!(problems.iter().any(|p| p.contains("200000x1")), "{problems:?}");
+    assert_eq!(caught.load(std::sync::atomic::Ordering::Relaxed), 0, "an error outside a scope");
+    check(&shown, 0, rgb);
+}
+
 /// What can't run is left out and named; the rest and the frame are fine.
 #[test]
 fn a_bad_technique_does_not_take_the_frame_with_it() {

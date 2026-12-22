@@ -4242,6 +4242,7 @@ impl Editor {
                 self.flush_camera_state();
                 self.autosave.on_clean_exit();
                 self.disconnect_live_session();
+                self.game.close_effects();
                 crate::studio_settings::flush();
                 rustudio_core::rustudio_settings::flush();
                 #[cfg(target_arch = "wasm32")]
@@ -4270,6 +4271,7 @@ impl Editor {
         #[cfg(not(target_arch = "wasm32"))]
         self.flush_clip_scene();
         self.flush_camera_state();
+        self.game.close_effects();
         self.autosave.on_clean_exit();
         #[cfg(target_arch = "wasm32")]
         {

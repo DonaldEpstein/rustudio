@@ -474,6 +474,13 @@ impl Game {
         let _ = ctx;
     }
 
+    /// Before the process ends without dropping the game: what the effects
+    /// have to save is written, and the note that they were starting goes.
+    pub fn close_effects(&mut self) {
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+        drop(std::mem::take(&mut self.reshade));
+    }
+
     pub fn new(render_state: Option<egui_wgpu::RenderState>) -> Self {
         let mut gpu_name: Option<String> = None;
         let renderer = render_state.as_ref().map(|rs| {
