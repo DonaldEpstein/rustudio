@@ -10209,13 +10209,22 @@ impl Game {
         let waiting_for_avatar = false;
         for idx in 0..client_count {
             self.swap_client(idx);
-            let (due, reload_me) = self.play.as_ref().map_or((false, false), |s| {
+            let (due, loads) = self.play.as_ref().map_or((false, Vec::new()), |s| {
                 let due = s.respawn_at.is_some_and(|t| s.time >= t);
-                let reload_me = reload.contains(&s.player) || (client_count == 1 && !reload.is_empty());
-                (due, reload_me)
+                let loads: Vec<Ref> = reload.iter().copied().filter(|&p| client_count == 1 || p == s.player).collect();
+                (due, loads)
             });
-            if due || reload_me {
+            if due || !loads.is_empty() {
                 self.respawn();
+            }
+            if !loads.is_empty() {
+                // (what LoadCharacter waits for with immediate signals)
+                self.with_side(Side::Server, |rt, _, _| {
+                    for player in loads {
+                        rt.fire(player, "__rs_character_loaded", Vec::new());
+                    }
+                    rt.dispatch();
+                });
             }
             let initial_due = self.play.as_mut().is_some_and(|s| {
                 let Some(frames) = s.initial_spawn_frames.as_mut() else { return false };
