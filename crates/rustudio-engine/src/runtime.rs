@@ -123,8 +123,20 @@ pub enum RepOp {
     /// fired: the client's copy fires it too, before the property changes
     /// that follow it (REE tools/parity/expected/loopback/sound_replication.txt).
     Event(Ref, &'static str),
+    /// A server script's ParticleEmitter:Emit (its count) or :Clear (`None`).
+    /// Every client repeats it on its own copy, in the order the calls were
+    /// made [measured in Studio Play 2026-12-22].
+    Particles(Ref, Option<u32>),
     /// A streaming center registered by the server for one player.
     ReplicationFocus(Ref, Ref, bool),
+}
+
+/// ParticleEmitter:Emit (its count) or :Clear (`None`) on document `id`.
+fn particle_call(id: u64, r: Ref, call: Option<u32>) {
+    match call {
+        Some(n) => rustudio_render::effects::emit(id, r, n),
+        None => rustudio_render::effects::clear(id, r),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -329,6 +341,9 @@ pub struct PlayPeer {
     /// The Sound events (Played, Paused, Resumed, Stopped) replication fired
     /// on this replica, in order, for the guest (`RepOp::Event`).
     pub sound_events: Vec<(Ref, &'static str)>,
+    /// The server's Emit and Clear calls that reached this replica, in order,
+    /// to pass on to the guest (`RepOp::Particles`).
+    pub particles: Vec<(Ref, Option<u32>)>,
     /// Preserve the distinction between explicit property writes and
     /// batched solver motion across the filtered document journal.
     pub authored_poses: HashSet<Ref>,
@@ -2845,6 +2860,7 @@ impl World {
                     peer.attributes.entry(r).or_default().insert(key);
                 }
                 RepOp::Event(r, name) => peer.sound_events.push((r, name)),
+                RepOp::Particles(r, call) => peer.particles.push((r, call)),
                 _ => {}
             }
         }
@@ -16332,13 +16348,14 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         g.set(
             "__rs_particles",
             lua.create_function(|lua, (inst, n): (LInst, f64)| {
-                let Some(id) = world(lua)?.doc.as_ref().map(|d| d.id) else {
+                let mut w = world(lua)?;
+                let Some(id) = w.doc.as_ref().map(|d| d.id) else {
                     return Ok(());
                 };
-                if n < 0.0 {
-                    rustudio_render::effects::clear(id, inst.0);
-                } else {
-                    rustudio_render::effects::emit(id, inst.0, n.min(100_000.0) as u32);
+                let call = (n >= 0.0).then(|| n.min(100_000.0) as u32);
+                particle_call(id, inst.0, call);
+                if w.side == Side::Server {
+                    w.record(RepOp::Particles(inst.0, call));
                 }
                 Ok(())
             })?,
@@ -20838,6 +20855,14 @@ impl Runtime {
             if let (Ok(s), Ok(mut w)) = (lua.create_string("Name"), world(lua)) {
                 w.property_changed(r, "Name", Value::String(s));
             }
+        }
+    }
+
+    /// Repeats a server script's Emit or Clear on a guest's copy
+    /// (`RepOp::Particles`).
+    pub fn apply_particles(&self, r: Ref, call: Option<u32>) {
+        if let Some(id) = self.world_mut().and_then(|w| w.doc.as_ref().map(|d| d.id)) {
+            particle_call(id, r, call);
         }
     }
 

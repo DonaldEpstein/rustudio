@@ -1291,6 +1291,7 @@ impl Peer {
                 proxy.attributes.clear();
                 proxy.authored_poses.clear();
                 proxy.sound_events.clear();
+                proxy.particles.clear();
                 // (as on a single-frame join: what left before the snapshot is not in it)
                 let _ = s.map.take_departures();
                 self.join_stream = Some(ChunkedJoin::new(snapshot, player));
@@ -1376,8 +1377,10 @@ impl Peer {
             c
         };
         let events = std::mem::take(&mut proxy.sound_events);
+        let particles = std::mem::take(&mut proxy.particles);
         if self.joined {
             wire::insert_events(&mut changes, events);
+            changes.extend(particles.into_iter().map(|(r, call)| wire::Change::Particles(r, call)));
         }
         let departures = s.map.take_departures();
         if self.joined {
@@ -2187,8 +2190,10 @@ impl Guest {
             && !game.play.as_ref().is_some_and(|s| s.authority.server);
         let mut sound_events: Vec<(Ref, rustudio_engine::runtime::ext::SoundCmd)> = Vec::new();
         let mut sound_candidates: Vec<Ref> = delta.sound_candidates;
+        let mut particles: Vec<(Ref, Option<u32>)> = Vec::new();
         for op in &delta.ops {
             match op {
+                RepOp::Particles(r, call) => particles.push((*r, *call)),
                 RepOp::Event(r, "Played") => {
                     sound_events.push((*r, rustudio_engine::runtime::ext::SoundCmd::Play));
                 }
@@ -2291,6 +2296,11 @@ impl Guest {
                     w.character_writes.clear();
                 }
                 rt.settle_tool_arrivals();
+                for (r, call) in particles {
+                    if let Some(&c) = map.s2c.get(&r) {
+                        rt.apply_particles(c, call);
+                    }
+                }
             }
             let recv_now = Instant::now();
             if frame.host_time > self.last_host_sim_time && frame.host_time.is_finite() {
@@ -8116,6 +8126,60 @@ mod parallel_solo_parity_tests {
         );
     }
 
+
+    /// A server script's ParticleEmitter:Emit and :Clear reach the client in
+    /// the order they were called, even on an emitter made in the same frame
+    /// (an effect cloned in with a Script of its own that emits). They used to
+    /// stay on the server's document, which nobody draws. With StreamingEnabled
+    /// off, Studio Play shows every one of these (measured 2026-12-22).
+    #[test]
+    fn parallel_solo_server_particles_reach_the_client() {
+        let kb = PlayKeyboard::unfocused();
+        let mut pair = LocalSoloPair::new(|doc| {
+            let root = doc.dom.root_ref();
+            let ws = doc.find_child(root, "Workspace").unwrap();
+            doc.dom.get_by_ref_mut(ws).unwrap().properties.insert(ustr("StreamingEnabled"), Variant::Bool(false));
+            let effect = |name: &str| {
+                InstanceBuilder::new("Part")
+                    .with_name(name)
+                    .with_property("Anchored", true)
+                    .with_child(InstanceBuilder::new("ParticleEmitter").with_property("Enabled", false))
+            };
+            doc.dom.insert(ws, effect("Old"));
+            let rs = doc.find_child(root, "ReplicatedStorage").unwrap();
+            doc.dom.insert(
+                rs,
+                effect("Effect").with_child(
+                    InstanceBuilder::new("Script").with_property("Source", "script.Parent.ParticleEmitter:Emit(20)"),
+                ),
+            );
+        });
+        pair.wait_character();
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                local old = workspace.Old.ParticleEmitter
+                old:Emit(7) old:Clear() old:Emit(3)
+                game:GetService("ReplicatedStorage").Effect:Clone().Parent = workspace
+                "#
+            ),
+            None
+        );
+        for _ in 0..10 {
+            pair.step(&kb);
+        }
+        let doc = &pair.guest_game.doc;
+        let calls: Vec<(String, Option<u32>)> = rustudio_render::effects::waiting_calls(doc.id)
+            .into_iter()
+            .map(|(r, call)| {
+                let part = doc.dom.get_by_ref(r).unwrap().parent();
+                (doc.dom.get_by_ref(part).unwrap().name.clone(), call)
+            })
+            .collect();
+        let old = |call| ("Old".to_string(), call);
+        assert_eq!(calls, [old(Some(7)), old(None), old(Some(3)), ("Effect".to_string(), Some(20))]);
+    }
 
     /// A server script that swaps `Player.Character = newCharacter` (e.g.
     /// forcing an R6 rig right while the player spawns) must cross the Play

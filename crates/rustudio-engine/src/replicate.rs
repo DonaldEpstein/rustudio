@@ -3142,6 +3142,16 @@ fn apply_op(
             }
         }
         RepOp::Persistence(_, _, _) | RepOp::ReplicationFocus(_, _, _) => {}
+        RepOp::Particles(r, call) => {
+            // (a networked guest gets this from its replica,
+            // PlayPeer::particles. For a client in this process the viewport
+            // shows the server's own particles, `effects::FrameIn::server`.)
+            if let (Some(c), Some(mut w)) = (map.s2c.get(&r).copied(), client.world_mut()) {
+                if w.play_peer.is_some() && replicated_for_opts(server, r, map.for_player, !map.joined) {
+                    w.record(RepOp::Particles(c, call));
+                }
+            }
+        }
         RepOp::Event(r, name) => {
             if !replicated_for_opts(server, r, map.for_player, !map.joined) {
                 return;

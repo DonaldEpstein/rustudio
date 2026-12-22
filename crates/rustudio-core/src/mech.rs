@@ -769,6 +769,7 @@ pub const FX_SORT_BIAS: f32 = -0.1; // Studio 0.750 offsets effect sort depth to
 pub const FX_DT_MAX: f32 = 0.1; // simulation step cap per frame (s): a hitch doesn't fling particles
 pub const FX_FAST_FORWARD_DT: f32 = 0.01667; // s per frame in ParticleEmitter/Fire/Smoke/Sparkles:FastForward (Studio reads = 0.0166699998)
 pub const FX_FAST_FORWARD_MAX_FRAMES: u32 = 10_000; // safety guard on FastForward(numFrames)
+pub const FX_REQUESTS_MAX: usize = 4096; // scripts' Emit / Clear / FastForward calls kept until their document is next drawn (estimated guard)
 pub const FIRE_SIZE_MIN: f32 = 2.0; // Studio Fire::getSize / setSize
 pub const FIRE_SIZE_MAX: f32 = 30.0; // Studio Fire::getSize / setSize
 pub const FIRE_HEAT_MIN: f32 = -25.0; // Studio Fire::getHeat / setHeat
