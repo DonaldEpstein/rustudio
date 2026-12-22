@@ -675,13 +675,79 @@ fn raw_mouse_delta(ctx: &egui::Context) -> Option<Vec2> {
     })
 }
 
+fn env_cursor_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSTUDIO_CURSOR_LOG").is_some())
+}
+
+fn env_mesh_density_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSTUDIO_MESH_DENSITY_TRACE").is_some())
+}
+
+fn env_union_density_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSTUDIO_UNION_DENSITY_TRACE").is_some())
+}
+
+fn env_grass_job_length() -> Option<f32> {
+    static VAL: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        std::env::var("RUSTUDIO_GRASS_JOB_LENGTH")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+    })
+}
+
+fn env_grass_job_density() -> f32 {
+    static VAL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        std::env::var("RUSTUDIO_GRASS_JOB_DENSITY")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0)
+    })
+}
+
+fn env_grass_sync() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSTUDIO_GRASS_SYNC").is_some())
+}
+
+fn env_no_env_probe() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSTUDIO_NO_ENV_PROBE").is_some())
+}
+
+fn env_no_fx() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSTUDIO_NO_FX").is_some())
+}
+
+fn env_capture_water_time() -> Option<f32> {
+    static VAL: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        std::env::var("RUSTUDIO_CAPTURE_WATER_TIME")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+    })
+}
+
+fn env_no_gui() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSTUDIO_NO_GUI").is_some())
+}
+
 impl Game {
     fn cursor_cmd(&mut self, ctx: &egui::Context, cmd: egui::ViewportCommand, label: &str) {
         self.cursor_log.push(label.to_string());
         if self.cursor_log.len() > 64 {
             self.cursor_log.remove(0);
         }
-        if std::env::var_os("RUSTUDIO_CURSOR_LOG").is_some() {
+        if env_cursor_log() {
             eprintln!("[cursor] {label} {cmd:?}");
         }
         #[cfg(target_os = "android")]
@@ -1580,7 +1646,9 @@ impl Game {
     /// `sync_draws` for one scene: the world's, or (`layered`) the parts
     /// in ViewportFrames, each in its frame's renderer layer.
     fn sync_draws_of(&mut self, layered: bool, live_redo: &[Ref]) {
-        use rustudio_core::assets::{clothing_role, composite_over, template_box, ClothingLayer, Composed, Composite};
+        use rustudio_core::assets::{
+            atlas_template_box, classic_part_atlas, clothing_role, part_atlas_slot, ClothingLayer, Composed, Composite,
+        };
         use rustudio_render::render::{PartDraw, TexMode};
         let mut changes = self.scene.take_changes();
         changes.changed.extend(live_redo.iter().copied().filter(|r| self.scene.get(*r).is_some()));
@@ -1615,8 +1683,9 @@ impl Game {
             self.lighting.lightgrid_dirty = true;
         }
         // (a material layer put off by the renderer's per-frame budget: the
-        // parts waiting on it try again)
-        let regen = regen || self.renderer.as_mut().is_some_and(|r| r.take_material_deferred());
+        // parts waiting on it try again; tracked per DrawCache so ViewportFrame
+        // draw sync never clears a deferral recorded by the main scene)
+        let regen = regen || self.draw_cache.material_deferred;
         if !changes.full
             && changes.changed.is_empty()
             && changes.removed.is_empty()
@@ -1652,6 +1721,8 @@ impl Game {
         let (Some(renderer), Some(rs)) = (renderer.as_mut(), render_state.as_ref()) else {
             return;
         };
+        draw_cache.material_deferred = false;
+        let _ = renderer.take_material_deferred();
         let (device, queue) = (rs.device.clone(), rs.queue.clone());
         let dir = doc_dir.as_deref();
         let use2022 = scene::use_2022_materials(&self.doc);
@@ -2263,18 +2334,20 @@ impl Game {
             // re-projected onto the template (assets::body_template_uvs):
             // its own UVs are for Roblox's composited clothing atlas.
             let has_mesh = sp.mesh_asset.is_some() && d.custom_mesh.is_some();
-            if let Some((name, shirt, pants)) = &sp.clothing {
+            if let Some(cloth) = &sp.clothing {
+                let (name, shirt, pants) = (&cloth.part, &cloth.shirt, &cloth.pants);
+                let (shirt_color, pants_color) = (cloth.shirt_color, cloth.pants_color);
                 if let Some(role) = clothing_role(name) {
                     let _sc = rustudio_core::bench::scope("sd_clothing");
-                    let box_mesh = *clothing_meshes.entry(name.clone()).or_insert_with(|| {
-                        let (p, n, u) = template_box(&role);
+                    let box_mesh = *clothing_meshes.entry(format!("atlas-box|{name}")).or_insert_with(|| {
+                        let (p, n, u) = atlas_template_box(&role);
                         renderer.add_mesh(&device, &p, &n, &u)
                     });
                     let mut mesh = (!has_mesh).then_some(box_mesh);
                     // R15 body MeshParts: their own UVs into their cell of
                     // the composited atlas (assets::r15_composite) when
                     // Studio's composit meshes are available; otherwise fall
-                    // back to box-projected classic template UVs so R15
+                    // back to the padded 512×512 six-face atlas so R15
                     // clothing still renders without a Studio install.
                     let r15 = sp.r15_look.filter(|_| has_mesh && rustudio_core::assets::has_r15_composit_meshes());
                     // (made on the asset workers: `waiting` until uploaded,
@@ -2289,14 +2362,14 @@ impl Game {
                         }, &mut |p, n, uv| renderer.add_mesh(&device, p, n, uv));
                         mesh = made.map(|m| m.unwrap_or(box_mesh));
                     } else if let (true, Some(asset)) = (has_mesh, &sp.mesh_asset) {
-                        let key = format!("body-clothing|{name}|{}", asset.id);
+                        let key = format!("body-clothing-atlas|{name}|{}", asset.id);
                         let part = name.clone();
                         let made = meshes.derived(&key, &asset.id, dir, assets, move |bytes| {
                             let (p, n, _) = rustudio_core::assets::mesh_for_upload(bytes)?;
-                            let uv = rustudio_core::assets::body_template_uvs(&part, &p)?;
+                            let uv = rustudio_core::assets::body_atlas_template_uvs(&part, &p)?;
                             Some((p, n, uv))
                         }, &mut |p, n, uv| renderer.add_mesh(&device, p, n, uv));
-                        // Unreadable mesh: the template box.
+                        // Unreadable mesh: the padded template box.
                         mesh = made.map(|m| m.unwrap_or(box_mesh));
                     }
                     let mut img = |id: &Option<String>| {
@@ -2338,30 +2411,66 @@ impl Game {
                             &mut upload,
                         ))
                     });
-                    let tex = if r15.is_some() { r15_tex } else { match role.layer {
-                        ClothingLayer::Shirt => s.as_ref().map(|t| Composed::Ready(t.index)),
-                        ClothingLayer::Pants => p.as_ref().map(|t| Composed::Ready(t.index)),
-                        ClothingLayer::Torso if !settled => None,
-                        ClothingLayer::Torso => {
-                            let key = format!("torso|{shirt:?}|{pants:?}");
-                            Some(match textures.composite_index(&key) {
-                                Some(i) => Composed::Ready(i),
-                                None => {
-                                    let spx = s.and(shirt.as_ref()).and_then(|id| textures.pixel_source(id, dir, assets));
-                                    let ppx = p.and(pants.as_ref()).and_then(|id| textures.pixel_source(id, dir, assets));
-                                    textures.composite(
-                                        &key,
-                                        &inputs,
-                                        move || {
-                                            let (s, p) = (spx.and_then(|x| x.get()), ppx.and_then(|x| x.get()));
-                                            composite_over(p.as_deref(), s.as_deref()).map(Composite::new)
-                                        },
-                                        &mut upload,
-                                    )
+                    let tex = if r15.is_some() { r15_tex } else if !settled { None } else {
+                        let slot = part_atlas_slot(name).unwrap_or("torso");
+                        match role.layer {
+                            ClothingLayer::Shirt => s.as_ref().and(shirt.as_ref()).map(|sid| {
+                                let key = format!("part-atlas|{slot}|{sid}|{shirt_color:?}");
+                                match textures.composite_index(&key) {
+                                    Some(i) => Composed::Ready(i),
+                                    None => {
+                                        let spx = textures.pixel_source(sid, dir, assets);
+                                        textures.composite(
+                                            &key,
+                                            &[sid.as_str()],
+                                            move || {
+                                                let s = spx.and_then(|x| x.get());
+                                                classic_part_atlas(&role, None, [255; 3], s.as_deref(), shirt_color).map(Composite::new)
+                                            },
+                                            &mut upload,
+                                        )
+                                    }
                                 }
-                            })
+                            }),
+                            ClothingLayer::Pants => p.as_ref().and(pants.as_ref()).map(|pid| {
+                                let key = format!("part-atlas|{slot}|{pid}|{pants_color:?}");
+                                match textures.composite_index(&key) {
+                                    Some(i) => Composed::Ready(i),
+                                    None => {
+                                        let ppx = textures.pixel_source(pid, dir, assets);
+                                        textures.composite(
+                                            &key,
+                                            &[pid.as_str()],
+                                            move || {
+                                                let p = ppx.and_then(|x| x.get());
+                                                classic_part_atlas(&role, p.as_deref(), pants_color, None, [255; 3]).map(Composite::new)
+                                            },
+                                            &mut upload,
+                                        )
+                                    }
+                                }
+                            }),
+                            ClothingLayer::Torso => {
+                                let key = format!("part-atlas|{slot}|{shirt:?}|{shirt_color:?}|{pants:?}|{pants_color:?}");
+                                Some(match textures.composite_index(&key) {
+                                    Some(i) => Composed::Ready(i),
+                                    None => {
+                                        let spx = s.and(shirt.as_ref()).and_then(|id| textures.pixel_source(id, dir, assets));
+                                        let ppx = p.and(pants.as_ref()).and_then(|id| textures.pixel_source(id, dir, assets));
+                                        textures.composite(
+                                            &key,
+                                            &inputs,
+                                            move || {
+                                                let (s, p) = (spx.and_then(|x| x.get()), ppx.and_then(|x| x.get()));
+                                                classic_part_atlas(&role, p.as_deref(), pants_color, s.as_deref(), shirt_color).map(Composite::new)
+                                            },
+                                            &mut upload,
+                                        )
+                                    }
+                                })
+                            }
                         }
-                    } };
+                    };
                     let tex = tex.and_then(|t| {
                         waiting |= t.pending();
                         t.index()
@@ -2582,7 +2691,14 @@ impl Game {
                 if let Some((source, tris)) = tris {
                     let is_ball = is_shape && sp.draw.mesh == rustudio_render::render::MeshKind::Ball;
                     let is_cyl = is_shape && sp.draw.mesh == rustudio_render::render::MeshKind::Cylinder;
-                    let key = format!("decal-projection3|{}|{}", source, dec.face);
+                    // `CylinderMesh` and fallback `Head` SpecialMeshes rotate the X-axis
+                    // cylinder +90° around Z (`scene::vertical`) onto the part's Y axis.
+                    let is_vertical_cyl = is_cyl && sp.draw_rot.x_axis.y.abs() > 0.5;
+                    let key = if is_vertical_cyl {
+                        format!("decal-projection3|{}|{}|v", source, dec.face)
+                    } else {
+                        format!("decal-projection3|{}|{}", source, dec.face)
+                    };
                     let index = *clothing_meshes.entry(key).or_insert_with(|| {
                         let mut positions = Vec::new();
                         let mut normals = Vec::new();
@@ -2614,6 +2730,58 @@ impl Game {
                                         positions.push(p);
                                         normals.push(n);
                                         uvs.push(uv);
+                                    }
+                                }
+                            }
+                        } else if is_vertical_cyl {
+                            // Part-space vertical cylinder mapped back into mesh space (Rz(-90°): (x,y,z) -> (y,-x,z)).
+                            let to_mesh = |v: Vec3| Vec3::new(v.y, -v.x, v.z);
+                            if dec.face == 1 || dec.face == 4 {
+                                const SEGS: usize = 32;
+                                let sy = if dec.face == 1 { 1.0_f32 } else { -1.0_f32 };
+                                let n = to_mesh(Vec3::new(0.0, sy, 0.0));
+                                let center_p = Vec3::new(0.0, sy * 0.501, 0.0);
+                                let c_uv = rustudio_render::scene::decal_face_uv(dec.face, center_p);
+                                for i in 0..SEGS {
+                                    let a0 = (i as f32 / SEGS as f32) * std::f32::consts::TAU;
+                                    let a1 = ((i + 1) as f32 / SEGS as f32) * std::f32::consts::TAU;
+                                    let p0 = Vec3::new(0.5 * a0.cos(), sy * 0.501, 0.5 * a0.sin());
+                                    let p1 = Vec3::new(0.5 * a1.cos(), sy * 0.501, 0.5 * a1.sin());
+                                    let tri = if sy > 0.0 { [center_p, p1, p0] } else { [center_p, p0, p1] };
+                                    for p in tri {
+                                        positions.push(to_mesh(p));
+                                        normals.push(n);
+                                        uvs.push(if p == center_p { c_uv } else { rustudio_render::scene::decal_face_uv(dec.face, p) });
+                                    }
+                                }
+                            } else {
+                                const N: usize = 12;
+                                let cube_pt = |u: f32, v: f32| match dec.face {
+                                    0 => Vec3::new(0.5, 0.5 - v, 0.5 - u),
+                                    2 => Vec3::new(u - 0.5, 0.5 - v, 0.5),
+                                    3 => Vec3::new(-0.5, 0.5 - v, u - 0.5),
+                                    _ => Vec3::new(0.5 - u, 0.5 - v, -0.5),
+                                };
+                                let sample = |iu: usize, iv: usize| {
+                                    let u = iu as f32 / N as f32;
+                                    let v = iv as f32 / N as f32;
+                                    let c = cube_pt(u, v);
+                                    let radial = glam::Vec2::new(c.x, c.z).normalize();
+                                    let p = to_mesh(Vec3::new(radial.x * 0.502, c.y, radial.y * 0.502));
+                                    let n = to_mesh(Vec3::new(radial.x, 0.0, radial.y));
+                                    (p, n, glam::Vec2::new(u, v))
+                                };
+                                for iv in 0..N {
+                                    for iu in 0..N {
+                                        let p00 = sample(iu, iv);
+                                        let p10 = sample(iu + 1, iv);
+                                        let p01 = sample(iu, iv + 1);
+                                        let p11 = sample(iu + 1, iv + 1);
+                                        for (p, n, uv) in [p00, p01, p11, p00, p11, p10] {
+                                            positions.push(p);
+                                            normals.push(n);
+                                            uvs.push(uv);
+                                        }
                                     }
                                 }
                             }
@@ -2700,7 +2868,11 @@ impl Game {
                         }
                         renderer.add_mesh(&device, &positions, &normals, &uvs)
                     });
-                    let s = sp.decal_size;
+                    let s = if is_vertical_cyl {
+                        Vec3::new(sp.decal_size.y, sp.decal_size.x, sp.decal_size.z)
+                    } else {
+                        sp.decal_size
+                    };
                     let (w, h) = match axis {
                         0 => (s.z, s.y),
                         1 => (s.x, s.z),
@@ -3128,13 +3300,13 @@ impl Game {
                             };
                             // Negative w selects shared mesh stud-space projection in the vertex shader.
                             d.uvt = [k, k, 0.0, if union_authored { -3.0 } else if meshpart_projection { -2.0 } else if union_projection { -1.0 } else { 0.0 }];
-                            if meshpart_projection && std::env::var_os("RUSTUDIO_MESH_DENSITY_TRACE").is_some() {
+                            if meshpart_projection && env_mesh_density_trace() {
                                 static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
                                 if SEEN.get_or_init(Default::default).lock().unwrap().insert(format!("{:?}", sp.r)) {
                                     eprintln!("MESHPART_DENSITY {:?} drawn_extent={:?} MeshSize={:?} InitialSize={:?} uv=stud-projection repeats_per_stud={} map_width={} texels_per_stud={}", sp.r, d.size, self.doc.prop(sp.r,"MeshSize"), self.doc.prop(sp.r,"InitialSize"), k, rustudio_render::matpack::LAYER_SIZE, k * rustudio_render::matpack::LAYER_SIZE as f32);
                                 }
                             }
-                            if union_projection && std::env::var_os("RUSTUDIO_UNION_DENSITY_TRACE").is_some() {
+                            if union_projection && env_union_density_trace() {
                                 static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
                                 let key = format!("{:?}:{:?}", sp.r, d.size);
                                 if SEEN.get_or_init(Default::default).lock().unwrap().insert(key) {
@@ -3200,6 +3372,9 @@ impl Game {
             all.push(d);
             all.extend(extra);
             renderer.set_item(r, all);
+        }
+        if renderer.take_material_deferred() {
+            draw_cache.material_deferred = true;
         }
         for r in refresh_skin_deps {
             scene.refresh_skin_deps(&self.doc, r);
@@ -3350,6 +3525,7 @@ impl Game {
             self.terrain_grid_sig = None;
             self.terrain_water_look = None;
             self.terrain_tris = 0;
+            self.terrain_rev = self.terrain_rev.wrapping_add(1);
             return;
         };
         self.terrain_grid_sig = grid_sig;
@@ -3412,23 +3588,37 @@ impl Game {
                         renderer.set_terrain_grass(&device, k, &[]);
                     }
                 }
+                let cleared_ds = renderer.terrain_stream.distant_solid.apply_chunks(&dirty_s, has_solid, !streamed);
+                for t in cleared_ds {
+                    renderer.set_terrain_distant_chunk(&device, t, &[]);
+                }
                 let water = &mut renderer.terrain_stream.water;
                 let has_water = |k| voxels.has_water_near(k);
                 let cleared = if streamed { water.apply_stale(&dirty_w, has_water) } else { water.apply_dirty(&dirty_w, has_water) };
                 for k in cleared {
                     renderer.set_terrain_water_chunk(&device, k, None);
                 }
+                let cleared_dw = renderer.terrain_stream.distant_water.apply_chunks(&dirty_w, has_water, !streamed);
+                for t in cleared_dw {
+                    renderer.set_terrain_distant_water_chunk(&device, t, None);
+                }
                 !dirty_s.is_empty() || !dirty_w.is_empty()
             }
             None => {
                 let solid_cands = voxels.solid_surface_chunks();
                 let water_cands = voxels.water_surface_chunks();
+                for t in renderer.terrain_stream.distant_solid.reset_all(&solid_cands) {
+                    renderer.set_terrain_distant_chunk(&device, t, &[]);
+                }
                 for k in renderer.terrain_stream.solid.reset_all(solid_cands) {
                     renderer.set_terrain_chunk(&device, k, &[]);
                     self.terrain_grass_chunks.remove(&k);
                     if self.terrain_grass_built.remove(&k) {
                         renderer.set_terrain_grass(&device, k, &[]);
                     }
+                }
+                for t in renderer.terrain_stream.distant_water.reset_all(&water_cands) {
+                    renderer.set_terrain_distant_water_chunk(&device, t, None);
                 }
                 for k in renderer.terrain_stream.water.reset_all(water_cands) {
                     renderer.set_terrain_water_chunk(&device, k, None);
@@ -3448,6 +3638,7 @@ impl Game {
         if !same || any_dirty {
             self.lighting.lightgrid_dirty = true;
             self.lighting.lightgrid_terrain = None;
+            self.terrain_rev = self.terrain_rev.wrapping_add(1);
         }
         self.terrain_drawn = Some((self.doc.id, terrain, voxels));
     }
@@ -3471,6 +3662,7 @@ impl Game {
         let cube = |m: u8| rustudio_core::terrain_mat::material(m, use2022).is_some_and(|t| t.cube);
 
         let mut solid_more = false;
+        let mut solid_touched: Vec<[i32; 3]> = Vec::new();
         for _ in 0..if sync_all { 64 } else { 1 } {
             let plan = renderer.terrain_stream.solid.plan_step(cam, sync_all);
             for k in plan.evict {
@@ -3479,6 +3671,7 @@ impl Game {
                 if self.terrain_grass_built.remove(&k) {
                     renderer.set_terrain_grass(&device, k, &[]);
                 }
+                solid_touched.push(k);
             }
             if !plan.build.is_empty() {
                 let _p = rustudio_core::bench::scope("terrain_stream_solid");
@@ -3494,6 +3687,7 @@ impl Game {
                         if self.terrain_grass_built.remove(key) {
                             renderer.set_terrain_grass(&device, *key, &[]);
                         }
+                        let was_res = renderer.terrain_stream.solid.is_resident(key);
                         let bytes = renderer.set_terrain_chunk_counted(&device, *key, &verts);
                         for ev in renderer.terrain_stream.solid.record_upload(cam, *key, bytes) {
                             renderer.set_terrain_chunk(&device, ev, &[]);
@@ -3501,6 +3695,10 @@ impl Game {
                             if self.terrain_grass_built.remove(&ev) {
                                 renderer.set_terrain_grass(&device, ev, &[]);
                             }
+                            solid_touched.push(ev);
+                        }
+                        if was_res != renderer.terrain_stream.solid.is_resident(key) {
+                            solid_touched.push(*key);
                         }
                     }
                 }
@@ -3510,12 +3708,45 @@ impl Game {
                 break;
             }
         }
+        renderer.terrain_stream.distant_solid.mark_boundary_changed(&solid_touched);
+        let distant_solid_more = {
+            let (dplan, coarse_shift) = {
+                let ts = &mut renderer.terrain_stream;
+                (
+                    ts.distant_solid.plan_step(cam, &ts.solid, sync_all),
+                    ts.distant_solid.coarse_solid_shift(&ts.solid),
+                )
+            };
+            for t in dplan.drop {
+                renderer.set_terrain_distant_chunk(&device, t, &[]);
+            }
+            if !dplan.build.is_empty() {
+                let _p = rustudio_core::bench::scope("terrain_distant_solid");
+                let tile_keys: Vec<[i32; 3]> = dplan.build.iter().map(|(t, _)| *t).collect();
+                let chunk_lists: Vec<Vec<[i32; 3]>> = dplan.build.into_iter().map(|(_, ks)| ks).collect();
+                let made = rustudio_core::terrain::distant_solid_tiles_many(
+                    voxels,
+                    &chunk_lists,
+                    &cube,
+                    coarse_shift,
+                );
+                for (tile, verts) in tile_keys.into_iter().zip(made) {
+                    let bytes = renderer.set_terrain_distant_chunk(&device, tile, &verts);
+                    for ev in renderer.terrain_stream.distant_solid.record_upload(cam, tile, bytes) {
+                        renderer.set_terrain_distant_chunk(&device, ev, &[]);
+                    }
+                }
+            }
+            dplan.has_more || renderer.terrain_stream.distant_solid.has_pending()
+        };
 
         let mut water_more = false;
+        let mut water_touched: Vec<[i32; 3]> = Vec::new();
         for _ in 0..if sync_all { 64 } else { 1 } {
             let plan = renderer.terrain_stream.water.plan_step(cam, sync_all);
             for k in plan.evict {
                 renderer.set_terrain_water_chunk(&device, k, None);
+                water_touched.push(k);
             }
             if !plan.build.is_empty() {
                 let _p = rustudio_core::bench::scope("terrain_stream_water");
@@ -3523,9 +3754,14 @@ impl Game {
                 for batch in plan.build.chunks(batch_size) {
                     let made = rustudio_core::terrain::chunk_water_meshes_many(voxels, batch);
                     for (key, mesh) in batch.iter().zip(made) {
+                        let was_res = renderer.terrain_stream.water.is_resident(key);
                         let bytes = renderer.set_terrain_water_chunk(&device, *key, mesh.as_ref());
                         for ev in renderer.terrain_stream.water.record_upload(cam, *key, bytes) {
                             renderer.set_terrain_water_chunk(&device, ev, None);
+                            water_touched.push(ev);
+                        }
+                        if was_res != renderer.terrain_stream.water.is_resident(key) {
+                            water_touched.push(*key);
                         }
                     }
                 }
@@ -3535,9 +3771,32 @@ impl Game {
                 break;
             }
         }
+        renderer.terrain_stream.distant_water.mark_boundary_changed(&water_touched);
+        let distant_water_more = {
+            let dplan = {
+                let ts = &mut renderer.terrain_stream;
+                ts.distant_water.plan_step(cam, &ts.water, sync_all)
+            };
+            for t in dplan.drop {
+                renderer.set_terrain_distant_water_chunk(&device, t, None);
+            }
+            if !dplan.build.is_empty() {
+                let _p = rustudio_core::bench::scope("terrain_distant_water");
+                let tile_keys: Vec<[i32; 3]> = dplan.build.iter().map(|(t, _)| *t).collect();
+                let chunk_lists: Vec<Vec<[i32; 3]>> = dplan.build.into_iter().map(|(_, ks)| ks).collect();
+                let made = rustudio_core::terrain::distant_water_tiles_many(voxels, &chunk_lists);
+                for (tile, mesh) in tile_keys.into_iter().zip(made) {
+                    let bytes = renderer.set_terrain_distant_water_chunk(&device, tile, mesh.as_ref());
+                    for ev in renderer.terrain_stream.distant_water.record_upload(cam, tile, bytes) {
+                        renderer.set_terrain_distant_water_chunk(&device, ev, None);
+                    }
+                }
+            }
+            dplan.has_more || renderer.terrain_stream.distant_water.has_pending()
+        };
 
         self.terrain_tris = renderer.terrain_triangles();
-        solid_more || water_more
+        solid_more || water_more || distant_solid_more || distant_water_more
     }
 
     /// Terrain.Decoration grass on the Grass-topped chunks near the camera:
@@ -3561,10 +3820,8 @@ impl Game {
         };
         // Explicit generation-job diagnostics, matching the native injected
         // job boundary. These do not imply a public Terrain property route.
-        let length = std::env::var("RUSTUDIO_GRASS_JOB_LENGTH").ok()
-            .and_then(|s| s.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(length);
-        let density = std::env::var("RUSTUDIO_GRASS_JOB_DENSITY").ok()
-            .and_then(|s| s.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0);
+        let length = env_grass_job_length().unwrap_or(length);
+        let density = env_grass_job_density();
         let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref())
         else {
             return false;
@@ -3581,39 +3838,45 @@ impl Game {
                 return false;
             }
         }
+        if self.terrain_grass_chunks.is_empty() && self.terrain_grass_built.is_empty() {
+            return false;
+        }
         let chunk = rustudio_core::terrain::VOXEL * 32.0;
-        let dist_to = |k: &[i32; 3]| {
+        let cam_pos = self.cam.pos;
+        let dist_sq_to = |k: &[i32; 3]| {
             let lo = Vec3::new(k[0] as f32, k[1] as f32, k[2] as f32) * chunk;
-            (self.cam.pos - self.cam.pos.clamp(lo, lo + Vec3::splat(chunk))).length()
+            (cam_pos - cam_pos.clamp(lo, lo + Vec3::splat(chunk))).length_squared()
         };
-        let far: Vec<[i32; 3]> = self
-            .terrain_grass_built
-            .iter()
-            .filter(|k| dist_to(k) > mech::GRASS_EVICTION_RADIUS * radius_scale)
-            .copied()
-            .collect();
+        let evict_r = mech::GRASS_EVICTION_RADIUS * radius_scale;
+        let evict_r_sq = evict_r * evict_r;
+        let mut far = Vec::new();
+        for k in &self.terrain_grass_built {
+            if dist_sq_to(k) > evict_r_sq {
+                far.push(*k);
+            }
+        }
         for k in far {
             self.terrain_grass_built.remove(&k);
             renderer.set_terrain_grass(&device, k, &[]);
         }
         let max_r = mech::GRASS_RADIUS * radius_scale;
-        let mut pending: Vec<(f32, [i32; 3])> = self
-            .terrain_grass_chunks
-            .iter()
-            .filter_map(|k| {
-                if self.terrain_grass_built.contains(k) {
-                    return None;
-                }
-                let d = dist_to(k);
-                (d <= max_r).then_some((d, *k))
-            })
-            .collect();
+        let max_r_sq = max_r * max_r;
+        let mut pending = Vec::new();
+        for k in &self.terrain_grass_chunks {
+            if self.terrain_grass_built.contains(k) {
+                continue;
+            }
+            let d_sq = dist_sq_to(k);
+            if d_sq <= max_r_sq {
+                pending.push((d_sq, *k));
+            }
+        }
         if pending.is_empty() {
             return false;
         }
         // Build nearest chunks first so foreground grass appears immediately.
         pending.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let sync_all = self.fixed_dt.is_some() || std::env::var_os("RUSTUDIO_GRASS_SYNC").is_some();
+        let sync_all = self.fixed_dt.is_some() || env_grass_sync();
         let budget = if sync_all { pending.len() } else { 2 };
         let remaining = pending.len() > budget;
         // (made on several threads: one chunk takes ~18 ms on one core)
@@ -3629,13 +3892,13 @@ impl Game {
     /// The terrain shader's per-material parameters (textures, tiling,
     /// blending, MaterialColors recolour): rebuilt after a terrain change and
     /// while texture packs are still arriving.
-    fn sync_terrain_params(&mut self) {
+    fn sync_terrain_params(&mut self) -> bool {
         let generation = rustudio_core::terrain_mat::palette_generation(&self.doc, rustudio_render::matpack::generation());
         if !self.terrain_params_dirty && generation == self.terrain_params_gen {
-            return;
+            return false;
         }
         let Some((_, terrain, _)) = self.terrain_drawn.as_ref() else {
-            return;
+            return false;
         };
         let terrain = *terrain;
         let colors = self
@@ -3646,8 +3909,9 @@ impl Game {
         let use2022 = scene::use_2022_materials(&self.doc);
         let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref())
         else {
-            return;
+            return false;
         };
+        let _ = renderer.take_material_deferred();
         let (device, queue) = (rs.device.clone(), rs.queue.clone());
         let mut params = vec![[0.0f32; 4]; rustudio_render::render::TERRAIN_PALETTE * 4];
         let mut waiting = false;
@@ -3718,6 +3982,7 @@ impl Game {
         renderer.set_terrain_params(&queue, &params);
         self.terrain_params_dirty = waiting;
         self.terrain_params_gen = generation;
+        renderer.take_material_deferred()
     }
 
     /// The coarse terrain levels' changed chunks, meshed (`Game::terrain_lod`).
@@ -3764,9 +4029,13 @@ impl Game {
         }
         let terrain_more = self.sync_terrain_stream();
         self.sync_terrain_lod();
-        self.sync_terrain_params();
+        let terrain_mat_more = self.sync_terrain_params();
         let grass_more = self.sync_terrain_grass();
-        if terrain_more || grass_more {
+        let draw_more = self.draw_cache.material_deferred
+            || self.vf_draw_cache.material_deferred
+            || !self.draw_cache.deferred_set.is_empty()
+            || !self.vf_draw_cache.deferred_set.is_empty();
+        if terrain_more || terrain_mat_more || grass_more || draw_more {
             ctx.request_repaint();
         }
         // Decoration sways in Edit mode too, even when input is idle.
@@ -3982,10 +4251,10 @@ impl Game {
             && !cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
             && quality.is_none_or(|p| p.detail() >= 2.0)
             && globals.env_spec[2] > 0.5
-            && std::env::var_os("RUSTUDIO_NO_ENV_PROBE").is_none())
+            && !env_no_env_probe())
         .then(|| {
             let _p = rustudio_core::bench::scope("env_probe");
-            let revision = self.renderer.as_ref().map_or(0, |r| r.static_gen());
+            let revision = self.renderer.as_mut().map_or(0, |r| r.probe_revision(self.cam.pos));
             let now = rustudio_core::sim_clock::since(started).as_secs_f64();
             let dt = ctx.input(|i| i.unstable_dt);
             let (doc, scene) = (&self.doc, &self.scene);
@@ -3996,7 +4265,7 @@ impl Game {
             self.maybe_begin_pixel_inspect(rect, rrect, size, &lights, &[]);
         }
         // (RUSTUDIO_NO_FX leaves them out, to measure their cost.)
-        if self.renderer.is_some() && std::env::var_os("RUSTUDIO_NO_FX").is_none() {
+        if self.renderer.is_some() && !env_no_fx() {
             let fx_dt = std::mem::take(&mut self.effects_accum_dt);
             let doc_dir = self.doc.path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
             let Game { doc, cam, assets, play, gui, effects, lighting, .. } = self;
@@ -4047,7 +4316,7 @@ impl Game {
                         lines: &lines,
                         sky: self.cam.ortho.is_none(),
                         water: rustudio_render::water::WaterLook {
-                            time: std::env::var("RUSTUDIO_CAPTURE_WATER_TIME").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| rustudio_core::sim_clock::since(started).as_secs_f32()),
+                            time: env_capture_water_time().unwrap_or_else(|| rustudio_core::sim_clock::since(started).as_secs_f32()),
                             ..self.water_waves
                         },
                         clouds: quality.is_none_or(|p| p.clouds())
@@ -4180,7 +4449,7 @@ impl Game {
             // overhead nameplates and AlwaysOnTop BillboardGuis paint as 2D
             // egui overlays on top of the 3D image every frame, so skipping
             // `gui.draw` on reused frames causes them to flicker at 24 Hz.
-            if std::env::var_os("RUSTUDIO_NO_GUI").is_none() && show_gui {
+            if !env_no_gui() && show_gui {
                 let _g = rustudio_core::bench::scope("gui_draw");
                 gui.topbar_chat = Some(topbar_chat);
                 gui.topbar_inset = topbar_inset;
@@ -4452,8 +4721,9 @@ impl Game {
                     s.wheel_processed = true;
                 }
             }
-            self.gui.keyboard(&ctx, &self.doc);
-            self.gui.navigate(&ctx, &self.doc);
+            if !self.gui.keyboard(&ctx, &self.doc) {
+                self.gui.navigate(&ctx, &self.doc);
+            }
             took
         } else {
             if menu_open {
@@ -4664,10 +4934,19 @@ pub(crate) fn mobile_render_dpr_cap() -> Option<f32> {
     }
     #[cfg(any(target_os = "ios", target_os = "android"))]
     {
-        return Some(1.75);
+        return combine_render_dpr_cap(Some(1.75), rustudio_core::thermal::render_dpr_cap());
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     None
+}
+
+pub(crate) fn combine_render_dpr_cap(base_cap: Option<f32>, thermal_cap: Option<f32>) -> Option<f32> {
+    match (base_cap, thermal_cap) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 /// Scales egui's `pixels_per_point` (= `native_ppp * zoom_factor`) so that the
@@ -5859,10 +6138,6 @@ impl Game {
         if shadow_divisor > 1 {
             for cascade in &mut cascades { cascade.scale_tile(shadow_divisor); }
         }
-        // Native mobile uses half-resolution sun tiles (SunShadows::new).
-        // Apply snapping before deriving both caster and receiver matrices.
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        cascades[0].stabilize_xy(2);
         (fl.globals.sun_casc, fl.globals.sun_sphere, fl.globals.sun_rect) = rustudio_render::sun_shadow::uniforms(&cascades);
         (fl.globals, fl.postfx, lights, fl.shadows, cascades)
     }
@@ -5881,6 +6156,9 @@ pub struct DrawCache {
     /// or removed since) and dropped as they come up.
     deferred: Vec<(Vec3, Ref)>,
     deferred_set: std::collections::HashSet<Ref>,
+    /// True when `MATERIAL_LAYERS_PER_FRAME` deferred at least one material
+    /// upload for a part in this cache, so waiting parts retry next frame.
+    pub(crate) material_deferred: bool,
     /// Per part: (loaded mesh, textured, decals, clothed) for the self-test.
     flags: std::collections::HashMap<Ref, [u32; 4]>,
     /// Parts drawn as one instance a restyle can patch: the factor from the
@@ -5896,6 +6174,12 @@ pub struct DrawCache {
 }
 
 impl DrawCache {
+    /// True when parts in this cache still have deferred draw or material
+    /// upload work queued for a subsequent frame.
+    pub fn has_deferred(&self) -> bool {
+        self.material_deferred || !self.deferred_set.is_empty()
+    }
+
     /// Releases all GPU skinned-mesh slots owned by parts tracked in this cache.
     pub fn forget_skin_slots(&mut self, renderer: &mut rustudio_render::render::Renderer) {
         for r in self.skin.keys().copied() {
@@ -7086,7 +7370,7 @@ impl Game {
                 .then(|| rustudio_render::clouds::look(&self.doc))
                 .flatten();
             let _sfx = rustudio_core::bench::scope("client_win_fx");
-            if self.renderer.is_some() && std::env::var_os("RUSTUDIO_NO_FX").is_none() {
+            if self.renderer.is_some() && !env_no_fx() {
                 let Game { doc, cam, assets, play, gui, lighting, .. } = self;
                 if let Some(win) = play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
                     let fx_dt = std::mem::take(&mut win.effects_accum_dt);
@@ -7305,7 +7589,7 @@ impl Game {
         };
         let doc_dir = self.doc.path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
         let client_shapes_before_gui = ctx.graphics_mut(|g| g.entry(painter.layer_id()).next_idx());
-        let no_gui = std::env::var_os("RUSTUDIO_NO_GUI").is_some();
+        let no_gui = env_no_gui();
         let need_first_vf = {
             let _sgui = rustudio_core::bench::scope("client_win_gui");
             let Game { assets, play, render_state, fixed_dt, show_core_gui, .. } = self;
@@ -7579,8 +7863,9 @@ impl Game {
                     if !studio && win.gui.wheel_sunk() {
                         win.pending_wheel_processed = true;
                     }
-                    win.gui.keyboard(&ctx, &win.doc);
-                    win.gui.navigate(&ctx, &win.doc);
+                    if !win.gui.keyboard(&ctx, &win.doc) {
+                        win.gui.navigate(&ctx, &win.doc);
+                    }
                 } else if menu_shown {
                     win.gui.cancel_active_touches();
                     win.gui.clear_hover();
@@ -8609,6 +8894,12 @@ mod sky_turn_tests {
             assert!(!r.terrain_stream.solid.is_resident(&[9, 0, 0]));
             assert!(r.terrain_stream.water.is_resident(&[0, 0, 0]));
             assert!(!r.terrain_stream.water.is_resident(&[9, 0, 0]));
+            // Distant macro-tiles must cover out-of-budget far chunks (no circular cutoff).
+            let far_tile = rustudio_render::terrain_stream::distant_tile_key([9, 0, 0]);
+            assert!(r.terrain_distant_chunk_count() > 0);
+            assert!(r.terrain_distant_water_chunk_count() > 0);
+            assert!(r.terrain_stream.distant_solid.is_resident(&far_tile));
+            assert!(r.terrain_stream.distant_water.is_resident(&far_tile));
             let (_, hi) = r.terrain_water_bounds().expect("water bounds near origin");
             assert!((hi.y - 4.0).abs() < 1e-4, "WATER_RAY_DROP parity: {hi:?}");
         }
@@ -8624,6 +8915,10 @@ mod sky_turn_tests {
             assert!(!r.terrain_stream.solid.is_resident(&[0, 0, 0]));
             assert!(r.terrain_stream.water.is_resident(&[9, 0, 0]));
             assert!(!r.terrain_stream.water.is_resident(&[0, 0, 0]));
+            // Evicted origin chunks seamlessly fall back to distant macro-tiles.
+            let orig_tile = rustudio_render::terrain_stream::distant_tile_key([0, 0, 0]);
+            assert!(r.terrain_stream.distant_solid.is_resident(&orig_tile));
+            assert!(r.terrain_stream.distant_water.is_resident(&orig_tile));
         }
     }
 }
@@ -8811,6 +9106,13 @@ mod decal_tests {
         // Below the cap (e.g. 1.5x display) or uncapped desktop: unchanged.
         assert!((capped_render_ppp(1.2, 1.5, cap) - 1.2).abs() < 1e-6);
         assert!((capped_render_ppp(2.4, 3.0, None) - 2.4).abs() < 1e-6);
+
+        // Thermal DPR scaling tightens the 3D scene cap without ever exceeding 1.75.
+        assert_eq!(combine_render_dpr_cap(Some(1.75), None), Some(1.75));
+        assert_eq!(combine_render_dpr_cap(Some(1.75), Some(1.5)), Some(1.5));
+        assert_eq!(combine_render_dpr_cap(Some(1.75), Some(1.25)), Some(1.25));
+        assert_eq!(combine_render_dpr_cap(Some(1.75), Some(1.0)), Some(1.0));
+        assert_eq!(combine_render_dpr_cap(Some(1.25), Some(1.5)), Some(1.25));
     }
 
     #[test]
@@ -9979,4 +10281,156 @@ mod decal_tests {
         game.stop_play(&mut ());
     }
 
+
+
+    #[test]
+    fn deferred_materials_finish_loading_across_frames_without_playtest() {
+        let instance = egui_wgpu::wgpu::Instance::default();
+        let Some(adapter) = rustudio_render::gpu_caps::block_on(
+            instance.request_adapter(&egui_wgpu::wgpu::RequestAdapterOptions::default()),
+        )
+        .ok() else {
+            return;
+        };
+        let limits = rustudio_render::gpu_caps::required_limits(&adapter.limits());
+        let desc = egui_wgpu::wgpu::DeviceDescriptor {
+            required_limits: limits,
+            required_features: adapter.features()
+                & egui_wgpu::wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+            ..Default::default()
+        };
+        let Ok((device, queue)) =
+            rustudio_render::gpu_caps::block_on(adapter.request_device(&desc))
+        else {
+            return;
+        };
+        let caps = rustudio_render::gpu_caps::GpuCaps::of_adapter(&adapter, &device);
+        let renderer = rustudio_render::render::Renderer::with_caps(&device, &queue, &caps);
+        let rs = egui_wgpu::RenderState {
+            adapter,
+            available_adapters: Vec::new(),
+            instance,
+            device: device.clone(),
+            queue,
+            target_format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            renderer: std::sync::Arc::new(egui::mutex::RwLock::new(egui_wgpu::Renderer::new(
+                &device,
+                egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+                Default::default(),
+            ))),
+            surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
+        };
+
+        let mut doc = rustudio_core::doc::Document::new_place();
+        let root = doc.dom.root_ref();
+        let ms = doc.find_child(root, "MaterialService").unwrap_or_else(|| {
+            doc.dom.insert(root, rbx_dom_weak::InstanceBuilder::new("MaterialService"))
+        });
+        doc.dom.get_by_ref_mut(ms).unwrap().properties.insert(
+            rbx_dom_weak::ustr("Use2022MaterialsXml"),
+            Variant::Bool(false),
+        );
+        let ws = doc.workspace().expect("Workspace");
+        // Three distinct baseplate/part materials, more than MATERIAL_LAYERS_PER_FRAME.
+        let materials = [848u32, 528u32, 816u32]; // Brick, WoodPlanks, Concrete
+        let mut parts = Vec::new();
+        for (idx, &mat) in materials.iter().enumerate() {
+            let entry = rustudio_render::matpack::entry(mat, false).expect("material entry");
+            rustudio_render::matpack::seed_ready_pack_for_test(entry.pack, entry.color);
+            if entry.detail != 0 {
+                rustudio_render::matpack::seed_ready_pack_for_test(entry.detail, 0xffff_ffff);
+            }
+            let r = doc.dom.insert(
+                ws,
+                rbx_dom_weak::InstanceBuilder::new("Part")
+                    .with_name(format!("MatPart{idx}"))
+                    .with_property("Material", rbx_dom_weak::types::Enum::from_u32(mat))
+                    .with_property("Size", rbx_dom_weak::types::Vector3::new(4.0, 4.0, 4.0))
+                    .with_property(
+                        "CFrame",
+                        rbx_dom_weak::types::CFrame::new(
+                            rbx_dom_weak::types::Vector3::new(idx as f32 * 8.0, 2.0, 0.0),
+                            rbx_dom_weak::types::Matrix3::identity(),
+                        ),
+                    ),
+            );
+            parts.push(r);
+        }
+
+        let mut game = Game::new(Some(rs));
+        game.doc = doc;
+        game.renderer = Some(Box::new(renderer));
+        // Pin material_gen to current generation so no asset_gen bump helps later frames.
+        game.poll_assets();
+        let ctx = egui::Context::default();
+        let started = rustudio_core::time::Instant::now();
+
+        let run_edit_frame = |game: &mut Game, t: f64| -> bool {
+            game.frame_no += 1;
+            let raw = egui::RawInput {
+                focused: true,
+                time: Some(t),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(320.0, 240.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let rect = ui.available_rect_before_wrap();
+                    game.scene.sync(&mut game.doc);
+                    game.sync_view_draws(ui.ctx());
+                    let painter = ui.painter_at(rect);
+                    game.draw_world(ui.ctx(), &painter, rect, Vec::new(), started, 1.0 / 60.0);
+                });
+            });
+            out.textures_delta.clear();
+            out.viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|v| v.repaint_delay.is_zero())
+        };
+
+        // Frame 1: uploads at most MATERIAL_LAYERS_PER_FRAME packs and must keep
+        // material_deferred set on the main draw_cache (not cleared by vf_scene)
+        // and request a follow-up repaint.
+        let repainted_frame1 = run_edit_frame(&mut game, 1.0);
+        assert!(
+            game.draw_cache.material_deferred,
+            "main scene must retain material_deferred after vf_scene sync on frame 1"
+        );
+        assert!(
+            repainted_frame1,
+            "sync_view_draws must request a repaint while material layers are deferred"
+        );
+
+        // Subsequent idle Edit frames (no playtest, no asset_gen changes) must
+        // finish uploading all remaining material layers.
+        for step in 2..=12 {
+            run_edit_frame(&mut game, 1.0 + step as f64 * 0.016);
+            if !game.draw_cache.has_deferred() && game.draw_cache.waiting.is_empty() {
+                break;
+            }
+        }
+
+        assert!(
+            !game.draw_cache.has_deferred(),
+            "all deferred material layers should have finished uploading"
+        );
+        assert!(
+            game.draw_cache.waiting.is_empty(),
+            "no parts should remain waiting for material layers, still waiting: {:?}",
+            game.draw_cache.waiting
+        );
+        let renderer = game.renderer.as_ref().unwrap();
+        for (idx, r) in parts.iter().enumerate() {
+            let draw = renderer
+                .item_draws(*r)
+                .and_then(|d| d.first())
+                .copied()
+                .expect("part draw");
+            assert!(
+                draw.mat_layer >= 0,
+                "part {idx} ({r:?}) never received its material layer (mat_layer={})",
+                draw.mat_layer
+            );
+        }
+    }
 }

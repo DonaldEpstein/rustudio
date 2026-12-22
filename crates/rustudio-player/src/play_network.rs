@@ -465,6 +465,10 @@ struct HostClockSync {
     max_delay_s: f64,
     /// Smoothed arrival jitter above the built-in headroom (seconds).
     jitter_s: f64,
+    /// Smoothed interval between consecutive host ticks (seconds), so sub-60 Hz
+    /// hosts widen the playout buffer past one host step instead of freezing at
+    /// `samples[n - 1]` between ticks.
+    host_step_s: f64,
     /// Highest host timestamp observed so far (seconds).
     last_host_time: Option<f64>,
     /// Last monotonic playout timestamp returned by `render_time`.
@@ -479,6 +483,8 @@ impl HostClockSync {
     /// Network playout floor: 1.5 host ticks (25 ms), adapting up to 50 ms on jitter.
     const NET_MIN_DELAY_S: f64 = 1.5 / 60.0;
     const MAX_DELAY_S: f64 = 0.050;
+    /// Adaptive upper bound when the host consistently steps slower than 60 Hz.
+    const SLOW_HOST_MAX_DELAY_S: f64 = 0.110;
     const RESYNC_ERR_S: f64 = 0.15;
 
     fn new(is_local: bool) -> Self {
@@ -498,6 +504,7 @@ impl HostClockSync {
             min_delay_s,
             max_delay_s: Self::MAX_DELAY_S,
             jitter_s: 0.0,
+            host_step_s: 1.0 / 60.0,
             last_host_time: None,
             last_render_t: None,
             synced: false,
@@ -518,28 +525,51 @@ impl HostClockSync {
             self.offset_s = observed_offset;
             self.interp_delay_s = self.min_delay_s;
             self.jitter_s = 0.0;
+            self.host_step_s = 1.0 / 60.0;
             self.last_host_time = Some(host_time);
             self.last_render_t = Some(host_time - self.interp_delay_s);
             self.synced = true;
             return;
         }
-        if self.last_host_time.is_some_and(|prev| host_time <= prev) {
+        let Some(prev_host) = self.last_host_time else {
+            self.last_host_time = Some(host_time);
+            return;
+        };
+        if host_time <= prev_host {
             return;
         }
+        let host_dt = host_time - prev_host;
         self.last_host_time = Some(host_time);
+        if host_dt <= PoseInterpEntry::STALE_GAP_S {
+            let clamped_step = host_dt.clamp(1.0 / 60.0, PoseInterpEntry::STALE_GAP_S);
+            let s_gain = if clamped_step > self.host_step_s { 0.35 } else { 0.02 };
+            self.host_step_s += (clamped_step - self.host_step_s) * s_gain;
+        }
+        let step_floor = self.min_delay_s.max(self.host_step_s * 1.15);
+        let max_delay = self
+            .max_delay_s
+            .max((self.host_step_s * 1.35).min(Self::SLOW_HOST_MAX_DELAY_S));
+
         // Upper-envelope tracking: fresher (lower-latency) arrivals have a
         // larger `host_time - local_s`, so follow upward promptly and drift
-        // downward slowly to ignore late dequeue spikes.
+        // downward slowly to ignore late dequeue spikes — unless the host has
+        // fallen more than an entire playout buffer behind wall time (e.g.
+        // MAX_FRAME_DT clamping under heavy load).
         let err = observed_offset - self.offset_s;
-        let gain = if err > 0.0 { 0.25 } else { 0.01 };
+        let gain = if err > 0.0 || -err > max_delay { 0.25 } else { 0.01 };
         self.offset_s += err * gain;
 
         let delay_err = (-err).max(0.0);
         let excess_jitter = (delay_err - (1.0 / 240.0)).max(0.0);
         let j_gain = if excess_jitter > self.jitter_s { 0.25 } else { 0.01 };
         self.jitter_s += (excess_jitter - self.jitter_s) * j_gain;
-        let target_delay = (self.min_delay_s + self.jitter_s * 1.25).clamp(self.min_delay_s, self.max_delay_s);
-        self.interp_delay_s += (target_delay - self.interp_delay_s) * 0.05;
+        let target_delay = (step_floor + self.jitter_s * 1.25).clamp(step_floor, max_delay);
+        let d_gain = if target_delay > self.interp_delay_s && step_floor > self.min_delay_s {
+            0.20
+        } else {
+            0.05
+        };
+        self.interp_delay_s += (target_delay - self.interp_delay_s) * d_gain;
     }
 
     fn render_time(&mut self, now: Instant) -> Option<f64> {
@@ -1260,6 +1290,7 @@ impl Peer {
                 self.publisher.seed(doc);
                 proxy.attributes.clear();
                 proxy.authored_poses.clear();
+                proxy.sound_events.clear();
                 // (as on a single-frame join: what left before the snapshot is not in it)
                 let _ = s.map.take_departures();
                 self.join_stream = Some(ChunkedJoin::new(snapshot, player));
@@ -1344,7 +1375,10 @@ impl Peer {
             proxy.authored_poses.clear();
             c
         };
-        wire::insert_events(&mut changes, std::mem::take(&mut proxy.sound_events));
+        let events = std::mem::take(&mut proxy.sound_events);
+        if self.joined {
+            wire::insert_events(&mut changes, events);
+        }
         let departures = s.map.take_departures();
         if self.joined {
             changes.extend(departures.into_iter().map(wire::Change::Departure));
@@ -2253,6 +2287,9 @@ impl Guest {
             }
             if !delta.ops.is_empty() {
                 replicate::apply(mirror.unwrap(), rt, map, delta.ops);
+                if let Some(mut w) = rt.world_mut() {
+                    w.character_writes.clear();
+                }
                 rt.settle_tool_arrivals();
             }
             let recv_now = Instant::now();
@@ -6502,6 +6539,95 @@ mod parallel_solo_parity_tests {
     }
 
     #[test]
+    fn pose_interp_adapts_playout_delay_for_sub_60hz_host_without_freezes() {
+        let speed = 24.0_f32;
+        let host_dt = 1.0_f64 / 30.0; // 30 Hz host on a heavy place
+        let disp_dt = 1.0_f64 / 60.0; // 60 Hz display
+        let origin = Instant::now();
+        let mut clock = HostClockSync::new_at(origin, true);
+        let mut entry: Option<PoseInterpEntry> = None;
+
+        let mut next_host = host_dt;
+        let mut host_tick = 0usize;
+        let mut prev_pos: Option<Vec3> = None;
+        let mut freezes = 0usize;
+        let mut measured = 0usize;
+        let mut cur_s = 0.0_f64;
+        while cur_s < 2.0 {
+            let now = origin + Duration::from_secs_f64(cur_s);
+            while next_host <= cur_s + 1e-9 {
+                host_tick += 1;
+                let host_t = host_tick as f64 * host_dt;
+                let ev_now = origin + Duration::from_secs_f64(next_host);
+                let xf = Xform {
+                    pos: Vec3::new((host_t as f32) * speed, 5.0, 0.0),
+                    rot: Mat3::IDENTITY,
+                };
+                clock.observe(host_t, ev_now);
+                match entry.as_mut() {
+                    Some(e) => {
+                        let snapped = e.push(host_t, xf, ev_now);
+                        assert!(!snapped, "30 Hz host must not snap at tick {host_tick}");
+                    }
+                    None => {
+                        let prev_xf = Xform {
+                            pos: Vec3::new(0.0, 5.0, 0.0),
+                            rot: Mat3::IDENTITY,
+                        };
+                        let (e, _) = PoseInterpEntry::new_with_prev(prev_xf, 0.0, xf, host_t, ev_now);
+                        entry = Some(e);
+                    }
+                }
+                next_host += host_dt;
+            }
+            if let (Some(e), Some(render_t)) = (entry.as_ref(), clock.render_time(now)) {
+                let pos = e.sample_at(render_t).pos;
+                if cur_s >= 0.6 {
+                    if let Some(p) = prev_pos {
+                        let expected = speed * disp_dt as f32;
+                        let delta = pos.x - p.x;
+                        if delta < expected * 0.5 {
+                            freezes += 1;
+                        }
+                        assert!(
+                            delta > expected * 0.6 && delta < expected * 1.4,
+                            "30 Hz host stuttered on 60 Hz display at t={cur_s:.3}: delta={delta:.4}, expected={expected:.4}"
+                        );
+                        measured += 1;
+                    }
+                    prev_pos = Some(pos);
+                }
+            }
+            cur_s += disp_dt;
+        }
+        assert!(measured > 50);
+        assert_eq!(freezes, 0, "sub-60 Hz host must not freeze between ticks");
+    }
+
+    #[test]
+    fn host_clock_tracks_downward_when_clamped_host_lags_wall_time() {
+        let origin = Instant::now();
+        let mut clock = HostClockSync::new_at(origin, true);
+        // Host steps every 90 ms wall time, clamped to MAX_FRAME_DT (1/15 s ≈ 66.7 ms).
+        let wall_step = 0.090_f64;
+        let sim_step = 1.0_f64 / 15.0;
+        let mut host_t = 0.0_f64;
+        let mut local_s = 0.0_f64;
+        for _ in 0..30 {
+            local_s += wall_step;
+            host_t += sim_step;
+            let now = origin + Duration::from_secs_f64(local_s);
+            clock.observe(host_t, now);
+            let rt = clock.render_time(now).unwrap();
+            // Playhead must never drift far ahead of the host and starve interpolation.
+            assert!(
+                rt - host_t < HostClockSync::RESYNC_ERR_S * 0.75,
+                "render_t drifted too far ahead of clamped host: rt={rt:.3} host_t={host_t:.3}"
+            );
+        }
+    }
+
+    #[test]
     fn pose_interp_burst_arrival_has_no_velocity_surge_and_teleports_snap() {
         let origin = Instant::now();
         let host_dt = 1.0_f64 / 60.0;
@@ -7988,5 +8114,265 @@ mod parallel_solo_parity_tests {
             "coalesced state_changes must be capped, got {}",
             pose.state_changes.len()
         );
+    }
+
+
+    /// A server script that swaps `Player.Character = newCharacter` (e.g.
+    /// forcing an R6 rig right while the player spawns) must cross the Play
+    /// wire without disconnecting the guest, firing `CharacterRemoving` and
+    /// `CharacterAdded` on the client and updating `LocalPlayer.Character`.
+    #[test]
+    fn parallel_solo_script_character_swap_replicates_without_disconnect() {
+        let mut pair = LocalSoloPair::new(|doc| {
+            let sss = doc.find_child(doc.dom.root_ref(), "ServerScriptService").unwrap();
+            doc.dom.insert(
+                sss,
+                InstanceBuilder::new("Script").with_name("ForceR6Swap").with_property(
+                    "Source",
+                    r#"
+                    local Players = game:GetService("Players")
+                    Players.PlayerAdded:Connect(function(player)
+                        player.CharacterAdded:Connect(function(oldChar)
+                            if oldChar:GetAttribute("ForcedR6") then
+                                return
+                            end
+                            local newChar = Instance.new("Model")
+                            newChar.Name = player.Name
+                            newChar:SetAttribute("ForcedR6", true)
+                            local hrp = Instance.new("Part")
+                            hrp.Name = "HumanoidRootPart"
+                            hrp.Size = Vector3.new(2, 2, 1)
+                            hrp.CFrame = CFrame.new(0, 6, 0)
+                            hrp.Parent = newChar
+                            local torso = Instance.new("Part")
+                            torso.Name = "Torso"
+                            torso.Size = Vector3.new(2, 2, 1)
+                            torso.CFrame = CFrame.new(0, 6, 0)
+                            torso.Parent = newChar
+                            local hum = Instance.new("Humanoid")
+                            hum.RigType = Enum.HumanoidRigType.R6
+                            hum.Parent = newChar
+                            newChar.PrimaryPart = hrp
+                            newChar.Parent = workspace
+                            player.Character = newChar
+                            oldChar:Destroy()
+                        end)
+                    end)
+                    "#,
+                ),
+            );
+            let sps = doc
+                .find_child(doc.dom.root_ref(), "StarterPlayer")
+                .and_then(|sp| doc.find_child(sp, "StarterPlayerScripts"))
+                .unwrap();
+            doc.dom.insert(
+                sps,
+                InstanceBuilder::new("LocalScript").with_name("WatchSwap").with_property(
+                    "Source",
+                    r#"
+                    local Players = game:GetService("Players")
+                    local lp = Players.LocalPlayer
+                    _G.swap_log = {}
+                    lp.CharacterRemoving:Connect(function(c)
+                        table.insert(_G.swap_log, "removing:" .. tostring(c:GetAttribute("ForcedR6")))
+                    end)
+                    lp.CharacterAdded:Connect(function(c)
+                        table.insert(_G.swap_log, "added:" .. tostring(c:GetAttribute("ForcedR6")))
+                    end)
+                    "#,
+                ),
+            );
+        });
+        let kb = PlayKeyboard::unfocused();
+        for _ in 0..120 {
+            pair.step(&kb);
+        }
+        assert_eq!(
+            LocalSoloPair::eval(
+                &mut pair.host,
+                Side::Server,
+                "tostring(game.Players:GetPlayers()[1].Character and game.Players:GetPlayers()[1].Character:GetAttribute('ForcedR6'))",
+            ),
+            "true",
+        );
+        assert_eq!(
+            LocalSoloPair::eval(
+                &mut pair.guest_game,
+                Side::Client,
+                "tostring(game.Players.LocalPlayer.Character and game.Players.LocalPlayer.Character:GetAttribute('ForcedR6'))",
+            ),
+            "true",
+        );
+        let log = LocalSoloPair::eval(&mut pair.guest_game, Side::Client, "table.concat(_G.swap_log or {}, ',')") ;
+        assert!(
+            log.contains("added:true"),
+            "expected guest CharacterAdded for swapped character, got log: {log}",
+        );
+        assert_eq!(
+            LocalSoloPair::eval(
+                &mut pair.guest_game,
+                Side::Client,
+                "tostring(workspace.CurrentCamera.CameraSubject == game.Players.LocalPlayer.Character:FindFirstChildOfClass('Humanoid'))",
+            ),
+            "true",
+        );
+        // The host must adopt the script-assigned character into its Humanoid
+        // controller so client movement actually drives it.
+        let before = pair.host_root_pos();
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local h = game.Players.LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                game:GetService("RunService").RenderStepped:Connect(function()
+                    h:Move(Vector3.new(0, 0, -1), false)
+                end)
+                "#,
+            ),
+            None
+        );
+        for _ in 0..45 {
+            pair.step(&kb);
+        }
+        let after = pair.host_root_pos();
+        let moved = Vec3::new(after.x - before.x, 0.0, after.z - before.z).length();
+        assert!(
+            moved > 3.0,
+            "swapped character did not walk on host: before={before:?} after={after:?} moved={moved:.2}"
+        );
+    }
+
+    /// With `Players.CharacterAutoLoads = false`, a character built via
+    /// `Players:CreateHumanoidModelFromDescription` and assigned via
+    /// `player.Character = model` (even parented under a Workspace folder like
+    /// `Workspace.Characters`) must be adopted as the player's character
+    /// instead of being left unowned / stolen by NPC simulation, and respond
+    /// to client movement and jumping.
+    #[test]
+    fn parallel_solo_character_auto_loads_false_script_character_walks() {
+        let mut pair = LocalSoloPair::new(|doc| {
+            let players = doc.find_child(doc.dom.root_ref(), "Players").unwrap();
+            doc.dom
+                .get_by_ref_mut(players)
+                .unwrap()
+                .properties
+                .insert(ustr("CharacterAutoLoads"), Variant::Bool(false));
+            let sss = doc.find_child(doc.dom.root_ref(), "ServerScriptService").unwrap();
+            doc.dom.insert(
+                sss,
+                InstanceBuilder::new("Script").with_name("ManualR6Spawn").with_property(
+                    "Source",
+                    r#"
+                    local Players = game:GetService("Players")
+                    local folder = Instance.new("Folder")
+                    folder.Name = "Characters"
+                    folder.Parent = workspace
+                    Players.PlayerAdded:Connect(function(player)
+                        local desc = Instance.new("HumanoidDescription")
+                        local model = Players:CreateHumanoidModelFromDescription(desc, Enum.HumanoidRigType.R6)
+                        model.Name = player.Name
+                        model:PivotTo(CFrame.new(0, 5, 0))
+                        model.Parent = folder
+                        player.Character = model
+                    end)
+                    "#,
+                ),
+            );
+        });
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+        let before = pair.host_root_pos();
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local h = game.Players.LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                game:GetService("RunService").RenderStepped:Connect(function()
+                    h:Move(Vector3.new(1, 0, 0), false)
+                end)
+                "#,
+            ),
+            None
+        );
+        for _ in 0..45 {
+            pair.step(&kb);
+        }
+        let after = pair.host_root_pos();
+        let moved_x = after.x - before.x;
+        assert!(
+            moved_x > 3.0,
+            "manual CharacterAutoLoads=false character failed to walk: before={before:?} after={after:?}"
+        );
+    }
+
+    /// A server script that writes `Player.Character` on the join tick (before
+    /// the first publish) must not pollute the remote join snapshot with
+    /// `Change::Event` and trigger `"Invalid join data"`.
+    #[test]
+    fn remote_join_with_same_tick_character_write_succeeds() {
+        let dt = 1.0 / 60.0;
+        let mut host = Game::new(None);
+        host.fixed_dt = Some(dt);
+        host.keep_game_settings = false;
+        let players = host.doc.find_child(host.doc.dom.root_ref(), "Players").unwrap();
+        host.doc
+            .dom
+            .get_by_ref_mut(players)
+            .unwrap()
+            .properties
+            .insert(ustr("CharacterAutoLoads"), Variant::Bool(false));
+        let sss = host.doc.find_child(host.doc.dom.root_ref(), "ServerScriptService").unwrap();
+        host.doc.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("ImmediateChar").with_property(
+                "Source",
+                r#"
+                local Players = game:GetService("Players")
+                Players.PlayerAdded:Connect(function(player)
+                    local m = Instance.new("Model")
+                    m.Name = player.Name
+                    m:SetAttribute("CustomSpawn", true)
+                    local hrp = Instance.new("Part")
+                    hrp.Name = "HumanoidRootPart"
+                    hrp.Anchored = true
+                    hrp.Parent = m
+                    Instance.new("Humanoid").Parent = m
+                    m.Parent = workspace
+                    player.Character = m
+                end)
+                "#,
+            ),
+        );
+
+        let listener = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let (addr, invite) = (listener.addr(), listener.invite());
+        let mut server = Network::Host(listener, Vec::new());
+        let Network::Guest(mut guest) = Network::connect(addr, &invite).unwrap() else { unreachable!() };
+        let mut guest_game = Game::new(None);
+        guest_game.fixed_dt = Some(dt);
+        guest_game.keep_game_settings = false;
+        let ctx = egui::Context::default();
+        let kb = PlayKeyboard::unfocused();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut joined = false;
+        while std::time::Instant::now() < deadline {
+            server.tick(&mut host, &mut (), &ctx, dt, false).unwrap();
+            guest
+                .tick_with_keyboard(&mut guest_game, &mut (), &kb, dt, true)
+                .expect("remote guest tick should not disconnect");
+            if guest_game.play.is_some()
+                && LocalSoloPair::eval(
+                    &mut guest_game,
+                    Side::Client,
+                    "tostring(game.Players.LocalPlayer.Character and game.Players.LocalPlayer.Character:GetAttribute('CustomSpawn'))",
+                ) == "true"
+            {
+                joined = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(joined, "remote guest never received initial scripted Player.Character");
     }
 }

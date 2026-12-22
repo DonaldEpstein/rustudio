@@ -171,6 +171,30 @@ impl Editor {
             "manage_badge_localization" => self.mcp_manage_badge_localization(a),
             #[cfg(not(target_arch = "wasm32"))]
             "remove_user_badge" => self.mcp_remove_user_badge(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "list_game_passes" => self.mcp_list_game_passes(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "get_game_pass" => self.mcp_get_game_pass(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "create_game_pass" => self.mcp_create_game_pass(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "update_game_pass" => self.mcp_update_game_pass(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "list_developer_products" => self.mcp_list_developer_products(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "get_developer_product" => self.mcp_get_developer_product(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "create_developer_product" => self.mcp_create_developer_product(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "update_developer_product" => self.mcp_update_developer_product(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "list_subscriptions" => self.mcp_list_subscriptions(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "get_subscription" => self.mcp_get_subscription(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "get_monetization_settings" => self.mcp_get_monetization_settings(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "update_monetization_settings" => self.mcp_update_monetization_settings(a),
             "team_create_commit_drafts" => self.mcp_drafts(a, true).map(Into::into),
             "team_create_discard_drafts" => self.mcp_drafts(a, false).map(Into::into),
             "team_create_wait" => self.mcp_tc_wait(a),
@@ -2252,9 +2276,11 @@ impl Editor {
             let ready = self.game.viewport_rect.is_positive()
                 && !self.place_loading()
                 && self.game.draw_cache.waiting.is_empty()
+                && !self.game.draw_cache.has_deferred()
                 && rustudio_core::assets::content_queue_size() == 0
                 && !self.game.assets.busy()
-                && !self.game.textures.decoding();
+                && !self.game.textures.decoding()
+                && !self.game.materials_busy();
             if !ready && asked.elapsed() < Duration::from_secs(20) {
                 ctx.request_repaint();
                 return None;
@@ -2306,9 +2332,11 @@ impl Editor {
             let ready = self.game.viewport_rect.is_positive()
                 && !self.place_loading()
                 && self.game.draw_cache.waiting.is_empty()
+                && !self.game.draw_cache.has_deferred()
                 && rustudio_core::assets::content_queue_size() == 0
                 && !self.game.assets.busy()
-                && !self.game.textures.decoding();
+                && !self.game.textures.decoding()
+                && !self.game.materials_busy();
             if !ready && asked.elapsed() < Duration::from_secs(12) {
                 ctx.request_repaint();
                 return None;

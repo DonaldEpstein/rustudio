@@ -274,6 +274,9 @@ pub(super) struct CacheWith {
     /// Font files and families egui knows: a font added rebuilds egui's
     /// atlas from scratch (glyphs move) at the next frame.
     fonts: (usize, usize),
+    /// Last `FONT_RESET_GEN` observed: a `ctx.set_fonts(...)` reset wipes
+    /// dynamic `rbx:*` families even when counts match.
+    fonts_reset_gen: u64,
     ppp: f32,
 }
 
@@ -1757,6 +1760,7 @@ impl Gui {
             });
             (sh.selection_visible, focus)
         };
+        let fonts_reset_gen = super::FONT_RESET_GEN.load(std::sync::atomic::Ordering::Acquire);
         let now = CacheWith {
             hovered: self.hovered.clone(),
             pressed: self.pressed.map(|p| p.0),
@@ -1768,6 +1772,7 @@ impl Gui {
             fill,
             atlas_gen,
             fonts,
+            fonts_reset_gen,
             ppp,
         };
         let was = std::mem::replace(&mut self.cache_with, now);
@@ -1849,6 +1854,7 @@ impl Gui {
             && atlas[1] % was.atlas[1].max(1) == 0
             && fill >= was.fill
             && fonts == was.fonts
+            && fonts_reset_gen == was.fonts_reset_gen
             && ppp == was.ppp;
         if grew {
             rustudio_core::bench::add("gui_atlas_grow", 0.0, 1);
@@ -1865,12 +1871,19 @@ impl Gui {
             egui_wgpu::prewarm::drop_except(&[font_atlas_key(w, h), mip_copy_key(w, h), font_atlas_key(w, h * 2), mip_copy_key(w, h * 2)]);
         }
         // (egui's atlas grew wider, or started over: glyph UVs moved)
-        if !grew && (atlas_gen != was.atlas_gen || atlas != was.atlas || fill < was.fill || fonts != was.fonts || ppp != was.ppp) {
+        if !grew
+            && (atlas_gen != was.atlas_gen
+                || atlas != was.atlas
+                || fill < was.fill
+                || fonts != was.fonts
+                || fonts_reset_gen != was.fonts_reset_gen
+                || ppp != was.ppp)
+        {
             rustudio_core::bench::add("gui_atlas_reset", 0.0, 1);
             if std::env::var_os("RUSTUDIO_ATLAS_TRACE").is_some() {
                 eprintln!("[atlas] {:?} -> {:?} fill {} -> {} gen {} -> {} fonts {:?} -> {:?}", was.atlas, atlas, was.fill, fill, was.atlas_gen, atlas_gen, was.fonts, fonts);
             }
-            if fonts != was.fonts || ppp != was.ppp {
+            if fonts != was.fonts || fonts_reset_gen != was.fonts_reset_gen || ppp != was.ppp {
                 self.text_fit = Default::default();
             } else if atlas_gen != was.atlas_gen || atlas[0] != was.atlas[0] || fill < was.fill {
                 // Height growth changes normalized mesh UVs below, but not
@@ -2073,14 +2086,37 @@ impl Gui {
             self.last_retry_epoch = retry_epoch;
             self.images_pending.clear();
             let prev_img = self.images.len();
+            let prev_failed_fonts = self.fonts_failed.len();
+            let prev_faces = self.faces.len();
             self.images.retain(|_, v| !matches!(v, Img::Failed));
             self.fx_images.retain(|_, v| !matches!(v, FxImg::Failed));
-            if self.images.len() != prev_img {
+            self.fonts_failed.clear();
+            self.faces.retain(|_, (lookup, _)| matches!(lookup, super::FaceLookup::Ready(_)));
+            if self.images.len() != prev_img || prev_failed_fonts != 0 || self.faces.len() != prev_faces {
                 self.memo.clear();
                 self.cache.clear();
                 self.paint_only_roots.clear();
                 self.layout_dirty_roots.clear();
                 self.clear_billboard_canvases();
+                ctx.request_repaint();
+            }
+        }
+        let content_sig = (
+            rustudio_core::studio_vfs::generation(),
+            rustudio_core::studio_content::generation(),
+            rustudio_core::default_scripts::studio_dir().is_some(),
+        );
+        if self.last_studio_content_sig != Some(content_sig) {
+            let changed = self.last_studio_content_sig.is_some();
+            self.last_studio_content_sig = Some(content_sig);
+            if changed {
+                self.fonts_failed.clear();
+                self.faces.retain(|_, (lookup, _)| matches!(lookup, super::FaceLookup::Ready(_)));
+                self.faces_preloaded = None;
+                self.memo.clear();
+                self.cache.clear();
+                self.clear_billboard_canvases();
+                ctx.request_repaint();
             }
         }
         self.poll_images(ctx);
@@ -2094,6 +2130,9 @@ impl Gui {
             self.paint_only_roots.clear();
             self.layout_dirty_roots.clear();
             self.clear_billboard_canvases();
+            ctx.request_repaint();
+        } else if self.has_pending_faces() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         if inp.roots == Roots::View {
             self.preload_faces(ctx, inp.store, inp.doc);
@@ -6349,20 +6388,40 @@ impl Gui {
         if self.focus.is_some() || ctx.egui_wants_keyboard_input() {
             return;
         }
+        // Read `i.raw.events` as well as `i.events`: during Play, `game_keys()`
+        // strips unmodified `Event::Key` entries from `i.events` so Studio
+        // shortcuts don't see them, leaving them in `i.raw.events` (just like
+        // `Gui::keyboard`).
         let (dir, enter, toggle_nav) = ctx.input(|i| {
             use egui::Key::*;
-            let d = if i.key_pressed(ArrowUp) {
+            let pressed = |k: egui::Key, allow_repeat: bool| {
+                i.raw.events.iter().chain(i.events.iter()).any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Key {
+                            key,
+                            pressed: true,
+                            repeat,
+                            modifiers,
+                            ..
+                        } if *key == k
+                            && (allow_repeat || !*repeat)
+                            && modifiers.is_none()
+                    )
+                })
+            };
+            let d = if pressed(ArrowUp, true) {
                 Some((0.0, -1.0, "NextSelectionUp"))
-            } else if i.key_pressed(ArrowDown) {
+            } else if pressed(ArrowDown, true) {
                 Some((0.0, 1.0, "NextSelectionDown"))
-            } else if i.key_pressed(ArrowLeft) {
+            } else if pressed(ArrowLeft, true) {
                 Some((-1.0, 0.0, "NextSelectionLeft"))
-            } else if i.key_pressed(ArrowRight) {
+            } else if pressed(ArrowRight, true) {
                 Some((1.0, 0.0, "NextSelectionRight"))
             } else {
                 None
             };
-            (d, i.key_pressed(Enter), i.key_pressed(Backslash))
+            (d, pressed(Enter, false), pressed(Backslash, false))
         });
         if dir.is_none() && !enter && !toggle_nav {
             return;
@@ -11387,6 +11446,101 @@ mod image_waiter_tests {
         assert!(
             gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "Activated", _) if *r == respawn_btn)),
             "Enter must activate SelectedCoreObject while core_menu_open is true: {:?}",
+            gui.events
+        );
+    }
+
+
+    #[test]
+    fn enter_activates_selected_core_button_while_core_menu_open_without_selection_cursor() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let gs = doc
+            .find_child(root, "GuiService")
+            .unwrap_or_else(|| doc.dom.insert(root, InstanceBuilder::new("GuiService").with_name("GuiService")));
+        let cg = doc
+            .find_child(root, "CoreGui")
+            .unwrap_or_else(|| doc.dom.insert(root, InstanceBuilder::new("CoreGui").with_name("CoreGui")));
+        let respawn_btn = doc.dom.insert(cg, InstanceBuilder::new("ImageButton").with_name("ResetCharacterButton"));
+        doc.dom
+            .get_by_ref_mut(gs)
+            .unwrap()
+            .properties
+            .insert(rbx_dom_weak::ustr("SelectedCoreObject"), Variant::Ref(respawn_btn));
+
+        let mut gui = Gui::default();
+        let prev = {
+            let mut sh = super::share();
+            let old = (sh.core_menu_open, sh.selection_visible);
+            sh.core_menu_open = true;
+            sh.selection_visible = false;
+            old
+        };
+        gui.navigate_step(&doc, None, true, false, false);
+        {
+            let mut sh = super::share();
+            sh.core_menu_open = prev.0;
+            sh.selection_visible = prev.1;
+        }
+        assert!(
+            gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "Activated", _) if *r == respawn_btn)),
+            "Enter must activate SelectedCoreObject (e.g. Esc -> R -> Enter Respawn) while core menu is open: {:?}",
+            gui.events
+        );
+    }
+
+    #[test]
+    fn navigate_reads_enter_from_raw_events_after_game_keys_strips_events() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let gs = doc
+            .find_child(root, "GuiService")
+            .unwrap_or_else(|| doc.dom.insert(root, InstanceBuilder::new("GuiService").with_name("GuiService")));
+        let cg = doc
+            .find_child(root, "CoreGui")
+            .unwrap_or_else(|| doc.dom.insert(root, InstanceBuilder::new("CoreGui").with_name("CoreGui")));
+        let respawn_btn = doc.dom.insert(cg, InstanceBuilder::new("ImageButton").with_name("ResetCharacterButton"));
+        doc.dom
+            .get_by_ref_mut(gs)
+            .unwrap()
+            .properties
+            .insert(rbx_dom_weak::ustr("SelectedCoreObject"), Variant::Ref(respawn_btn));
+
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        ctx.begin_pass(raw);
+        // Simulate `game_keys()` stripping unmodified Event::Key from `i.events`.
+        ctx.input_mut(|i| {
+            i.events.retain(|e| !matches!(e, egui::Event::Key { modifiers, .. } if modifiers.is_none()));
+        });
+
+        let mut gui = Gui::default();
+        let prev = {
+            let mut sh = super::share();
+            let old = (sh.core_menu_open, sh.selection_visible);
+            sh.core_menu_open = true;
+            sh.selection_visible = false;
+            old
+        };
+        gui.navigate(&ctx, &doc);
+        {
+            let mut sh = super::share();
+            sh.core_menu_open = prev.0;
+            sh.selection_visible = prev.1;
+        }
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+
+        assert!(
+            gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "Activated", _) if *r == respawn_btn)),
+            "Gui::navigate must still see Enter from raw.events after game_keys strips i.events: {:?}",
             gui.events
         );
     }

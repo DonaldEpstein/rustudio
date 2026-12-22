@@ -341,6 +341,8 @@ pub struct Editor {
     pub output_view: crate::output_panel::OutputState,
     /// Dragging parts with the Select / Move tool (src/part_drag.rs).
     pub part_drag: Option<crate::part_drag::PartDrag>,
+    /// Persistent per-chunk accelerated solid-terrain triangle cache for part dragging.
+    pub(crate) drag_terrain_cache: crate::part_drag::DragTerrainCache,
     pub explorer: ExplorerState,
     pub props: PropertiesState,
     pub(crate) panel_cache: crate::panel_cache::Panels,
@@ -548,6 +550,8 @@ pub struct RustudioApp {
     applied_theme_rev: u64,
     /// Last `crate::addons::font_config_rev()` applied to `egui_ctx`.
     applied_font_rev: u64,
+    /// Last `(studio_content::generation(), studio_vfs::generation())` applied to `egui_ctx`.
+    applied_studio_content_gen: (u64, u64),
     pub dock: DockState<Tab>,
     pub ed: Box<Editor>,
     /// Keeps the dock, window and view settings (src/layout_store.rs).
@@ -754,7 +758,9 @@ impl RustudioApp {
                 }
             }
             if let Ok(wh) = cc.window_handle() {
-                if !harness.run.no_ui && crate::window_chrome::enabled() {
+                // Resizing also needs to work after switching from a native
+                // title bar to an integrated one. The callback checks the current frame.
+                if !harness.run.no_ui && crate::window_chrome::supports_integrated_frame() {
                     cc.egui_ctx.on_end_pass("window resize", std::sync::Arc::new(crate::window_chrome::resize));
                     #[cfg(windows)]
                     if let RawWindowHandle::Win32(win) = wh.as_raw() {
@@ -847,6 +853,7 @@ impl RustudioApp {
         // built-in keyboard zoom fired whenever ours didn't take the key, and
         // the per-frame sync snapped it back a frame later.
         egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        crate::editor_chrome::configure(egui_ctx);
         rustudio_engine::mouse_lock::note_window(wayland);
         let builtin_tools = rustudio_core::rustudio_settings::BuiltinToolChoices::from_settings();
         let initial_tool = if builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers) {
@@ -906,6 +913,7 @@ impl RustudioApp {
             adorn_picks: Vec::new(),
             output_view: Default::default(),
             part_drag: None,
+            drag_terrain_cache: Default::default(),
             explorer: ExplorerState::default(),
             props: PropertiesState::default(),
             panel_cache: Default::default(),
@@ -1194,6 +1202,10 @@ impl RustudioApp {
             touch_text_menu: Default::default(),
             applied_theme_rev: theme::rev(),
             applied_font_rev: crate::addons::font_config_rev(),
+            applied_studio_content_gen: (
+                rustudio_core::studio_content::generation(),
+                rustudio_core::studio_vfs::generation(),
+            ),
             dock,
             ed,
             layout,
@@ -3384,6 +3396,37 @@ impl Editor {
         self.select_created(vec![r]);
     }
 
+    /// Raycast solid (non-water) terrain triangles up to `max_t`.
+    pub(crate) fn ray_terrain(
+        &self,
+        ray: &rustudio_core::math::Ray,
+        max_t: f32,
+    ) -> Option<(f32, Vec3, Vec3)> {
+        if let Some((vox, _, _)) = self.game.terrain_brushed.as_ref().filter(|(v, _, _)| v.count() > 0) {
+            return crate::part_drag::ray_terrain_surface(vox, ray, max_t);
+        }
+        if let Some((_, _, vox)) = self
+            .game
+            .terrain_drawn
+            .as_ref()
+            .filter(|(id, _, v)| *id == self.game.doc.id && v.count() > 0)
+        {
+            return crate::part_drag::ray_terrain_surface(vox, ray, max_t);
+        }
+        let has_current_drawn = self
+            .game
+            .terrain_drawn
+            .as_ref()
+            .is_some_and(|(id, _, _)| *id == self.game.doc.id);
+        if !has_current_drawn && self.dom_has_terrain() {
+            let vox = self.terrain_voxels();
+            if vox.count() > 0 {
+                return crate::part_drag::ray_terrain_surface(&vox, ray, max_t);
+            }
+        }
+        None
+    }
+
     /// Where a new part lands: the point under the screen centre, snapped.
     pub(crate) fn spawn_point(&mut self, size: Vec3) -> Vec3 {
         self.game.scene.sync(&mut self.game.doc);
@@ -4656,6 +4699,10 @@ impl TabViewer for Viewer<'_> {
             Tab::Script(_) => Some(14.0),
             _ => None,
         }
+    }
+
+    fn paint_active_tab_background(&self, ui: &egui::Ui, rect: egui::Rect) -> bool {
+        crate::editor_chrome::paint(ui.painter(), rect, rustudio_addons::chrome::Role::Caption)
     }
 
     fn paint_tab_icon(&mut self, ui: &mut egui::Ui, tab: &mut Tab, rect: egui::Rect) {
@@ -6390,12 +6437,22 @@ impl RustudioApp {
         let cur_theme_rev = theme::rev();
         if cur_theme_rev != self.applied_theme_rev {
             theme::apply(&ctx);
+            crate::editor_chrome::configure(&ctx);
             self.applied_theme_rev = cur_theme_rev;
         }
         let cur_font_rev = crate::addons::font_config_rev();
-        if rustudio_engine::fallback::poll(&ctx) || cur_font_rev != self.applied_font_rev {
+        let cur_studio_gen = (
+            rustudio_core::studio_content::generation(),
+            rustudio_core::studio_vfs::generation(),
+        );
+        if rustudio_engine::fallback::poll(&ctx)
+            || cur_font_rev != self.applied_font_rev
+            || cur_studio_gen != self.applied_studio_content_gen
+        {
             crate::addons::apply_fonts(&ctx);
             self.applied_font_rev = cur_font_rev;
+            self.applied_studio_content_gen = cur_studio_gen;
+            ctx.request_repaint();
         }
         self.watchdog.begin(ctx.input(|i| !i.viewport().minimized.unwrap_or(false)) && (self.ed.game.play.is_some() || self.ed.harness.run.screenshot.is_some()));
         let ed = &mut self.ed;
@@ -6915,56 +6972,62 @@ impl RustudioApp {
             let side_r = if touch_dev { insets[2] } else { 0.0 };
             let bot_pad = if touch_dev { insets[3] } else { 0.0 };
 
-            egui::Panel::top("menu")
-                .frame(
-                    egui::Frame::new()
-                        .fill(theme::menu_bar())
-                        .inner_margin(egui::Margin {
-                            left: to_i8(6.0 + side_l),
-                            right: to_i8(6.0 + side_r),
-                            top: to_i8(if compact && touch_dev { 1.0 } else if touch_dev { 4.0 } else { 2.0 } + top_pad),
-                            bottom: if compact && touch_dev { 1 } else if touch_dev { 4 } else { 2 },
-                        }),
-                )
-                .show(ui, |ui| {
-                    let _p = rustudio_core::bench::scope("menu_bar");
-                    let _ = ed.studio_menu_bar(ui);
-                });
-            if ed.start.visible {
-                ctx.request_repaint();
-            }
-            egui::Panel::top("testbar")
-                .frame(
-                    egui::Frame::new()
-                        .fill(theme::panel())
-                        .inner_margin(egui::Margin {
-                            left: to_i8(8.0 + side_l),
-                            right: to_i8(8.0 + side_r),
-                            top: if compact { 2 } else { 4 },
-                            bottom: if compact { 2 } else { 4 },
-                        }),
-                )
-                .show(ui, |ui| {
-                    let _p = rustudio_core::bench::scope("test_toolbar");
-                    ed.studio_top_row(ui);
-                });
-            if !ed.ui.space.collapsed() {
-                let pad = if compact || ed.ui.space.icons_only() { 2 } else { 4 };
-                egui::Panel::top("toolbar")
+            crate::editor_chrome::panel(ui, rustudio_addons::chrome::Role::Menu, theme::menu_bar(), |ui, fill| {
+                egui::Panel::top("menu")
                     .frame(
                         egui::Frame::new()
-                            .fill(theme::panel())
+                            .fill(fill)
                             .inner_margin(egui::Margin {
                                 left: to_i8(6.0 + side_l),
                                 right: to_i8(6.0 + side_r),
-                                top: pad,
-                                bottom: pad,
+                                top: to_i8(if compact && touch_dev { 1.0 } else if touch_dev { 4.0 } else { 2.0 } + top_pad),
+                                bottom: if compact && touch_dev { 1 } else if touch_dev { 4 } else { 2 },
                             }),
                     )
                     .show(ui, |ui| {
-                        let _p = rustudio_core::bench::scope("ribbon");
-                        ed.studio_ribbon(ui);
-                    });
+                        let _p = rustudio_core::bench::scope("menu_bar");
+                        let _ = ed.studio_menu_bar(ui);
+                    })
+            });
+            if ed.start.visible {
+                ctx.request_repaint();
+            }
+            crate::editor_chrome::panel(ui, rustudio_addons::chrome::Role::Rail, theme::panel(), |ui, fill| {
+                egui::Panel::top("testbar")
+                    .frame(
+                        egui::Frame::new()
+                            .fill(fill)
+                            .inner_margin(egui::Margin {
+                                left: to_i8(8.0 + side_l),
+                                right: to_i8(8.0 + side_r),
+                                top: if compact { 2 } else { 4 },
+                                bottom: if compact { 2 } else { 4 },
+                            }),
+                    )
+                    .show(ui, |ui| {
+                        let _p = rustudio_core::bench::scope("test_toolbar");
+                        ed.studio_top_row(ui);
+                    })
+            });
+            if !ed.ui.space.collapsed() {
+                let pad = if compact || ed.ui.space.icons_only() { 2 } else { 4 };
+                crate::editor_chrome::panel(ui, rustudio_addons::chrome::Role::Ribbon, theme::panel(), |ui, fill| {
+                    egui::Panel::top("toolbar")
+                        .frame(
+                            egui::Frame::new()
+                                .fill(fill)
+                                .inner_margin(egui::Margin {
+                                    left: to_i8(6.0 + side_l),
+                                    right: to_i8(6.0 + side_r),
+                                    top: pad,
+                                    bottom: pad,
+                                }),
+                        )
+                        .show(ui, |ui| {
+                            let _p = rustudio_core::bench::scope("ribbon");
+                            ed.studio_ribbon(ui);
+                        })
+                });
             } else {
                 ed.plugins_tab_hidden();
                 ed.hud.ribbon_rect = None;
@@ -6972,9 +7035,11 @@ impl RustudioApp {
             }
             let status = ed.ui.show_status_bar && !touch_dev;
             if status {
-                egui::Panel::bottom("status")
-                    .frame(egui::Frame::new().fill(theme::panel_dark()).inner_margin(egui::Margin::symmetric(8, 3)))
-                    .show(ui, |ui| ed.status_bar(ui));
+                crate::editor_chrome::panel(ui, rustudio_addons::chrome::Role::Status, theme::panel_dark(), |ui, fill| {
+                    egui::Panel::bottom("status")
+                        .frame(egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(8, 3)))
+                        .show(ui, |ui| ed.status_bar(ui))
+                });
             }
             ed.native_plugins_bottom_bars(ui);
             (side_l, side_r, if status { 0.0 } else { bot_pad })
@@ -7842,8 +7907,43 @@ impl RustudioApp {
         let work_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
         ed.last_work_ms = work_ms;
         ed.game.quality_frame_cpu_ms = Some(work_ms);
+        #[cfg(target_os = "android")]
+        {
+            rustudio_core::thermal::tick();
+            let mut target_fps = rustudio_core::android_ffi::display_refresh_hz();
+            if let rustudio_core::rustudio_settings::FpsLimit::Cap(cap) =
+                rustudio_core::rustudio_settings::fps_limit_mode()
+            {
+                if cap > 0.0 {
+                    target_fps = target_fps.min(cap);
+                }
+            }
+            if let Some(t_cap) = rustudio_core::thermal::fps_cap() {
+                target_fps = target_fps.min(t_cap);
+            }
+            let target_frame_ms = 1000.0 / target_fps.clamp(15.0, 240.0);
+            let work_ns = (work_ms * 1_000_000.0) as i64;
+            let frame_start_mono_ns = rustudio_core::thermal::monotonic_clock_ns()
+                .saturating_sub(work_ns.max(0));
+            rustudio_core::thermal::report_frame_work(
+                frame_start_mono_ns,
+                work_ms,
+                rustudio_render::gpu_timing::last_scene_ms(),
+                target_frame_ms,
+            );
+        }
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
+            if rustudio_core::thermal::take_memory_trim_request() {
+                rustudio_core::assets::clear_mesh_triangles_cache();
+                rustudio_engine::gui::clear_measured_cache();
+                rustudio_engine::bytecode_cache::clear_memory();
+                rustudio_core::heap::trim();
+                log::info!(
+                    target: "rustudio::mem",
+                    "trimmed loose CPU caches after thermal escalation"
+                );
+            }
             rustudio_core::android_telemetry::record_frame(dt * 1000.0, work_ms);
             let mode = if ed.game.is_playing() {
                 "play"
@@ -7895,6 +7995,7 @@ impl RustudioApp {
             && !ed.game.assets.busy()
             && !ed.props.has_pending_decal_replaces()
             && !ed.game.textures.decoding()
+            && !ed.game.materials_busy()
             && ed.harness.run.screenshot.is_none()
             && ed.harness.selftest.is_none()
             && !ed.game.account.busy()
@@ -7907,6 +8008,7 @@ impl RustudioApp {
             || ed.game.assets.busy()
             || ed.props.has_pending_decal_replaces()
             || ed.game.textures.decoding()
+            || ed.game.materials_busy()
             || ctx.input(|i| i.pointer.any_down() || !i.keys_down.is_empty())
             || ed.virtual_mouse.has_active_touch()
             || ed.harness.run.screenshot.is_some()
