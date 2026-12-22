@@ -4479,6 +4479,7 @@ impl Game {
                 ctx.request_repaint();
             }
             let mut hl = self.highlight_draws();
+            let place_highlights = hl.len();
             if !self.extra_highlights.is_empty() {
                 let room = rustudio_render::highlight::MAX.saturating_sub(hl.len());
                 hl.extend(self.extra_highlights.iter().take(room).cloned());
@@ -4501,7 +4502,10 @@ impl Game {
                     );
                     // Post chain, always-on-top adornments, and highlights combined
                     // into a single post encoder and render-thread submission.
-                    r.finish_frame_with_overlays(rs, &self.frame_adorn, &hl);
+                    r.finish_frame_with_overlays(rs, &self.frame_adorn, &hl, place_highlights);
+                    if r.effects_need_repaint() {
+                        ctx.request_repaint();
+                    }
                 }
             }
         }
@@ -7590,7 +7594,10 @@ impl Game {
                         *forcefield_clock,
                     );
                 }
-                r.finish_frame_with_overlays(rs, adorn_list, &hl);
+                r.finish_frame_with_overlays(rs, adorn_list, &hl, hl.len());
+                if r.effects_need_repaint() {
+                    ctx.request_repaint();
+                }
                 if extra_active {
                     r.end_extra_viewport(slot);
                 }

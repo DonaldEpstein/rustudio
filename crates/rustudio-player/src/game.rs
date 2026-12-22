@@ -469,7 +469,14 @@ impl Game {
             // The driver's pipeline cache from the last run, before the
             // first pipelines are made (pipeline_cache.rs).
             rustudio_render::pipeline_cache::init(&rs.device, &rs.adapter.get_info(), rustudio_core::assets::cache_dir());
-            Renderer::with_caps_boxed(&rs.device, &rs.queue, &caps)
+            #[allow(unused_mut)]
+            let mut renderer = Renderer::with_caps_boxed(&rs.device, &rs.queue, &caps);
+            // RUSTUDIO_RESHADE_PATH / _PRESET: effects for this run.
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+            if let Some(config) = rustudio_render::reshade::Config::from_env() {
+                renderer.set_reshade(rs, Some(config));
+            }
+            renderer
         });
         let automatic_quality = match gpu_name.as_deref() {
             Some(name) => rustudio_render::quality::Automatic::for_gpu(name),

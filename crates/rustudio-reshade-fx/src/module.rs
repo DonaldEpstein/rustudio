@@ -189,6 +189,22 @@ impl Uniform {
     pub fn source(&self) -> &str {
         self.annotations.text("source")
     }
+
+    /// Puts components (as the bits of the uniform's type) into an effect's
+    /// uniform block; for an array those of element `element`.
+    pub fn write(&self, block: &mut [u8], element: u32, bits: &[u32]) {
+        let (rows, cols) = (u32::from(self.ty.rows), u32::from(self.ty.cols));
+        // (a matrix row and an array element start at 16 bytes each)
+        let is_matrix = self.ty.is_matrix() && rows > 1;
+        let start = self.offset + element * if is_matrix { rows * 16 } else { 16 };
+        for (i, b) in (0..rows * cols).zip(bits) {
+            let at = start + if is_matrix { i / cols * 16 + i % cols * 4 } else { i * 4 };
+            let value = if self.ty.is_boolean() { u32::from(*b != 0) } else { *b };
+            if let Some(to) = block.get_mut(at as usize..at as usize + 4) {
+                to.copy_from_slice(&value.to_ne_bytes());
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -339,6 +355,21 @@ pub struct Effect {
 }
 
 impl Effect {
+    /// The uniform block with every uniform's first value.
+    pub fn uniform_block(&self) -> Vec<u8> {
+        let mut block = vec![0; self.uniform_size as usize];
+        for u in &self.uniforms {
+            if u.ty.is_array() {
+                for (i, item) in (0..u.ty.array).zip(&u.initial.items) {
+                    u.write(&mut block, i, &item.v);
+                }
+            } else {
+                u.write(&mut block, 0, &u.initial.v);
+            }
+        }
+        block
+    }
+
     pub fn texture(&self, unique_name: &str) -> Option<&Texture> {
         self.textures.iter().find(|t| t.unique_name == unique_name)
     }

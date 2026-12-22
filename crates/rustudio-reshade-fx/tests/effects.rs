@@ -135,6 +135,14 @@ technique Glow < ui_label = "Glow!"; ui_tooltip = "It glows."; >
     assert_eq!(e.uniforms[5].initial.items.len(), 3);
     assert_eq!(e.uniforms[6].source(), "timer");
 
+    let block = e.uniform_block();
+    let at = |byte: usize| u32::from_ne_bytes(block[byte..byte + 4].try_into().unwrap());
+    assert_eq!([0, 16, 20, 24].map(|b| f32::from_bits(at(b))), [1.5, 1.0, 0.5, 0.25]);
+    assert_eq!((at(28), at(32)), (1, 1));
+    // (matrix rows and array elements 16 bytes apart)
+    assert_eq!([48, 52, 68, 108].map(|b| f32::from_bits(at(b))), [1.0, 0.0, 1.0, 1.0]);
+    assert_eq!([112, 128, 144].map(|b| f32::from_bits(at(b))), [0.25, 0.5, 0.25]);
+
     let half = e.texture("V__HalfTex").unwrap();
     assert_eq!((half.width, half.height, half.levels, half.format), (960, 540, 4, Format::Rgba16F));
     assert!(half.render_target);
