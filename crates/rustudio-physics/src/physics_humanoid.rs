@@ -701,6 +701,8 @@ impl Repl {
 #[derive(Default)]
 pub struct Handover {
     repl: Repl,
+    /// The parts it is rigidly joined with on the client (`joined`).
+    assembly: HashSet<Ref>,
 }
 
 fn handover_net() -> (f64, f64) {
@@ -723,6 +725,25 @@ impl Handover {
         let o = (pose(&owner.0), owner.1, owner.2);
         let sh = (pose(&shown), owner.1, owner.2);
         self.repl.frame_net(now, handover_net(), o, sh).map(|(p, _, _)| xform(&p))
+    }
+
+    /// Takes the parts of the client copy's assembly and returns whether they changed. If they
+    /// did, the samples of the old assembly are dropped and the buffer starts over, so the copy
+    /// stands still until states sent after the change arrive [Studio Play 2026-12-22, a dead
+    /// R6 character whose limb Motor6Ds are replaced by BallSocketConstraints as it is thrown
+    /// upwards: every part of the client's copy stands still for about 0.25 s, then follows the
+    /// server. A root part welded to the torso 8 studs away never goes back to where it was].
+    pub fn joined(&mut self, parts: Vec<Ref>) -> bool {
+        let parts: HashSet<Ref> = parts.into_iter().collect();
+        if parts == self.assembly {
+            return false;
+        }
+        let changed = !self.assembly.is_empty();
+        if changed {
+            self.repl = Repl::default();
+        }
+        self.assembly = parts;
+        changed
     }
 }
 
@@ -3902,4 +3923,39 @@ pub fn extract_client_movers(
     }
     specs.sort_by_key(|s| rbx_dom_weak::ref_order(s.inst));
     specs
+}
+
+#[cfg(test)]
+mod handover_tests {
+    use super::*;
+
+    /// When a dead character's root part is welded to its torso, the client's
+    /// copy never goes back to where the root was before, however many of those
+    /// poses were still to be shown.
+    #[test]
+    fn a_handed_over_part_drops_the_poses_of_its_old_assembly() {
+        let at = |y: f32| Xform { pos: Vec3::new(0.0, y, 0.0), rot: Mat3::IDENTITY };
+        let (root, torso, arm) = (Ref::new(), Ref::new(), Ref::new());
+        let mut h = Handover::default();
+        let mut now = 0.0;
+        let mut frame = |h: &mut Handover, parts: &[Ref], owner: f32, shown: &mut f32| {
+            now += 1.0 / 60.0;
+            h.joined(parts.to_vec());
+            if let Some(x) = h.frame(now, (at(owner), Vec3::ZERO, Vec3::ZERO), at(*shown)) {
+                *shown = x.pos.y;
+            }
+        };
+        let mut shown = 10.0;
+        for _ in 0..60 {
+            frame(&mut h, &[root, torso, arm], 10.0, &mut shown);
+        }
+        assert_eq!(shown, 10.0);
+        // The client's own weld puts its copy at the torso.
+        shown = 1.0;
+        for i in 0..60 {
+            frame(&mut h, &[torso, root], 0.5, &mut shown);
+            assert!((0.5..=1.0).contains(&shown), "frame {i}: {shown}");
+        }
+        assert_eq!(shown, 0.5);
+    }
 }

@@ -24783,6 +24783,44 @@ mod weld_offset_tests {
         assert_eq!(line(&out, "SUSPENSION"), "ok");
     }
 
+    /// A Weld added between two parts that a Motor6D already joins holds them
+    /// from then on (`body::outranked_joint`), whether or not more parts hang
+    /// on the one that moves. The assembly keeps its root, which is not the
+    /// Massless part.
+    #[test]
+    fn a_weld_takes_over_from_the_motor_between_its_parts() {
+        let out = run(|_| {}, r#"
+            for _, hung in {false, true} do
+                local function part(name)
+                    local p = Instance.new("Part")
+                    p.Name, p.Size, p.CFrame = name, Vector3.new(2, 2, 1), CFrame.new(0, 100, 0)
+                    p.Parent = workspace
+                    return p
+                end
+                local function join(kind, a, b, c0)
+                    local w = Instance.new(kind)
+                    w.C0 = c0
+                    w.Part0, w.Part1 = a, b
+                    w.Parent = a
+                    return w
+                end
+                local root, torso = part("HumanoidRootPart"), part("Torso")
+                root.Massless = true
+                local motor = join("Motor6D", root, torso, CFrame.new(0, -3, 0))
+                if hung then
+                    join("Weld", root, part("Hung"), CFrame.new(0, 1, 0))
+                end
+                local at = torso.CFrame
+                assert((root.Position - torso.Position - Vector3.new(0, 3, 0)).Magnitude < 0.001, "joined by the motor")
+                join("Weld", torso, root, CFrame.new())
+                assert(torso.CFrame == at, "the torso moved")
+                assert((root.Position - torso.Position).Magnitude < 0.001, tostring(hung) .. " " .. tostring(root.Position))
+            end
+            print("WELD", "ok")
+        "#);
+        assert_eq!(line(&out, "WELD"), "ok");
+    }
+
     /// Studio 0.747 (a Studio server): a
     /// WeldConstraint takes its parts' offset when it becomes active (both
     /// parts in the Workspace) and keeps it while out of the Workspace; a

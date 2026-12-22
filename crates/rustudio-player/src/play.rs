@@ -7624,6 +7624,17 @@ impl Game {
                 continue;
             };
             let owner = Xform::from_cframe(&cf);
+            // Its joints on the client changed, for example because a script replaced the
+            // limbs' Motor6Ds. All its parts take the server's pose of this frame together and
+            // hold it. (In Studio they hold the pose their client last showed. This copy only
+            // has the buffered limb poses, which are behind what the Animator showed on the
+            // player's screen.)
+            let joined = s.other_doc.as_ref().is_some_and(|d| {
+                h.joined(rustudio_engine::runtime::domains::world::part::with_graph(d, |g| g.assembly(c)))
+            });
+            if joined {
+                writes.push((c, owner));
+            }
             let (v, w) = s.physics.part_motion(*r).unwrap_or((Vec3::ZERO, Vec3::ZERO));
             let shown = s
                 .other_doc

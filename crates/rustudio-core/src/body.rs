@@ -86,6 +86,40 @@ pub fn joint_enabled(doc: &Document, j: Ref) -> bool {
     }
 }
 
+/// Joint class priority for multi-anchor claiming and spanning-tree selection
+/// (adapted from roblox-engine-emulator src/world/joints.rs). The JointInstance
+/// welds share one rank: the later-made one wins between them (REE
+/// tools/parity/expected/assembly_roots.txt "k Weld-ManualWeld U=B").
+pub fn union_rank(class: &str) -> u8 {
+    match class {
+        "Weld" | "ManualWeld" | "Snap" | "Glue" | "ManualGlue" => 0,
+        "RigidConstraint" => 1,
+        "WeldConstraint" => 2,
+        "Motor" => 3,
+        "Motor6D" => 4,
+        "AnimationConstraint" => 5,
+        _ => 6,
+    }
+}
+
+/// Whether one of `incident` (the live rigid joints at one of `joint`'s parts)
+/// joins the same two parts and ranks ahead of `joint` (`union_rank`). That one
+/// then holds the parts, and `joint` moves neither of them. A Weld added
+/// between a Motor6D's two parts takes over in the same frame, even while the
+/// motor's Transform is still changing [Studio Play 2026-12-22, a dead R6
+/// character given a Weld beside its RootJoint: root and torso meet in that
+/// frame on the server and the client, and the Transform takes another 0.1 s to
+/// fade from 1.40 rad].
+pub fn outranked_joint(doc: &Document, joint: Ref, mut incident: impl Iterator<Item = Ref>) -> bool {
+    let Some(rank) = doc.class_of(joint).map(|c| union_rank(c.as_str())).filter(|r| *r > 0) else { return false };
+    let Some((a, b)) = joint_parts(doc, joint) else { return false };
+    incident.any(|j| {
+        j != joint
+            && doc.class_of(j).is_some_and(|c| union_rank(c.as_str()) < rank)
+            && joint_parts(doc, j).is_some_and(|ends| ends == (a, b) || ends == (b, a))
+    })
+}
+
 /// A saved ManualWeld can close a loop through a scripted Weld (the Racing
 /// car's rear suspension). If the Weld's other side is already reachable,
 /// let it place this part, independent of the order of siblings in the file.
