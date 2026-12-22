@@ -33,7 +33,7 @@ pub struct RunHarness {
     /// Studio playtest's do), not from program start.
     pub from_play: bool,
     pub play_started: Option<Instant>,
-    /// `--playtest-only`: the run ends when Play stops (Leave or window close)
+    /// `--playtest-only`: the run ends when Play does (Leave or window close)
     /// and fails when Play never started (tick_before_shot).
     pub playtest_only: bool,
     /// Play has been seen running in this `--playtest-only` run.
@@ -114,6 +114,12 @@ pub fn resolve_show_core_gui(cli: Option<bool>, env: Option<&str>, headless: boo
 }
 
 impl RunHarness {
+    /// `--playtest-only`: Play ran and has ended (not the gap between a
+    /// teleport's two sessions).
+    pub fn playtest_over(&self, game: &Game) -> bool {
+        self.playtest_seen && !game.is_playing() && !game.is_play_starting()
+    }
+
     /// Whether StudioTestService:EndTest ends the whole run here (a --no-ui
     /// run, or any run with --result) rather than only stopping Play.
     pub fn ends_on_end_test(&self) -> bool {
@@ -366,15 +372,13 @@ impl RunHarness {
                 return Some("seconds");
             }
         }
-        // --playtest-only: Play has to be running on the first tick after
-        // it was requested (start_play is synchronous); the run ends once it
-        // stops (Leave or window close).
+        // --playtest-only: the run ends once Play has (Leave or window close).
         if self.playtest_only && self.play_started.is_some() {
-            if game.is_playing() {
-                self.playtest_seen = true;
-            } else if self.playtest_seen {
+            self.playtest_seen |= game.is_playing();
+            if self.playtest_over(game) {
                 return Some("playtest-end");
-            } else {
+            }
+            if !self.playtest_seen && !game.is_play_starting() {
                 return Some("playtest-failed");
             }
         }

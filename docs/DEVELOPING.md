@@ -79,11 +79,12 @@ rustudio place.rbxl --play-only --window 1914x718 --device iphone_14 --portrait 
 # heights and TextBounds follow the device px as Roblox's do.
 rustudio place.rbxl --headless --play-only --window 1200x900 --device-scale 1.5 \
   --screenshot hidpi.png --shot-after 2
-# One window straight into Play Solo, with only the game view (no editor UI). The
-# place file is read, never saved; Leave in the in-game menu or closing the window
-# ends the run (exit 0). If Play does not start, it exits 1. It takes no
-# --self-test / --bench / --ui-shots / --demo / --play-multi / --team-create and
-# only one client: a playtest window is a normal Play.
+# One window straight into Play Solo, with only the game (no editor UI, plugins or
+# addons) and your own settings, account and sound. Studio's shortcuts go to the
+# game. The place file is read, never saved. Leave in the in-game menu or closing
+# the window stops Play (BindToClose runs; closing again ends it at once) and exits
+# 0; a place that can't be played exits 2, Play that doesn't start 1. The capture
+# and input options above work with it; other modes, --device and --plugin don't.
 rustudio --playtest-only place.rbxl
 rustudio --write-corpus tools/fidelity/corpus # regenerate the demo / control places
 cargo test --workspace # unit tests (undo/redo, files, Luau runtime, physics, meshes, FBX, GUI, PKCE)

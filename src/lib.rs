@@ -537,7 +537,7 @@ fn restore_parent_fds() {}
 fn is_test_run(argv: &[String]) -> bool {
     let has = |f: &str| argv.iter().any(|a| a == f);
     ["--screenshot", "--self-test", "--bench", "--profile-capture", "--ui-shots", "--result", "--fail-on-error"].iter().any(|f| has(f))
-        || ((has("--no-ui") || has("--play-only")) && has("--seconds"))
+        || ((has("--no-ui") || has("--play-only") || has("--playtest-only")) && has("--seconds"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -610,7 +610,10 @@ pub fn run() -> eframe::Result<()> {
         // No update check (and so no "Update available" notice in the
         // corner) in headless and harness runs: their captures are compared
         // picture by picture.
-        if (headless || is_test_run(&argv)) && std::env::var_os("RUSTUDIO_NO_UPDATE_CHECK").is_none() {
+        // (nor in --playtest-only: its window shows the game alone)
+        if (headless || is_test_run(&argv) || argv.iter().any(|a| a == "--playtest-only"))
+            && std::env::var_os("RUSTUDIO_NO_UPDATE_CHECK").is_none()
+        {
             std::env::set_var("RUSTUDIO_NO_UPDATE_CHECK", "1");
         }
     }
@@ -1338,17 +1341,19 @@ pub fn run() -> eframe::Result<()> {
             eprintln!("--playtest-only: no such place file: {}", place.display());
             std::process::exit(2);
         }
-        let clashes = [
-            ("--self-test", selftest.is_some()),
-            ("--ui-shots", ui_shots.is_some()),
-            ("--bench", bench.is_some()),
-            ("--profile-capture", profile_capture.is_some()),
-            ("--demo", demo),
-            ("--play-multi", start_play_multi.is_some()),
-            ("--team-create", team_create.is_some()),
+        use rustudio_core::doc::{DocKind, Document};
+        if !matches!(Document::kind_for(place), Some((DocKind::Place, _))) {
+            eprintln!("--playtest-only: not a place file (.rbxl or .rbxlx): {}", place.display());
+            std::process::exit(2);
+        }
+        // What it leaves out: other modes, the editor's UI, plugins and addons.
+        const CLASHES: &[&str] = &[
+            "--self-test", "--ui-shots", "--bench", "--profile-capture", "--demo", "--play-multi", "--clients",
+            "--team-create", "--open-roblox", "--roblox-picker", "--device", "--overlays", "--plugin",
+            "--installed-plugin", "--plugins-dir", "--addon", "--with-addons",
         ];
-        if let Some((flag, _)) = clashes.iter().find(|(_, on)| *on) {
-            eprintln!("--playtest-only: a window and one Play session only; not with {flag}");
+        if let Some(flag) = argv.iter().find(|a| CLASHES.contains(&a.as_str())) {
+            eprintln!("--playtest-only: one window with one Play session only; not with {flag}");
             std::process::exit(2);
         }
     }
@@ -1449,10 +1454,11 @@ pub fn run() -> eframe::Result<()> {
         None => [1600.0, 900.0],
     };
     // Studio Settings: the user's for plain runs (src/studio_settings.rs).
-    studio_settings::init(layout_store::person_run(&harness));
+    let user_settings = layout_store::enabled(&harness) || harness.person_playtest();
+    studio_settings::init(user_settings);
     // rustudio's own options: likewise only for runs a person drives, never
     // under RUSTUDIO_DETERMINISTIC (crates/rustudio-core/src/rustudio_settings.rs).
-    rustudio_core::rustudio_settings::init(layout_store::person_run(&harness));
+    rustudio_core::rustudio_settings::init(user_settings);
     if layout_store::enabled(&harness) {
         android_bridge::set_orientation(rustudio_core::rustudio_settings::rotation_lock_mode());
     }
