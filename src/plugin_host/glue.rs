@@ -111,6 +111,10 @@ impl Editor {
     pub fn sync_native_builtins(&mut self) {
         use super::builtin_suite;
         use crate::app::{Tab, Tool};
+        // A playtest runs no plugins: no native builtin is loaded.
+        if self.harness.run.playtest_only {
+            return;
+        }
         let draggers_was_loaded = self.native_tool_loaded(builtin_suite::DRAGGERS_ID);
         let mut reqs = Vec::new();
         let is_playing = self.game.is_playing();
