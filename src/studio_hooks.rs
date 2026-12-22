@@ -156,6 +156,7 @@ impl Editor {
             }
         }
         self.weld_place = None;
+        self.suspend_edit_tools();
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         self.with_game_host(|game, host| {
@@ -167,6 +168,7 @@ impl Editor {
                 game.start_play(mode, host, clear_output, live_ids);
             }
         });
+        self.sync_play_tools();
     }
 
     pub fn start_play_multi(&mut self, client_count: usize) {
@@ -195,6 +197,7 @@ impl Editor {
                 .refresh_avatar_if_stale(std::time::Duration::from_secs(15));
         }
         self.weld_place = None;
+        self.suspend_edit_tools();
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         let count = client_count.min(8);
@@ -218,6 +221,7 @@ impl Editor {
                 }
             }
         });
+        self.sync_play_tools();
     }
 
     pub fn add_play_client(&mut self) -> Option<usize> {
@@ -273,6 +277,7 @@ impl Editor {
 
     pub fn stop_play(&mut self) {
         self.with_game_host(|game, host| game.stop_play(host));
+        self.sync_play_tools();
         self.flush_pending_asset_retries_for_play();
         self.weld_place = None;
         self.release_anim_editor_for_play();
@@ -326,6 +331,7 @@ impl Editor {
         self.with_game_host(|game, host| game.play_tick(ctx, dt, host, no_ui, shift));
         self.finish_close();
         self.teleport_tick();
+        self.sync_play_tools();
         self.finish_stopped_plugin_playtest();
     }
 
@@ -336,6 +342,7 @@ impl Editor {
         self.with_game_host(|game, host| game.play_tick_hidden(dt, host, no_ui));
         self.finish_close();
         self.teleport_tick();
+        self.sync_play_tools();
         self.finish_stopped_plugin_playtest();
     }
 

@@ -5,6 +5,7 @@ pub mod account;
 pub mod asset_report;
 pub mod device_view;
 pub mod edit_audio;
+mod editor_edits;
 pub mod emote_wheel;
 pub mod game;
 pub mod game_view;

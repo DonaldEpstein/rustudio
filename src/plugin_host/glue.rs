@@ -141,12 +141,13 @@ impl Editor {
         if !self.native_tool_loaded(builtin_suite::RIG_BUILDER_ID) {
             self.chars.open = false;
         }
+        let edit_tool = *self.edit_tool_mut();
         if !self.native_tool_loaded(builtin_suite::DRAGGERS_ID) {
-            if matches!(self.tool, Tool::Select | Tool::Move | Tool::Scale | Tool::Rotate) {
-                self.tool = Tool::None;
+            if matches!(edit_tool, Tool::Select | Tool::Move | Tool::Scale | Tool::Rotate) {
+                self.set_edit_tool(Tool::None);
             }
-        } else if !draggers_was_loaded && self.tool == Tool::None && self.plugins.active_plugin().is_none() {
-            self.tool = Tool::Select;
+        } else if !draggers_was_loaded && edit_tool == Tool::None && self.plugins.active_plugin().is_none() {
+            self.set_edit_tool(Tool::Select);
         }
         self.sync_native_plugin_widgets();
     }
@@ -1072,14 +1073,14 @@ impl Editor {
                     let native_draggers = self.native_tool_loaded(super::builtin_suite::DRAGGERS_ID);
                     match tool.as_str() {
                         "Select" | "Move" | "Scale" | "Rotate" if !native_draggers => {
-                            self.tool = Tool::None;
+                            self.set_edit_tool(Tool::None);
                         }
-                        "Select" => self.tool = Tool::Select,
-                        "Move" => self.tool = Tool::Move,
-                        "Scale" => self.tool = Tool::Scale,
-                        "Rotate" => self.tool = Tool::Rotate,
-                        "Transform" => self.tool = Tool::Transform,
-                        "None" => self.tool = Tool::None,
+                        "Select" => self.set_edit_tool(Tool::Select),
+                        "Move" => self.set_edit_tool(Tool::Move),
+                        "Scale" => self.set_edit_tool(Tool::Scale),
+                        "Rotate" => self.set_edit_tool(Tool::Rotate),
+                        "Transform" => self.set_edit_tool(Tool::Transform),
+                        "None" => self.set_edit_tool(Tool::None),
                         "Group" => self.run_action("group"),
                         "Ungroup" => self.run_action("ungroup"),
                         _ => {}

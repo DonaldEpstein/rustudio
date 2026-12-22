@@ -269,6 +269,10 @@ pub struct Editor {
     pub(crate) lock_return_tool: Option<Tool>,
     /// Roblox dragger stem active before entering `Tool::Lock`, restored on exit.
     pub(crate) lock_return_dragger: Option<&'static str>,
+    /// The tools Edit had, while a playtest runs (src/play_tools.rs).
+    pub(crate) edit_tools: Option<crate::play_tools::EditTools>,
+    /// Each Play Client window's drag, hover and selection box, by client id.
+    pub(crate) client_tools: Vec<(u64, crate::play_tools::ToolView)>,
     /// Native interactive Weld placement mode (matching Roblox Studio's
     /// `ConstraintTool.rbxm`): `None` = inactive, `Some(None)` = waiting for
     /// `Part0`, `Some(Some(part0))` = waiting for `Part1`.
@@ -867,6 +871,8 @@ impl RustudioApp {
             tool: initial_tool,
             lock_return_tool: None,
             lock_return_dragger: None,
+            edit_tools: None,
+            client_tools: Vec::new(),
             weld_place: None,
             collisions: mech::COLLISIONS_ON_BY_DEFAULT,
             join_surfaces: mech::JOIN_SURFACES_ON_BY_DEFAULT,
@@ -4110,7 +4116,7 @@ impl Editor {
         self.pinch_scale = None;
             self.part_drag = None;
             self.marquee = None;
-            if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers) {
+            if self.roblox_draggers() {
                 self.lock_return_dragger = self.active_roblox_dragger_stem();
                 self.lock_return_tool = (self.tool != Tool::None).then_some(self.tool);
             } else {
@@ -4128,7 +4134,7 @@ impl Editor {
         }
         let prev_dragger = self.lock_return_dragger.take();
         let prev_tool = self.lock_return_tool.take();
-        if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers) {
+        if self.roblox_draggers() {
             self.tool = prev_tool
                 .filter(|t| !matches!(t, Tool::Select | Tool::Move | Tool::Scale | Tool::Rotate | Tool::Lock))
                 .unwrap_or(Tool::None);
@@ -4138,7 +4144,7 @@ impl Editor {
                 }
             }
         } else {
-            let native_draggers = self.native_tool_loaded(crate::plugin_host::builtin_suite::DRAGGERS_ID);
+            let native_draggers = self.native_draggers();
             self.tool = match prev_tool {
                 Some(t)
                     if t != Tool::Lock
@@ -4287,14 +4293,12 @@ impl Editor {
         self.hud.status_drawn = true;
         ui.horizontal_centered(|ui| {
             self.live_status_ui(ui);
-            let sel = self.game.doc.selection.len();
+            let sel = self.inspected_doc().selection.len();
             if let Some(s) = self.game.play_status() {
                 ui.label(RichText::new(format!("● {s}")).color(theme::error()).strong());
                 ui.separator();
             }
-            let tool_label = if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers)
-                && self.tool == Tool::None
-            {
+            let tool_label = if self.roblox_draggers() && self.tool == Tool::None {
                 self.active_roblox_dragger_label().unwrap_or(self.tool.label())
             } else {
                 self.tool.label()
@@ -4834,14 +4838,7 @@ impl TabViewer for Viewer<'_> {
                         d.insert_temp(key, zones);
                     });
                 }
-                self.ed.game.render_client_window_opts(
-                    ui,
-                    idx,
-                    self.ed.harness.run.started,
-                    self.ed.ui.play_client_frame_dt,
-                    is_focused,
-                    in_app,
-                );
+                self.ed.client_view_ui(ui, idx, is_focused, in_app);
             }
             Tab::Explorer if self.window.is_none() => self.ed.docked_panel(ui, *tab, Editor::explorer_ui),
             Tab::Explorer => self.ed.explorer_ui(ui),
@@ -6661,6 +6658,7 @@ impl RustudioApp {
         if play_starting {
             ctx.request_repaint();
         }
+        ed.sync_play_tools();
         if ed.game.play.is_some() && !rustudio_core::profiler::pixel_inspect::freeze_frame() {
             ed.game.pre_capture_focused_client_input(&ctx);
             let step = ed.game.play_step(dt);
@@ -6759,7 +6757,7 @@ impl RustudioApp {
                 ed.project_choice = None;
             }
         }
-        ed.sync_explorer_to_selection();
+        ed.in_inspected_view(Editor::sync_explorer_to_selection);
         {
             let _p = rustudio_core::bench::scope("scene_sync");
             ed.game.scene.sync(&mut ed.game.doc);

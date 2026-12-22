@@ -293,6 +293,7 @@ impl Drop for PlayWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rbx_dom_weak::{types::Variant, InstanceBuilder};
 
     /// Review Focus 3: the fixed simulation's clock and callbacks live in the
     /// Game the worker owns, so a threaded Play runs 60 simulation frames a
@@ -1018,6 +1019,70 @@ sg:WaitForChild("RowFrame"):AddTag("Row")
         assert_eq!(gap, Some([50.0, 0.0]), "B beside A in the styled row on the mirror");
     }
 
+    /// An edit to a client's mirror made before that client's next frame is
+    /// drained in the same UI pass still reaches the client, and only it.
+    #[test]
+    fn client_window_edits_reach_only_their_client_thread() {
+        let mut game = Game::new(None);
+        game.default_player_scripts = false;
+        let ws = game.doc.workspace().unwrap();
+        game.doc.insert(ws, InstanceBuilder::new("Part").with_name("Target").with_property("Anchored", true));
+        game.start_play_multi_threaded(2, &mut (), false, None);
+        let _ = game.on_play_worker(|g| {
+            let s = g.play.as_mut().unwrap();
+            s.multi_window = true;
+            s.showing = Side::Server;
+        });
+        let find = |doc: &Document| doc.workspace().and_then(|ws| doc.find_named(ws, "Target"));
+        let until = |game: &mut Game, what: &str, done: &mut dyn FnMut(&mut Game) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                game.frame_no += 1;
+                game.threaded_step(PlayKeyboard::unfocused(), 1.0 / 60.0, &mut ());
+                if done(game) {
+                    return;
+                }
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        until(&mut game, "both windows show the part", &mut |g| {
+            g.drain_play_clients_for_render(None);
+            let s = g.play.as_ref().unwrap();
+            s.multi_window && s.client_windows.len() == 2 && s.client_windows.iter().all(|w| find(&w.doc).is_some())
+        });
+
+        // (windows made this late are in the order their first frames came)
+        let id = game.play_thread.as_ref().unwrap().local_clients[0].client_id;
+        let windows = &mut game.play.as_mut().unwrap().client_windows;
+        windows.sort_by_key(|w| w.client_id != id);
+        let win = &mut windows[0];
+        let part = find(&win.doc).unwrap();
+        win.doc.set_prop_live(part, rbx_dom_weak::ustr("Transparency"), Variant::Float32(0.5));
+        win.doc.selection = vec![part];
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        game.frame_no += 1;
+        game.drain_play_clients_for_render(Some(0));
+
+        let at = |v: &str| format!("assert(workspace.Target.Transparency == {v})");
+        until(&mut game, "the client heard the edit", &mut |g| {
+            g.threaded_luau_client(0, &at("0.5"), rustudio_engine::runtime::security::COMMAND).is_none()
+        });
+        let other = game.threaded_luau_client(1, &at("0"), rustudio_engine::runtime::security::COMMAND);
+        assert_eq!(other, None, "the other client");
+        let server = game.threaded_luau(Side::Server, &at("0"), rustudio_engine::runtime::security::COMMAND);
+        assert_eq!(server, None, "the server");
+        assert_eq!(game.play.as_ref().unwrap().client_windows[0].doc.selection, vec![part]);
+
+        // The server's own selection reaches the server's DataModel.
+        let part = find(&game.doc).unwrap();
+        game.doc.selection = vec![part];
+        until(&mut game, "the server heard the selection", &mut |g| {
+            g.on_play_worker(|g| g.doc.selection.clone()) == Some(vec![part])
+        });
+        game.stop_play(&mut ());
+    }
+
     /// Parallel multi-client Play (`fixed_dt = None`, 2 clients): each client
     /// runs on its own OS thread via `LocalTransport`, replicates instances and
     /// RemoteEvents with the server, evaluates client Luau independently,
@@ -1410,8 +1475,8 @@ sg:WaitForChild("RowFrame"):AddTag("Row")
     }
 }
 use egui::Rect;
-use rbx_dom_weak::{Instance, InstanceBuilder, Ustr, types::{Ref, Variant}};
-use rustudio_core::{doc::{Document, Mark, Marks, Reader}, log::LogLine};
+use rbx_dom_weak::types::Ref;
+use rustudio_core::{doc::{Document, Reader}, log::LogLine};
 use rustudio_engine::{
     gui::{GuiBox, GuiEvent},
     runtime::{RunMode, Side},
@@ -1422,6 +1487,7 @@ use rustudio_render::{
 };
 
 use crate::{
+    editor_edits::{apply_doc_edits, take_doc_edits, EditorEdit},
     game::GameHost,
     keys::PhysicalKeys,
     play::{PlayKeyboard, PlaySession, game::{Flash, PlayInput}},
@@ -1573,6 +1639,10 @@ pub(crate) struct ThreadedPlay {
     /// `game:Shutdown()` so `threaded_step` can run `stop_play(host)` while
     /// `main.play` (`saved_doc` / `saved_cam`) is still intact.
     leave_requested: bool,
+    /// Editor changes to a client's mirror found when its next frame arrived
+    /// (made earlier in the same UI pass), waiting for the next dispatch:
+    /// `(client_id, edits)`.
+    early_client_edits: Vec<(u64, Vec<EditorEdit>)>,
     /// Opt-in `RUSTUDIO_STALL_TRACE` timestamps for Main client-frame staleness.
     stall_last_main_at: Option<rustudio_core::time::Instant>,
     stall_last_client_apply_at: Option<rustudio_core::time::Instant>,
@@ -2291,152 +2361,36 @@ impl Input {
     }
 }
 
-enum EditorEdit {
-    Name(Ref, String),
-    Property(Ref, Ustr, Option<Variant>),
-    Tree(Vec<Instance>),
-    Remove(Ref),
-}
-
 struct EditorEdits {
     side: Side,
     edits: Vec<EditorEdit>,
-    /// Edits made in Explorer/Properties while inspecting a specific Client
-    /// window's DataModel in `multi_window` mode (`(client_id, edits)`).
+    /// Edits made to a specific Client window's DataModel (Explorer,
+    /// Properties, the transform tools) in `multi_window` mode
+    /// (`(client_id, edits)`).
     client_edits: Vec<(u64, Vec<EditorEdit>)>,
 }
 
-fn take_doc_edits(doc: &mut Document) -> Vec<EditorEdit> {
-    let marks = doc.marks_for(Reader::RenderSnapshot);
-    let mut edits = Vec::new();
-    let mut seen_props = rustc_hash::FxHashSet::default();
-    let mut seen_tree = rustc_hash::FxHashSet::default();
-    if let Marks::Some(marks) = marks {
-        for mark in marks {
-            match mark {
-                Mark::Tree(r) if seen_tree.insert(r) => {
-                    if doc.exists(r) {
-                        edits.push(EditorEdit::Tree(doc.dom.descendants_of(r).cloned().collect()));
-                    } else {
-                        edits.push(EditorEdit::Remove(r));
-                    }
-                }
-                Mark::Prop(r, key) if seen_props.insert((r, key)) => {
-                    if let Some(node) = doc.dom.get_by_ref(r) {
-                        if key == "Name" {
-                            edits.push(EditorEdit::Name(r, node.name.clone()));
-                        } else {
-                            edits.push(EditorEdit::Property(r, key, node.properties.get(&key).cloned()));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    edits
-}
-
-fn apply_doc_edits(rt: &rustudio_engine::runtime::Runtime, edits: Vec<EditorEdit>) {
-    for edit in edits {
-        match edit {
-            EditorEdit::Name(r, name) => rt.apply_name(r, &name),
-            EditorEdit::Property(r, key, Some(value)) => rt.apply_prop(r, &key, value),
-            EditorEdit::Property(r, key, None) => {
-                if let Some(mut w) = rt.world_mut() {
-                    let d = w.dm();
-                    if d.dom.get_by_ref_mut(r).and_then(|node| node.properties.remove(&key)).is_some() {
-                        d.mark_prop(r, key);
-                    }
-                }
-            }
-            EditorEdit::Remove(r) => {
-                // The editor's undo stack keeps its own copy, so
-                // remove this subtree after Lua observes its detach.
-                rt.apply_parent(r, Ref::none());
-                rt.dispatch();
-                if let Some(mut w) = rt.world_mut() {
-                    let d = w.dm();
-                    if d.dom.get_by_ref(r).is_some_and(|node| node.parent().is_none()) {
-                        d.dom.destroy(r);
-                        d.mark_tree(r);
-                    }
-                }
-            }
-            EditorEdit::Tree(nodes) => {
-                for (index, node) in nodes.into_iter().enumerate() {
-                    let r = node.referent();
-                    let parent = node.parent();
-                    let attach = if let Some(mut w) = rt.world_mut() {
-                        let d = w.dm();
-                        if parent.is_some() && !d.exists(parent) {
-                            false
-                        } else {
-                            let new = !d.exists(r);
-                            if new {
-                                let builder = InstanceBuilder::new(node.class).with_referent(r)
-                                    .with_name(node.name).with_prop_map(node.properties);
-                                d.dom.insert(Ref::none(), builder);
-                                d.mark_tree(r);
-                            }
-                            (new || index == 0)
-                                && d.dom.get_by_ref(r).is_some_and(|node| node.parent() != parent)
-                        }
-                    } else {
-                        false
-                    };
-                    if attach {
-                        rt.apply_parent(r, parent);
-                    }
-                }
-            }
-        }
-    }
-    rt.dispatch();
-}
-
 impl EditorEdits {
-    fn is_empty(&self) -> bool {
-        self.edits.is_empty() && self.client_edits.is_empty()
+    /// Whether any of it changes a DataModel: a new selection alone is not
+    /// worth waiting for.
+    fn changes_model(&self) -> bool {
+        self.edits
+            .iter()
+            .chain(self.client_edits.iter().flat_map(|(_, edits)| edits))
+            .any(EditorEdit::changes_model)
     }
 
     fn take(game: &mut Game) -> Self {
-        let side = game.play.as_ref().expect("live Play presentation").showing;
-        // This is the presentation document's reader. Each applied worker
-        // publication advances it, so only editor changes reach simulation.
-        let edits = take_doc_edits(&mut game.doc);
-        let mut client_edits = Vec::new();
-        if let Some(s) = game.play.as_mut().filter(|s| s.multi_window) {
-            for win in &mut s.client_windows {
-                let ce = take_doc_edits(&mut win.doc);
-                if !ce.is_empty() {
-                    client_edits.push((win.client_id, ce));
-                }
-            }
-        }
-        Self { side, edits, client_edits }
+        let s = game.play.as_mut().expect("live Play presentation");
+        let edits = take_doc_edits(&mut game.doc, &mut s.sent_selection);
+        Self { side: s.showing, edits, client_edits: s.take_client_window_edits() }
     }
 
     fn apply(self, game: &mut Game) {
         if !self.edits.is_empty() {
             game.with_play_side(self.side, |rt, _, _| apply_doc_edits(rt, self.edits));
         }
-        if !self.client_edits.is_empty() {
-            game.server_front();
-            let prev = game.play.as_ref().map_or(0, |s| s.active_client);
-            for (cid, edits) in self.client_edits {
-                let target_idx = game
-                    .play
-                    .as_ref()
-                    .and_then(|s| s.client_ids.iter().position(|&id| id == cid));
-                if let Some(idx) = target_idx {
-                    game.swap_client(idx);
-                    game.with_play_side(Side::Client, |rt, _, _| apply_doc_edits(rt, edits));
-                }
-            }
-            game.swap_client(prev);
-            game.shown_front();
-        }
+        game.apply_client_window_edits(self.client_edits);
     }
 }
 
@@ -3499,6 +3453,7 @@ impl Game {
             last_drained_frame: 0,
             drained_since_dispatch: true,
             leave_requested: false,
+            early_client_edits: Vec::new(),
             stall_last_main_at: None,
             stall_last_client_apply_at: None,
             stall_last_emit_at: None,
@@ -3598,7 +3553,7 @@ impl Game {
                 return;
             }
         }
-        let has_editor_edits = !taken.is_empty();
+        let has_editor_edits = taken.changes_model();
         threaded.queue_edits(taken);
         // The viewport applies TextBox edits using the mirrored Text and its
         // local caret. Publish a queued edit before the viewport edits again
@@ -3783,8 +3738,9 @@ impl Game {
 
     pub(crate) fn threaded_luau(&mut self, side: Side, code: &str, identity: u8) -> Option<String> {
         let edits = EditorEdits::take(self);
+        let multi_window = self.is_multi_window();
         let worker = self.play_thread.as_mut()?;
-        worker.queue_edits(edits);
+        worker.flush_edits(multi_window, edits);
         let edits = worker.queued_edits.take().expect("edits scanned before Lua command");
         let code = code.to_owned();
         worker.worker.submit(move |game, _| {
@@ -3796,19 +3752,13 @@ impl Game {
 
     pub(crate) fn threaded_luau_client(&mut self, client_idx: usize, code: &str, identity: u8) -> Option<String> {
         let edits = EditorEdits::take(self);
+        let multi_window = self.is_multi_window();
         let worker = self.play_thread.as_mut()?;
+        worker.flush_edits(multi_window, edits);
         if worker.parallel_clients {
-            if !edits.client_edits.is_empty() {
-                for (cid, ops) in edits.client_edits {
-                    if let Some(lc) = worker.local_clients.iter().find(|c| c.client_id == cid) {
-                        lc.send(ClientCmd::Edits(ops));
-                    }
-                }
-            }
             let lc = worker.local_clients.get(client_idx)?;
             return lc.eval_luau(code.to_owned(), identity);
         }
-        worker.queue_edits(edits);
         let edits = worker.queued_edits.take().expect("edits scanned before Lua command");
         let code = code.to_owned();
         worker.worker.submit(move |game, _| {
@@ -3824,8 +3774,9 @@ impl Game {
     pub(crate) fn on_play_worker<R: Send + 'static>(&mut self, f: impl FnOnce(&mut Game) -> R + Send + 'static) -> Option<R> {
         self.play_thread.as_ref()?;
         let edits = EditorEdits::take(self);
+        let multi_window = self.is_multi_window();
         let worker = self.play_thread.as_mut()?;
-        worker.queue_edits(edits);
+        worker.flush_edits(multi_window, edits);
         let edits = worker.queued_edits.take().expect("edits scanned before the call");
         worker.worker.submit(move |game, _| {
             edits.apply(game);
@@ -3860,6 +3811,14 @@ enum Receive {
 impl ThreadedPlay {
     fn apply_main_client_frame(&mut self, main: &mut Game, frame: ClientPublishedFrame) {
         if let Some(snap) = frame.snapshot {
+            if self.main_showing_local_client {
+                if let Some(s) = main.play.as_mut() {
+                    let edits = take_doc_edits(&mut main.doc, &mut s.sent_selection);
+                    if !edits.is_empty() {
+                        self.early_client_edits.push((frame.client_id, edits));
+                    }
+                }
+            }
             let src_doc_id = snap.source_document_id();
             let replaced = snap
                 .apply(&mut self.local_client_receiver, &mut main.doc, &mut main.cam)
@@ -3983,6 +3942,10 @@ impl ThreadedPlay {
                         };
                         win.name = frame.name;
                         if let Some(snap) = frame.snapshot {
+                            let edits = take_doc_edits(&mut win.doc, &mut win.sent_selection);
+                            if !edits.is_empty() {
+                                self.early_client_edits.push((win.client_id, edits));
+                            }
                             let src_doc_id = snap.source_document_id();
                             if let Ok(Some((old_win_doc, _))) =
                                 snap.apply(&mut win.receiver, &mut win.doc, &mut win.cam)
@@ -4081,21 +4044,7 @@ impl ThreadedPlay {
         let viewed = self.local_viewed;
         let showing_client = self.local_showing == Side::Client;
 
-        let mut client_edits_by_id: rustc_hash::FxHashMap<u64, Vec<EditorEdit>> = Default::default();
-        for (cid, ops) in std::mem::take(&mut taken_edits.client_edits) {
-            client_edits_by_id.entry(cid).or_default().extend(ops);
-        }
-        // In single-window mode while viewing a Client, main-doc Explorer edits
-        // belong to that client thread, not the server.
-        if !multi_window && showing_client && !taken_edits.edits.is_empty() {
-            if let Some(lc) = self.local_clients.get(viewed) {
-                client_edits_by_id
-                    .entry(lc.client_id)
-                    .or_default()
-                    .extend(std::mem::take(&mut taken_edits.edits));
-            }
-        }
-        taken_edits.side = Side::Server;
+        let mut client_edits_by_id = self.split_client_edits(multi_window, taken_edits);
 
         let is_solo = main.play.as_ref().is_some_and(|s| !s.multi_client);
         if multi_window {
@@ -4315,6 +4264,48 @@ impl ThreadedPlay {
         }
     }
 
+    /// Takes the edits that belong to `LocalClientWorker` threads out of
+    /// `taken`, oldest first per client; what stays is the server's.
+    fn split_client_edits(
+        &mut self,
+        multi_window: bool,
+        taken: &mut EditorEdits,
+    ) -> rustc_hash::FxHashMap<u64, Vec<EditorEdit>> {
+        let mut by_id: rustc_hash::FxHashMap<u64, Vec<EditorEdit>> = Default::default();
+        for (cid, ops) in self
+            .early_client_edits
+            .drain(..)
+            .chain(std::mem::take(&mut taken.client_edits))
+        {
+            by_id.entry(cid).or_default().extend(ops);
+        }
+        // In single-window mode while viewing a Client, main-doc Explorer edits
+        // belong to that client thread, not the server.
+        if !multi_window && self.local_showing == Side::Client && !taken.edits.is_empty() {
+            if let Some(lc) = self.local_clients.get(self.local_viewed) {
+                by_id
+                    .entry(lc.client_id)
+                    .or_default()
+                    .extend(std::mem::take(&mut taken.edits));
+            }
+        }
+        taken.side = Side::Server;
+        by_id
+    }
+
+    /// Hands over the editor's edits ahead of a command that must see them:
+    /// the client threads' at once, the rest queued for the worker.
+    fn flush_edits(&mut self, multi_window: bool, mut edits: EditorEdits) {
+        if self.parallel_clients {
+            for (cid, ops) in self.split_client_edits(multi_window, &mut edits) {
+                if let Some(lc) = self.local_clients.iter().find(|c| c.client_id == cid) {
+                    lc.send(ClientCmd::Edits(ops));
+                }
+            }
+        }
+        self.queue_edits(edits);
+    }
+
     fn queue_edits(&mut self, edits: EditorEdits) {
         if let Some(queued) = &mut self.queued_edits {
             debug_assert_eq!(queued.side, edits.side);
@@ -4520,7 +4511,7 @@ impl Game {
             }
             return;
         }
-        threaded.queue_edits(EditorEdits::take(self));
+        threaded.flush_edits(self.is_multi_window(), EditorEdits::take(self));
         if !matches!(threaded.receive(self, host, Join::Block), Receive::Available) {
             return;
         }
@@ -4612,7 +4603,7 @@ impl Game {
                 }
             }
         }
-        threaded.queue_edits(EditorEdits::take(self));
+        threaded.flush_edits(self.is_multi_window(), EditorEdits::take(self));
         if !matches!(threaded.receive(self, host, Join::Block), Receive::Available) {
             return None;
         }
@@ -4683,7 +4674,7 @@ impl Game {
             self.play_thread = Some(threaded);
             return true;
         }
-        threaded.queue_edits(EditorEdits::take(self));
+        threaded.flush_edits(self.is_multi_window(), EditorEdits::take(self));
         if !matches!(threaded.receive(self, host, Join::Block), Receive::Available) {
             return false;
         }

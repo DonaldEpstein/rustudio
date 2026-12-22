@@ -11586,6 +11586,11 @@ impl Renderer {
         }
     }
 
+    /// Pixel size of extra viewport `slot`'s picture, once it has one.
+    pub fn extra_viewport_size(&self, slot: u64) -> Option<[u32; 2]> {
+        self.extra_viewports.get(&slot)?.target.as_ref().map(|t| t.size)
+    }
+
     /// Returns the cached `egui::TextureId` for detached viewport `slot`, if
     /// rendered at least once (used to reuse last frame's 3D pixels on
     /// unfocused background windows without re-running GPU passes).

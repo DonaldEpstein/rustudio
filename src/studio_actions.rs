@@ -451,7 +451,7 @@ impl Editor {
             // Ribbon-only actions.
             "transform" => (true, None),
             "tool_select" | "tool_move" | "tool_scale" | "tool_rotate" => {
-                if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers) {
+                if self.roblox_draggers() {
                     let stem = match a {
                         "tool_select" => "SelectDragger",
                         "tool_move" => "MoveDragger",
@@ -460,7 +460,7 @@ impl Editor {
                     };
                     self.promoted_button_state(stem)
                 } else {
-                    (self.native_tool_loaded(crate::plugin_host::builtin_suite::DRAGGERS_ID), None)
+                    (self.native_draggers(), None)
                 }
             }
             "part" | "part_block" | "part_sphere" | "part_wedge" | "part_corner" | "part_cylinder" => (true, None),

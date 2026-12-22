@@ -70,6 +70,10 @@ pub struct Game {
     /// tabs/OS windows while keeping the main viewport on Server. Disabled in
     /// single-viewport hosts (`rustudio-player` and `--no-ui`).
     pub allow_multi_window: bool,
+    /// The editor has a tool selected (Select, Move, …): the left button over
+    /// a client's view is the tool's and never reaches the game. Set each
+    /// frame before input is captured.
+    pub studio_tool: bool,
     pub game_cursor_hidden: bool,
     /// Client ID that hid the main OS window cursor from an in-app `Tab::PlayClient`.
     pub client_main_cursor_hidden: Option<u64>,
@@ -503,6 +507,7 @@ impl Game {
             play_rig: None,
             play_shows_client: true,
             allow_multi_window: true,
+            studio_tool: false,
             game_cursor_hidden: false,
             client_main_cursor_hidden: None,
             client_main_grab: None,

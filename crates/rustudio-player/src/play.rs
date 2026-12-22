@@ -19,6 +19,7 @@ use mlua::Value;
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{ustr, InstanceBuilder};
 
+use crate::editor_edits::{apply_doc_edits, take_doc_edits, EditorEdit};
 use crate::game::{Game, GameHost};
 use rustudio_render::camera::{Camera, CameraMode};
 use rustudio_core::doc::{self, Document};
@@ -894,6 +895,8 @@ pub struct ClientWindowState {
     /// Snapshot source used only in single-threaded / WASM multi-window mode.
     pub(crate) direct_source: rustudio_render::snapshot::SnapshotSource,
     pub doc: Document,
+    /// `doc.selection` as this client's own DataModel last heard it.
+    pub(crate) sent_selection: Vec<Ref>,
     pub cam: Camera,
     /// Per-window 3D scene cache synced from `win.doc` so each Client window
     /// renders its own client-side parts, `LocalScript` visibility/movement,
@@ -993,6 +996,7 @@ impl ClientWindowState {
             receiver: rustudio_render::snapshot::SnapshotReceiver::default(),
             direct_source: rustudio_render::snapshot::SnapshotSource::default(),
             doc: Document::empty(),
+            sent_selection: Vec::new(),
             cam: Camera::default(),
             scene: rustudio_render::scene::Scene::default(),
             draw_cache: crate::game_view::DrawCache::default(),
@@ -1134,6 +1138,8 @@ pub struct PlaySession {
     /// Preserved Server viewport camera across single-window Server ↔ Client switches.
     pub(crate) server_cam: Camera,
     saved_sel: Vec<Ref>,
+    /// The shown document's selection as its live DataModel last heard it.
+    pub(crate) sent_selection: Vec<Ref>,
     server: Option<SideState>,
     pub(crate) client: Option<SideState>,
     pub(super) presentation: Option<crate::play_worker::PlayView>,
@@ -1361,6 +1367,20 @@ pub(crate) fn vehicle_seat_int(f: f32) -> i32 {
 }
 
 impl PlaySession {
+    /// What the editor changed in the Client windows' documents, by client id.
+    pub(crate) fn take_client_window_edits(&mut self) -> Vec<(u64, Vec<EditorEdit>)> {
+        if !self.multi_window {
+            return Vec::new();
+        }
+        self.client_windows
+            .iter_mut()
+            .filter_map(|win| {
+                let edits = take_doc_edits(&mut win.doc, &mut win.sent_selection);
+                (!edits.is_empty()).then_some((win.client_id, edits))
+            })
+            .collect()
+    }
+
     pub(super) fn new(mode: RunMode, saved_doc: Document, saved_cam: Camera, saved_sel: Vec<Ref>) -> Self {
         Self {
             npcs: Default::default(),
@@ -1391,6 +1411,7 @@ impl PlaySession {
             server_cam: saved_cam.clone(),
             saved_cam,
             saved_sel,
+            sent_selection: Vec::new(),
             server: None,
             client: None,
             presentation: None,
@@ -2399,8 +2420,11 @@ impl Game {
     /// In non-threaded Play (`RUSTUDIO_PLAY_WORKER=0` / `--fixed-dt`), the
     /// editor mutates `self.doc` directly between frames. Forward those marks
     /// into replication and Luau `.Changed` signals so Server/Client edits
-    /// behave identically to threaded Play.
+    /// behave identically to threaded Play. Client windows show copies: what
+    /// was changed there goes to that client's own DataModel.
     fn flush_direct_editor_edits(&mut self) {
+        let client_edits = self.play.as_mut().map(PlaySession::take_client_window_edits).unwrap_or_default();
+        self.apply_client_window_edits(client_edits);
         let Some(showing) = self.play.as_ref().map(|s| s.showing) else {
             return;
         };
@@ -2452,6 +2476,27 @@ impl Game {
             }
             rt.dispatch();
         });
+        self.shown_front();
+    }
+
+    /// Applies Client windows' edits (`(client_id, edits)`) to those clients.
+    pub(crate) fn apply_client_window_edits(&mut self, client_edits: Vec<(u64, Vec<EditorEdit>)>) {
+        if client_edits.is_empty() {
+            return;
+        }
+        self.server_front();
+        let prev = self.play.as_ref().map_or(0, |s| s.active_client);
+        for (cid, edits) in client_edits {
+            let idx = self
+                .play
+                .as_ref()
+                .and_then(|s| s.client_ids.iter().position(|&id| id == cid));
+            if let Some(idx) = idx {
+                self.swap_client(idx);
+                self.with_side(Side::Client, |rt, _, _| apply_doc_edits(rt, edits));
+            }
+        }
+        self.swap_client(prev);
         self.shown_front();
     }
 

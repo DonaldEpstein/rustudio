@@ -97,6 +97,7 @@ pub mod autosave;
 mod panel_cache;
 pub mod panels;
 pub mod part_drag;
+mod play_tools;
 pub mod part_comments;
 pub mod output_panel;
 pub mod os_clipboard;
