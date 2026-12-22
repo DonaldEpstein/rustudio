@@ -4910,6 +4910,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustudio-reshade-fx"
+version = "0.11.3"
+dependencies = [
+ "naga",
+]
+
+[[package]]
 name = "rustudio-web"
 version = "0.11.3"
 dependencies = [

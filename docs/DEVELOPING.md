@@ -169,6 +169,7 @@ plays it for 5 s and records the average and 1%-low frame times.
 | `rustudio-core` | Documents, undo, file I/O, math, assets, meshes, and terrain data |
 | `rustudio-physics` | Rigid bodies, collisions, queries, and humanoid physics |
 | `rustudio-render` | Rendering, shaders, lighting, skinning, and world-space GUIs |
+| `rustudio-reshade-fx` | The ReShade FX compiler: `.fx` effect files to WGSL (no GPU code) |
 | `rustudio-engine` | Luau APIs, simulation, replication, GUIs, avatar, and audio |
 | `rustudio-player` | Play and Run, game input, the game menu, and the standalone window |
 | `rustudio-net` | Team Create connections and live synchronization |
