@@ -6502,7 +6502,8 @@ impl ViewportPipelines {
     /// WebGL2 / single-context / wasm32 backends compile only pipelines that
     /// are actually drawn.
     fn warm_all(&self, device: &wgpu::Device) {
-        if cfg!(any(target_os = "android", target_os = "ios")) || crate::gpu_health::oom_seen() {
+        let stop = || crate::gpu_health::oom_seen() || crate::render_thread::is_exiting();
+        if cfg!(any(target_os = "android", target_os = "ios")) || stop() {
             return;
         }
         let _ = self.opaque(device);
@@ -6515,7 +6516,7 @@ impl ViewportPipelines {
         for t in 0..2 {
             let _ = self.depth_prepass(device, t);
         }
-        if crate::gpu_health::oom_seen() {
+        if stop() {
             return;
         }
         let _ = self.transparent(device);
@@ -6525,7 +6526,7 @@ impl ViewportPipelines {
         let _ = self.layered_glass(device, false);
         let _ = self.layered_glass(device, true);
         let _ = self.glass_resolve(device);
-        if crate::gpu_health::oom_seen() {
+        if stop() {
             return;
         }
         let _ = self.decal_depth(device);
@@ -6535,7 +6536,7 @@ impl ViewportPipelines {
         for c in 0..2 {
             let _ = self.decal_low(device, c);
         }
-        if crate::gpu_health::oom_seen() {
+        if stop() {
             return;
         }
         let _ = self.water_pipeline(device);
@@ -6543,7 +6544,7 @@ impl ViewportPipelines {
         let _ = self.terrain_low(device);
         let _ = self.grass(device);
         let _ = self.grass_low(device);
-        if crate::gpu_health::oom_seen() {
+        if stop() {
             return;
         }
         let _ = self.ssao_down(device);
@@ -6552,7 +6553,7 @@ impl ViewportPipelines {
         let _ = self.ssao_blur_y(device);
         let _ = self.ssao_apply(device);
         let _ = self.ssao_apply_msaa(device);
-        if crate::gpu_health::oom_seen() {
+        if stop() {
             return;
         }
         let _ = self.linear_opaque(device);
@@ -8269,11 +8270,15 @@ impl Renderer {
                 .stack_size(crate::SHADER_STACK_SIZE)
                 .spawn(move || {
                     let mut to_warm: Vec<Arc<ViewportPipelines>> = Vec::with_capacity(plan.len());
+                    // (once the process is exiting nothing may be freed either)
+                    let leave = |to_warm, device, queue, layouts| std::mem::forget((to_warm, device, queue, layouts));
                     for (idx, (samples, tx)) in plan.into_iter().enumerate() {
                         if idx > 0 && crate::gpu_health::oom_seen() {
                             break;
                         }
-                        let Some(_gpu) = crate::render_thread::gpu_work() else { return };
+                        let Some(_gpu) = crate::render_thread::gpu_work() else {
+                            return leave(to_warm, device, queue, (g, t, gl, tr));
+                        };
                         let made = Arc::new(ViewportPipelines::new(
                             &device,
                             &queue,
@@ -8295,11 +8300,12 @@ impl Renderer {
                     // Let Main finish frame 1 (egui font atlas + viewport targets)
                     // before warming unused lazy variants in the background.
                     std::thread::sleep(std::time::Duration::from_millis(250));
-                    for made in to_warm {
-                        if crate::gpu_health::oom_seen() {
-                            break;
-                        }
-                        let Some(_gpu) = crate::render_thread::gpu_work() else { return };
+                    // (GPU objects drop before the hold: render_thread::quiesce)
+                    let Some(_gpu) = crate::render_thread::gpu_work() else {
+                        return leave(to_warm, device, queue, (g, t, gl, tr));
+                    };
+                    let (to_warm, device, _others) = (to_warm, device, (queue, g, t, gl, tr));
+                    for made in &to_warm {
                         made.warm_all(&device);
                     }
                 });
