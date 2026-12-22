@@ -614,6 +614,8 @@ pub fn run() -> eframe::Result<()> {
             shot_lines: Vec::new(),
             from_play,
             play_started: None,
+            playtest_only: false,
+            playtest_seen: false,
             play_game_time: None,
             frame_ms: Vec::new(),
             last_frame: None,

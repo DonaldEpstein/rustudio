@@ -33,6 +33,11 @@ pub struct RunHarness {
     /// Studio playtest's do), not from program start.
     pub from_play: bool,
     pub play_started: Option<Instant>,
+    /// `--playtest-only`: the run ends when Play does (Leave or window close)
+    /// and fails when Play never started (tick_before_shot).
+    pub playtest_only: bool,
+    /// Play has been seen running in this `--playtest-only` run.
+    pub playtest_seen: bool,
     /// Play's simulated seconds since it started, when frames step a fixed dt
     /// (`--fixed-dt` / `RUSTUDIO_FIXED_DT`): then the harness clock is this one,
     /// kept in `f64` so long fixed-step runs do not accumulate `f32` rounding
@@ -109,6 +114,12 @@ pub fn resolve_show_core_gui(cli: Option<bool>, env: Option<&str>, headless: boo
 }
 
 impl RunHarness {
+    /// `--playtest-only`: Play ran and has ended (not the gap between a
+    /// teleport's two sessions).
+    pub fn playtest_over(&self, game: &Game) -> bool {
+        self.playtest_seen && !game.is_playing() && !game.is_play_starting()
+    }
+
     /// Whether StudioTestService:EndTest ends the whole run here (a --no-ui
     /// run, or any run with --result) rather than only stopping Play.
     pub fn ends_on_end_test(&self) -> bool {
@@ -161,8 +172,12 @@ impl RunHarness {
         self.finished = true;
         let errors = game.log.iter().filter(|l| l.level == Level::Error).count();
         let warnings = game.log.iter().filter(|l| l.level == Level::Warn).count();
-        let code = i32::from(self.fail_on_error && errors > 0);
-        if code != 0 {
+        let playtest_failed = reason == "playtest-failed";
+        let code = i32::from(playtest_failed || (self.fail_on_error && errors > 0));
+        if playtest_failed {
+            eprintln!("--playtest-only: Play did not start");
+        }
+        if code != 0 && !playtest_failed {
             eprintln!("--fail-on-error: {errors} error line(s) in the Output");
         }
         EXIT_CODE.store(code, std::sync::atomic::Ordering::Relaxed);
@@ -355,6 +370,16 @@ impl RunHarness {
         if let (Some(end), Some(now)) = (self.end_after, self.now()) {
             if now >= end {
                 return Some("seconds");
+            }
+        }
+        // --playtest-only: the run ends once Play has (Leave or window close).
+        if self.playtest_only && self.play_started.is_some() {
+            self.playtest_seen |= game.is_playing();
+            if self.playtest_over(game) {
+                return Some("playtest-end");
+            }
+            if !self.playtest_seen && !game.is_play_starting() {
+                return Some("playtest-failed");
             }
         }
         // Timed Luau (`--luau`), once Play runs.
@@ -1221,6 +1246,8 @@ mod tests {
             shot_lines: Vec::new(),
             from_play: true,
             play_started: Some(rustudio_core::sim_clock::now()),
+            playtest_only: false,
+            playtest_seen: false,
             play_game_time: None,
             frame_ms: Vec::new(),
             last_frame: None,

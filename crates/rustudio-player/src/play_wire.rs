@@ -290,6 +290,9 @@ pub(super) struct Update {
     /// Server-authored velocity/impulse writes targeting a ClientOwned character.
     #[serde(default)]
     pub char_impulses: Vec<ServerCharImpulse>,
+    /// `Player:Kick`'s message, when the server kicked this guest.
+    #[serde(default)]
+    pub kicked: Option<String>,
 }
 
 impl Update {
@@ -314,6 +317,7 @@ impl Update {
             host_time: 0.0,
             char_grant: None,
             char_impulses: Vec::new(),
+            kicked: None,
         }
     }
 
@@ -332,6 +336,7 @@ impl Update {
             && self.streamed.is_empty()
             && self.char_grant.is_none()
             && self.char_impulses.is_empty()
+            && self.kicked.is_none()
     }
 }
 

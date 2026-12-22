@@ -146,14 +146,15 @@ impl Editor {
         );
         // Deterministic editor self-tests inspect intermediate VM state.
         let threaded = self.game.use_gameplay_worker() && self.harness.selftest.is_none();
-        let async_start = threaded && self.harness.plain() && self.game.fixed_dt.is_none();
+        let person = self.harness.plain() || self.harness.person_playtest();
+        let async_start = threaded && person && self.game.fixed_dt.is_none();
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             self.game.textures.evict_all_loose();
             self.game.assets.trim_memory();
         }
         self.flush_pending_asset_retries_for_play();
-        if mode == RunMode::Play && self.harness.plain() {
+        if mode == RunMode::Play && person {
             self.game
                 .account
                 .refresh_avatar_if_stale(std::time::Duration::from_secs(15));
@@ -373,6 +374,21 @@ impl Editor {
             self.stop_play();
         } else {
             self.finish_close();
+        }
+    }
+
+    /// `--playtest-only`: closing the window stops Play as Stop does (closing
+    /// it again ends Play at once); the window closes when Play has ended
+    /// (RunHarness::tick_before_shot).
+    pub(crate) fn playtest_close(&mut self, ctx: &egui::Context) {
+        if self.harness.run.playtest_only
+            && !self.harness.run.finished
+            && self.game.is_playing()
+            && ctx.current_pass_index() == 0
+            && ctx.input(|i| i.viewport().close_requested())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.request_stop();
         }
     }
 

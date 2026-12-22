@@ -3564,12 +3564,10 @@ impl Game {
     /// Joins the preceding publication only at the display boundary. The
     /// next step runs while the viewport reads the completed mirror.
     pub(crate) fn threaded_step(&mut self, mut keyboard: PlayKeyboard, dt: f32, host: &mut dyn GameHost) {
-        let Some(mut threaded) = self.play_thread.take() else { return };
-        if threaded.leave_requested {
-            self.play_thread = Some(threaded);
-            self.stop_play(host);
+        if self.play_thread.as_ref().is_some_and(|t| t.leave_requested) && self.leave_step(host) {
             return;
         }
+        let Some(mut threaded) = self.play_thread.take() else { return };
         let mut taken = EditorEdits::take(self);
         if threaded.parallel_clients {
             // 1. Dispatch frame `N`'s input FIRST so `LocalClientWorker` steps
@@ -3580,14 +3578,14 @@ impl Game {
             //    catch-up drain first so logs and deltas never accumulate.
             if !threaded.drained_since_dispatch {
                 threaded.drain_local_clients(self, None, false);
-                if threaded.leave_requested || self.play.is_none() {
+                if self.play.is_none() {
                     self.play_thread = Some(threaded);
                     self.stop_play(host);
                     return;
                 }
             }
             threaded.dispatch_local_clients(self, &mut keyboard, &mut taken);
-            if threaded.leave_requested || self.play.is_none() {
+            if self.play.is_none() {
                 self.play_thread = Some(threaded);
                 self.stop_play(host);
                 return;
@@ -4866,7 +4864,8 @@ impl Game {
         if let Ok(Ok(logs)) = t
             .worker
             .submit(|game, worker_host| {
-                worker_host.auto_step = None;
+                // (a self-paced server keeps stepping: BindToClose callbacks
+                // that wait finish, and its frames say when they have)
                 worker_host.local_peers.clear();
                 game.begin_close(worker_host);
                 std::mem::take(&mut game.log)
@@ -5127,6 +5126,70 @@ mod server_mailbox_tests {
             "#,
         );
         assert_eq!(err, None, "guest did not receive immediate post-physics jump velocity: {err:?}");
+    }
+
+    /// A solo Play with `source` as its server script, its client shown.
+    fn parallel_solo_play(source: &str) -> Game {
+        let mut game = Game::new(None);
+        game.default_player_scripts = false;
+        game.keep_game_settings = false;
+        let root = game.doc.dom.root_ref();
+        let sss = game.doc.find_child(root, "ServerScriptService").unwrap();
+        let script = rbx_dom_weak::InstanceBuilder::new("Script").with_property("Source", source.to_string());
+        game.doc.dom.insert(sss, script);
+        game.start_play_threaded(RunMode::Play, &mut (), false, None);
+        assert!(game.is_parallel_play());
+        game.show_play_target(Side::Client, 0, &mut ());
+        game
+    }
+
+    fn play_until(game: &mut Game, what: &str, done: impl Fn(&Game) -> bool) {
+        let ctx = egui::Context::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done(game) {
+            assert!(std::time::Instant::now() < deadline, "{what}: {:?}", game.log.iter().map(|l| &l.text).collect::<Vec<_>>());
+            game.frame_no += 1;
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            game.drain_play_clients_for_render(None);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Leave closes the server as Stop does: a BindToClose callback that waits
+    /// finishes before the session ends, and the player leaves once.
+    #[test]
+    fn leave_waits_for_bind_to_close() {
+        let mut game = parallel_solo_play(
+            "game:BindToClose(function() task.wait(0.2) print('server saved') end)
+            game.Players.PlayerAdded:Connect(function(p)
+                p.CharacterRemoving:Connect(function() print('character leaves') end)
+            end)
+            game.Players.PlayerRemoving:Connect(function() print('player leaves') end)",
+        );
+        play_until(&mut game, "the character spawns", |g| g.log.iter().any(|l| l.text.starts_with("Character body")));
+        game.play.as_mut().unwrap().game.leave_request = true;
+        play_until(&mut game, "Leave ends Play", |g| !g.is_playing());
+        let count = |text: &str| game.log.iter().filter(|l| l.text.contains(text)).count();
+        assert_eq!(["character leaves", "player leaves", "server saved"].map(count), [1, 1, 1]);
+    }
+
+    /// A server script's Kick reaches the client on its own thread: its
+    /// message shows, and Play goes on until the player leaves.
+    #[test]
+    fn a_server_kick_shows_on_the_client_until_it_leaves() {
+        let mut game = parallel_solo_play(
+            "game.Players.PlayerAdded:Connect(function(p) task.wait(0.2) p:Kick('Come back later') end)
+            game:BindToClose(function() print('server saved') end)",
+        );
+        let message = |g: &Game| g.play.as_ref().and_then(|s| s.game.kicked.clone());
+        play_until(&mut game, "the kick shows", |g| message(g).is_some());
+        assert_eq!(message(&game).as_deref(), Some("Come back later"));
+        let shown = game.frame_no;
+        play_until(&mut game, "the message stays", |g| g.frame_no > shown + 30);
+        assert!(message(&game).is_some());
+        game.play.as_mut().unwrap().game.leave_request = true;
+        play_until(&mut game, "Leave ends Play", |g| !g.is_playing());
+        assert!(game.log.iter().any(|l| l.text.contains("server saved")));
     }
 
     #[test]

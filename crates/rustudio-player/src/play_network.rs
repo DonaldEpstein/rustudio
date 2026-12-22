@@ -341,6 +341,8 @@ pub(crate) struct Peer {
     deferred_schemas: input::Schemas,
     /// Last `FixedSim::frame()` published to this peer (`None` until sent).
     last_sent_server_frame: Option<u64>,
+    /// The guest has been told that its player was kicked.
+    kick_sent: bool,
 }
 
 /// A large place's join snapshot crossing in several frames. The snapshot
@@ -438,6 +440,7 @@ impl Peer {
             join_frames_per_tick: usize::MAX,
             deferred_schemas: Vec::new(),
             last_sent_server_frame: None,
+            kick_sent: false,
         }
     }
 
@@ -1489,6 +1492,8 @@ impl Peer {
             }
         }
         let bodies = self.bodies.publish(s, &mut changes);
+        let kicked = s.game.kicked.clone().filter(|_| !self.kick_sent);
+        self.kick_sent |= kicked.is_some();
         let update = Update {
             simulation,
             lifecycle,
@@ -1508,6 +1513,7 @@ impl Peer {
             host_time: s.time,
             char_grant,
             char_impulses,
+            kicked,
         };
         if let Some(welcome_doc) = local_welcome_doc {
             self.link.send_welcome_doc(welcome_doc, player, update)
@@ -2236,6 +2242,10 @@ impl Guest {
                 if let Some(mut w) = rt.world_mut() {
                     w.network_ping = f64::from(rtt);
                 }
+            }
+            // The guest's own frame disconnects it, as after a LocalScript's Kick.
+            if let (Some(message), Some(mut w)) = (frame.kicked.take(), rt.world_mut()) {
+                w.kicks.push((Some(player), message));
             }
             // Removing listeners must still be able to inspect the departing
             // instances. Added listeners need the new references and camera.

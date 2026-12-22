@@ -203,6 +203,8 @@ impl Harness {
                 shot_lines: Vec::new(),
                 from_play: false,
                 play_started: None,
+                playtest_only: false,
+                playtest_seen: false,
                 play_game_time: None,
                 frame_ms: Vec::new(),
                 last_frame: None,
@@ -854,6 +856,10 @@ impl RustudioApp {
         // the per-frame sync snapped it back a frame later.
         egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         crate::editor_chrome::configure(egui_ctx);
+        // Ctrl+Q is the game's in a playtest window (egui closes the window on it).
+        if harness.run.playtest_only {
+            egui_ctx.options_mut(|o| o.quit_shortcuts.clear());
+        }
         rustudio_engine::mouse_lock::note_window(wayland);
         let builtin_tools = rustudio_core::rustudio_settings::BuiltinToolChoices::from_settings();
         let initial_tool = if builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers) {
@@ -1741,7 +1747,8 @@ impl Editor {
         let harness = self.harness.run.screenshot.is_some()
             || self.harness.selftest.is_some()
             || self.harness.run.bench.is_some()
-            || self.harness.ui_shots.is_some();
+            || self.harness.ui_shots.is_some()
+            || self.harness.run.playtest_only;
         if !harness && path.exists() {
             if let Some(old) = crate::studio_ui::remember_recent(&mut self.ui, &path) {
                 self.start.forget_file_preview(&old);
@@ -1830,6 +1837,11 @@ impl Editor {
                 self.info(format!("Opened {} ({n} instances)", path.display()));
             }
             Err(e) => {
+                // A playtest run has no editor to show the error in: report it on stderr and exit.
+                if self.harness.run.playtest_only {
+                    eprintln!("--playtest-only: could not open {}: {e}", path.display());
+                    std::process::exit(2);
+                }
                 #[cfg(any(target_os = "android", target_os = "ios"))]
                 if dropped_prev_for_ram {
                     self.set_document(Document::new_place());
@@ -6016,6 +6028,8 @@ impl eframe::App for RustudioApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.ed.playtest_close(ctx);
         // eframe can run logic without a UI pass when the root is hidden.
         if ctx.input(|i| i.viewport().visible() == Some(false)) {
             Self::tick_plugins(&mut self.ed, &mut self.last_plugin_tick, Instant::now());
@@ -6334,6 +6348,18 @@ impl RustudioApp {
         }
     }
 
+    /// `--playtest-only`, and Play ended while the window was hidden (closed
+    /// from the taskbar): no frame comes to end the run.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn hidden_playtest_over(&mut self) -> bool {
+        let ed = &mut self.ed;
+        let over = ed.harness.run.playtest_over(&ed.game);
+        if let Some(ctx) = self.egui_ctx.as_ref().filter(|_| over) {
+            ed.finish_run(ctx, "playtest-end");
+        }
+        over
+    }
+
     /// The simulation part of a frame, with nothing drawn: Play steps with no
     /// keys held (the window lost focus), Team Create applies what arrived.
     fn hidden_tick(&mut self, now: Instant) -> Option<Instant> {
@@ -6630,7 +6656,8 @@ impl RustudioApp {
                     .dropped_files
                     .iter()
                     .map(|f| f.path().to_path_buf())
-                    .filter(|p| !p.as_os_str().is_empty())
+                    // (a playtest window opens and imports nothing)
+                    .filter(|p| !p.as_os_str().is_empty() && !ed.harness.run.playtest_only)
                     .collect()
             });
             let drop_pos = (!dropped.is_empty()).then(|| crate::wayland_dnd::drop_cursor_pos(&ctx)).flatten();
@@ -7851,7 +7878,7 @@ impl RustudioApp {
         #[cfg(not(target_arch = "wasm32"))]
         ed.export_jobs.modal(&ctx, rustudio_core::rustudio_settings::mobile_ui());
         finish_mobile_ime_and_clipboard(&ctx);
-        if ed.game.is_play_starting() {
+        if ed.game.is_play_starting() && !ed.harness.run.no_ui {
             let screen = ctx.content_rect();
             let mobile = rustudio_core::rustudio_settings::mobile_ui();
             let compact = mobile && screen.height() > screen.width();
@@ -8127,7 +8154,13 @@ impl RustudioApp {
             .frame(egui::Frame::new().fill(theme::bg()))
             .show(ui, |ui| {
                 let _p = rustudio_core::bench::scope("viewport");
-                ed.viewport_ui(ui);
+                // --playtest-only shows the game alone: a plain frame, not the
+                // edit view, before Play starts and once it has ended.
+                if ed.harness.run.playtest_only && ed.game.play.is_none() {
+                    ed.game.viewport_rect = ui.available_rect_before_wrap();
+                } else {
+                    ed.viewport_ui(ui);
+                }
             });
         // Open plugin widgets as fixed panels over the view (no dock here).
         if ed.game.play.is_none() {
@@ -8181,7 +8214,7 @@ impl Editor {
                         self.ui.server_client_count = n.min(8) as u8;
                         self.start_play_multi(n);
                     } else {
-                        let clients = rustudio_core::rustudio_settings::clients();
+                        let clients = if self.harness.run.playtest_only { 1 } else { rustudio_core::rustudio_settings::clients() };
                         if clients > 1 {
                             self.ui.run_type = crate::studio_ui::RunType::ServerClients;
                             self.ui.server_client_count = clients.min(8) as u8;

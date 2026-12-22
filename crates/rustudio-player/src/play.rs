@@ -4179,22 +4179,22 @@ impl Game {
                 rt.fire(ps, "PlayerRemoving", vec![rt.inst(player), reason]);
                 rt.dispatch();
             }
-            let leave = rt
-                .lua
-                .load("return function(p) local c = p.Character if c then p.Character = nil c:Destroy() end p.Parent = nil end")
-                .set_name("=rustudio.player_leaves")
-                .eval::<mlua::Function>();
-            if let Ok(f) = leave {
-                let left = rustudio_engine::runtime::security::with_main_identity(
-                    &rt.lua,
-                    rustudio_engine::runtime::security::CORE,
-                    || f.call::<()>(rt.inst(player)),
-                );
-                if let Err(e) = left {
-                    rt.report_error(&e);
-                }
-                rt.dispatch();
+        });
+        // (as the engine's own moves, like `remove_play_client`: a script's
+        // Parent write is a leave itself and would fire both events again)
+        if let Some(p) = self.doc.dom.get_by_ref_mut(player) {
+            p.properties.insert(ustr("Character"), Variant::Ref(Ref::none()));
+        }
+        self.doc.mark_prop(player, ustr("Character"));
+        let model = model.filter(|&m| self.doc.exists(m));
+        self.with_side(Side::Server, |rt, _, _| {
+            if let Some(m) = model {
+                rt.apply_parent(m, Ref::none());
+                rt.apply_destroy(m);
             }
+            rt.fail_invokes_for_player(player, "Player disconnected");
+            rt.apply_parent(player, Ref::none());
+            rt.dispatch();
         });
         self.close_server_connection(player);
         let now = self.play.as_ref().map_or(0.0, |s| s.time);
@@ -4358,6 +4358,20 @@ impl Game {
         } else {
             self.begin_close(host);
         }
+    }
+
+    /// The in-game menu's Leave (or the kick dialog's, or `game:Shutdown()`):
+    /// closes the session as Stop does, so its BindToClose callbacks run, and
+    /// ends it once they have. True when this step is over.
+    pub(crate) fn leave_step(&mut self, host: &mut dyn GameHost) -> bool {
+        let began = !self.is_closing();
+        if began {
+            self.request_stop(host);
+        }
+        if self.close_finished() {
+            self.stop_play(host);
+        }
+        began || !self.is_playing()
     }
 
     /// Ends the session at once (a forced Stop, a finished close, teleports,
@@ -9186,8 +9200,7 @@ impl Game {
         });
         // The in-game menu's Leave stops the session; Reset Character kills
         // the character on the server (Humanoid.Health = 0, as Roblox does).
-        if self.play.as_ref().is_some_and(|s| s.any_shutdown_requested()) {
-            self.stop_play(host);
+        if self.play.as_ref().is_some_and(|s| s.any_shutdown_requested()) && self.leave_step(host) {
             return true;
         }
         // StudioTestService:EndTest ends the session; the Studio services
