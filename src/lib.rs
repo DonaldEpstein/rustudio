@@ -201,6 +201,9 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
   --play-connect IP:PORT --play-invite FILE
                        join a trusted Rustudio host with its private invite
   --play-only          --no-ui --play
+  --playtest-only P    open place P straight into Play Solo in one window with
+                       only the game view (no editor UI); the run ends on Leave
+                       or window close and never saves P
   --overlays           with --no-ui in Edit state: keep the editor's overlays
   --headless           no window, no compositor, no display server (no gamescope
                        or Xvfb needed): frames are drawn offscreen at --window
@@ -848,6 +851,7 @@ pub fn run() -> eframe::Result<()> {
     let mut roblox_settings = false;
     let mut local_copy = false;
     let mut no_ui = false;
+    let mut playtest_only = false;
     let mut overlays = false;
     let mut device: Option<String> = None;
     let mut portrait = false;
@@ -1295,6 +1299,11 @@ pub fn run() -> eframe::Result<()> {
                 no_ui = true;
                 start_play = true;
             }
+            "--playtest-only" => {
+                no_ui = true;
+                start_play = true;
+                playtest_only = true;
+            }
             "--overlays" => overlays = true,
             "--headless" => headless = true,
             "--no-render" => {
@@ -1319,6 +1328,32 @@ pub fn run() -> eframe::Result<()> {
     if headless && !no_ui {
         eprintln!("--headless / --no-render: only with --no-ui (or --play-only); the editor's own UI needs a window");
         std::process::exit(2);
+    }
+    if playtest_only {
+        let Some(place) = open.as_ref() else {
+            eprintln!("--playtest-only <place.rbxl>: no place file given");
+            std::process::exit(2);
+        };
+        if !place.is_file() {
+            eprintln!("--playtest-only: no such place file: {}", place.display());
+            std::process::exit(2);
+        }
+        let clashes = [
+            ("--self-test", selftest.is_some()),
+            ("--ui-shots", ui_shots.is_some()),
+            ("--bench", bench.is_some()),
+            ("--profile-capture", profile_capture.is_some()),
+            ("--screenshot", screenshot.is_some()),
+            ("--demo", demo),
+            ("--play-multi", start_play_multi.is_some()),
+            ("--team-create", team_create.is_some()),
+            ("--headless", headless),
+            ("--no-render", no_render),
+        ];
+        if let Some((flag, _)) = clashes.iter().find(|(_, on)| *on) {
+            eprintln!("--playtest-only: a window and one Play session only; not with {flag}");
+            std::process::exit(2);
+        }
     }
     if device_scale.is_some() && !headless {
         eprintln!("--device-scale: only with --headless or --no-render (a window takes its display's scale)");
@@ -1345,6 +1380,8 @@ pub fn run() -> eframe::Result<()> {
     let harness = app::Harness {
         run: run_harness::RunHarness {
             shot_after,
+            playtest_only,
+            playtest_seen: false,
             log_out,
             input: run_harness::HarnessInput { actions, pointer: None, shift: false, mods: egui::Modifiers::NONE },
             started: rustudio_core::sim_clock::now(),

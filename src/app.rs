@@ -203,6 +203,8 @@ impl Harness {
                 shot_lines: Vec::new(),
                 from_play: false,
                 play_started: None,
+                playtest_only: false,
+                playtest_seen: false,
                 play_game_time: None,
                 frame_ms: Vec::new(),
                 last_frame: None,
@@ -8115,7 +8117,7 @@ impl Editor {
                         self.ui.server_client_count = n.min(8) as u8;
                         self.start_play_multi(n);
                     } else {
-                        let clients = rustudio_core::rustudio_settings::clients();
+                        let clients = if self.harness.run.playtest_only { 1 } else { rustudio_core::rustudio_settings::clients() };
                         if clients > 1 {
                             self.ui.run_type = crate::studio_ui::RunType::ServerClients;
                             self.ui.server_client_count = clients.min(8) as u8;

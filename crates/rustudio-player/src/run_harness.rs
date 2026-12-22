@@ -33,6 +33,11 @@ pub struct RunHarness {
     /// Studio playtest's do), not from program start.
     pub from_play: bool,
     pub play_started: Option<Instant>,
+    /// `--playtest-only`: the run ends when Play stops (Leave or window close)
+    /// and fails when Play never started (tick_before_shot).
+    pub playtest_only: bool,
+    /// Play has been seen running in this `--playtest-only` run.
+    pub playtest_seen: bool,
     /// Play's simulated seconds since it started, when frames step a fixed dt
     /// (`--fixed-dt` / `RUSTUDIO_FIXED_DT`): then the harness clock is this one,
     /// kept in `f64` so long fixed-step runs do not accumulate `f32` rounding
@@ -161,8 +166,12 @@ impl RunHarness {
         self.finished = true;
         let errors = game.log.iter().filter(|l| l.level == Level::Error).count();
         let warnings = game.log.iter().filter(|l| l.level == Level::Warn).count();
-        let code = i32::from(self.fail_on_error && errors > 0);
-        if code != 0 {
+        let playtest_failed = reason == "playtest-failed";
+        let code = i32::from(playtest_failed || (self.fail_on_error && errors > 0));
+        if playtest_failed {
+            eprintln!("--playtest-only: Play did not start");
+        }
+        if code != 0 && !playtest_failed {
             eprintln!("--fail-on-error: {errors} error line(s) in the Output");
         }
         EXIT_CODE.store(code, std::sync::atomic::Ordering::Relaxed);
@@ -355,6 +364,18 @@ impl RunHarness {
         if let (Some(end), Some(now)) = (self.end_after, self.now()) {
             if now >= end {
                 return Some("seconds");
+            }
+        }
+        // --playtest-only: Play has to be running on the first tick after
+        // it was requested (start_play is synchronous); the run ends once it
+        // stops (Leave or window close).
+        if self.playtest_only && self.play_started.is_some() {
+            if game.is_playing() {
+                self.playtest_seen = true;
+            } else if self.playtest_seen {
+                return Some("playtest-end");
+            } else {
+                return Some("playtest-failed");
             }
         }
         // Timed Luau (`--luau`), once Play runs.
@@ -1221,6 +1242,8 @@ mod tests {
             shot_lines: Vec::new(),
             from_play: true,
             play_started: Some(rustudio_core::sim_clock::now()),
+            playtest_only: false,
+            playtest_seen: false,
             play_game_time: None,
             frame_ms: Vec::new(),
             last_frame: None,
