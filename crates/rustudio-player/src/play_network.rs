@@ -491,6 +491,37 @@ struct HostClockSync {
     last_render_t: Option<f64>,
 }
 
+/// A joined client whose CoreScripts are still starting. Roblox's client runs
+/// them before a place reaches it. Here the place is there at once, and what
+/// they go on with after their first answers from the web (some 0.2 s of work)
+/// would hold up the frames of a game that already plays.
+struct CoreStart {
+    since: Instant,
+    calm_frames: u32,
+    /// Workspace.PersistentLoaded is due with the game's own scripts.
+    persistent_loaded: bool,
+}
+
+impl CoreStart {
+    /// The place's scripts start after this many frames without core work,
+    const CALM_FRAMES: u32 = 2;
+    /// each at most this long,
+    const CALM_FRAME: Duration = Duration::from_millis(8);
+    /// or after this long whatever the CoreScripts do.
+    const LONGEST: Duration = Duration::from_millis(500);
+
+    fn new(now: Instant) -> Self {
+        Self { since: now, calm_frames: 0, persistent_loaded: false }
+    }
+
+    /// A frame ended at `now` that took `frame`; whether the start is over.
+    fn is_over(&mut self, now: Instant, frame: Duration, is_waiting: bool) -> bool {
+        let is_calm = !is_waiting && frame <= Self::CALM_FRAME;
+        self.calm_frames = if is_calm { self.calm_frames + 1 } else { 0 };
+        self.calm_frames >= Self::CALM_FRAMES || now.saturating_duration_since(self.since) >= Self::LONGEST
+    }
+}
+
 impl HostClockSync {
     /// Local in-process playout floor: 1.25 host ticks (~20.8 ms) provides one
     /// full 60 Hz interval plus ~4 ms of scheduling headroom.
@@ -874,6 +905,7 @@ pub(crate) struct Guest {
     memory_check_at: f64,
     low_memory: bool,
     client_tag: Option<String>,
+    core_start: Option<CoreStart>,
     /// A chunked join snapshot arriving (the joining player and the DOM so far).
     bootstrap: Option<(Ref, wire::BootstrapAcc)>,
     /// The mirror's collider world was built. The guest neither simulates
@@ -969,6 +1001,7 @@ impl Guest {
             low_memory: false,
             streams: streams::Requests::default(),
             client_tag,
+            core_start: None,
             bootstrap: None,
             physics_ready: false,
             last_char_state: None,
@@ -1130,6 +1163,12 @@ impl Network {
             }
             Network::Guest(guest) => guest.tick(game, host, ctx, dt, shift),
         }
+    }
+}
+
+fn fire_persistent_loaded(rt: &rustudio_engine::runtime::Runtime) {
+    if let Some(ws) = rt.world_mut().and_then(|w| w.d().workspace()) {
+        rt.fire(ws, "PersistentLoaded", Vec::new());
     }
 }
 
@@ -2089,7 +2128,13 @@ impl Guest {
             match core {
                 Ok((installed, note)) => {
                     game.info(note);
-                    match game.with_side(Side::Client, |rt, _, _| rt.start_core_scripts(installed)) {
+                    match game.with_side(Side::Client, |rt, _, _| {
+                        rt.start_core_scripts(installed)?;
+                        if let Some(mut w) = rt.world_mut() {
+                            w.core_starting = w.realtime;
+                        }
+                        Ok::<_, String>(())
+                    }) {
                         Some(Ok(())) => game.play.as_mut().unwrap().game.core_scripts_active = true,
                         Some(Err(e)) => game.error(format!("CoreScripts: {e}")),
                         None => {}
@@ -2495,14 +2540,20 @@ impl Guest {
                 }
             }
             if joining {
-                rt.finish_client_loading();
+                if rt.world_mut().is_some_and(|w| w.core_starting) {
+                    self.core_start = Some(CoreStart::new(Instant::now()));
+                } else {
+                    rt.finish_client_loading();
+                }
             }
             // ReplicatedFirst can connect in the same ordered update
             // that completes initial streaming. Its listener must see
             // the mapped persistent descendants, including on welcome.
             if frame.persistent_loaded {
-                if let Some(ws) = rt.world_mut().and_then(|w| w.d().workspace()) {
-                    rt.fire(ws, "PersistentLoaded", Vec::new());
+                if let Some(start) = self.core_start.as_mut() {
+                    start.persistent_loaded = true;
+                } else {
+                    fire_persistent_loaded(rt);
                 }
             }
             for call in &mut frame.calls {
@@ -2552,6 +2603,27 @@ impl Guest {
             self.char_sim.push_impulses(frame.char_impulses);
         }
         Ok(())
+    }
+
+    /// Starts the place's scripts once the CoreScripts have started, after a
+    /// frame that began at `began`.
+    fn start_place_after_core(&mut self, game: &mut Game, began: Instant) {
+        let Some(start) = self.core_start.as_mut() else { return };
+        let now = Instant::now();
+        let is_waiting = game
+            .with_side(Side::Client, |rt, _, _| rustudio_engine::runtime::domains::web_social::is_waiting(&rt.lua))
+            .unwrap_or(false);
+        if !start.is_over(now, now.saturating_duration_since(began), is_waiting) {
+            return;
+        }
+        let persistent_loaded = self.core_start.take().is_some_and(|s| s.persistent_loaded);
+        game.with_side(Side::Client, |rt, _, _| {
+            rt.finish_client_loading();
+            if persistent_loaded {
+                fire_persistent_loaded(rt);
+            }
+            rt.dispatch();
+        });
     }
 
     /// Synchronizes the guest's `FixedSim` clock with the host's authoritative
@@ -2709,7 +2781,12 @@ impl Guest {
         is_focused: bool,
     ) -> Result<bool, String> {
         game.server_front();
+        let began = Instant::now();
+        let is_starting = self.core_start.is_some();
         let res = self.tick_with_keyboard_inner(game, host, keyboard, dt, is_focused);
+        if is_starting && res.is_ok() {
+            self.start_place_after_core(game, began);
+        }
         // Always undo `server_front()` even on disconnect errors so a
         // subsequent `stop_play_now()` never runs with swapped documents.
         game.shown_front();
@@ -6781,6 +6858,62 @@ mod parallel_solo_parity_tests {
         let mut p = Playout::new();
         p.run(5.0, TICK, true, |n| n % 6 == 0);
         assert!(p.clock.interp_delay_s < HostClockSync::LOCAL_MIN_DELAY_S + 0.005, "{}", p.clock.interp_delay_s);
+    }
+
+    /// The place's scripts wait for the CoreScripts' answers from the web and
+    /// for two frames without much work, but not forever.
+    #[test]
+    fn the_place_starts_when_the_core_scripts_are_done() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let ms = Duration::from_millis;
+        let mut start = CoreStart::new(t0);
+        assert!(!start.is_over(at(16), ms(3), true), "an answer is due");
+        assert!(!start.is_over(at(230), ms(200), false), "it made work");
+        assert!(!start.is_over(at(246), ms(3), false));
+        assert!(start.is_over(at(262), ms(3), false));
+        let mut start = CoreStart::new(t0);
+        assert!(!start.is_over(at(490), ms(100), true));
+        assert!(start.is_over(at(590), ms(100), true));
+    }
+
+    /// While the CoreScripts start nothing of the place runs; then
+    /// ReplicatedFirst's scripts, `game.Loaded` and the others, in this order.
+    #[test]
+    fn scripts_held_for_the_core_scripts_start_in_order() {
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+        let doc = &mut pair.guest_game.play.as_mut().unwrap().other_doc;
+        let doc = doc.as_mut().unwrap();
+        let root = doc.dom.root_ref();
+        let mut add = |service: &str, source: &str| {
+            let parent = doc.find_child(root, service).unwrap();
+            let script = InstanceBuilder::new("Script")
+                .with_property("Source", source.to_string())
+                .with_property("RunContext", rbx_dom_weak::types::Enum::from_u32(2));
+            doc.dom.insert(parent, script)
+        };
+        let other = add("ReplicatedStorage", "_G.order ..= ' other'");
+        let first = add("ReplicatedFirst", "_G.order ..= ' first' game.Loaded:Connect(function() _G.order ..= ' loaded' end)");
+        let check = |game: &mut Game, code: &str| assert_eq!(game.run_luau(Side::Client, code), None);
+        check(&mut pair.guest_game, "_G.order = ''");
+        pair.guest_game.with_side(Side::Client, |rt, _, _| {
+            {
+                let mut w = rt.world_mut().unwrap();
+                w.loading_scripts = Some(Vec::new());
+                w.core_starting = true;
+            }
+            for script in [other, first] {
+                rt.start_collected(script);
+            }
+            rt.dispatch();
+        });
+        check(&mut pair.guest_game, "assert(_G.order == '' and not game:IsLoaded(), _G.order)");
+        pair.guest_game.with_side(Side::Client, |rt, _, _| {
+            rt.finish_client_loading();
+            rt.dispatch();
+        });
+        check(&mut pair.guest_game, "assert(_G.order == ' first loaded other', _G.order)");
     }
 
     /// A kick is sent though nothing else changed on the server.

@@ -509,6 +509,9 @@ side {
     /// Only Play clients wait for initial replication. Scripts outside
     /// ReplicatedFirst cannot start until DataModel.Loaded.
     pub loading_scripts: Option<Vec<Ref>>,
+    /// The CoreScripts are still starting: ReplicatedFirst's scripts wait
+    /// in `loading_scripts` too.
+    pub core_starting: bool,
     /// Server changes waiting to replicate to the client.
     pub rep: Vec<RepOp>,
     pub stream_requests: Vec<crate::replicate::StreamRequest>,
@@ -2460,6 +2463,7 @@ impl World {
             side: Side::Server,
             has_peer: false,
             loading_scripts: None,
+            core_starting: false,
             rep: Vec::new(),
             stream_requests: Vec::new(),
             replication_foci: HashSet::new(),
@@ -16960,6 +16964,22 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
     /// Mark loaded before notifying even immediate listeners (Studio 0.750
     /// Studio). The already-open server and Run worlds never wait.
     pub fn finish_client_loading(&self) {
+        let first = {
+            let Some(mut w) = self.world_mut() else { return };
+            if std::mem::take(&mut w.core_starting) {
+                let pending = w.loading_scripts.take().unwrap_or_default();
+                let d = w.d();
+                let folder = d.find_child(d.dom.root_ref(), "ReplicatedFirst");
+                let (first, rest) = pending.into_iter().partition(|r| folder.is_some_and(|f| d.is_ancestor(f, *r)));
+                w.loading_scripts = Some(rest);
+                first
+            } else {
+                Vec::new()
+            }
+        };
+        for script in first {
+            self.start_collected(script);
+        }
         let pending = {
             let Some(mut w) = self.world_mut() else { return };
             let Some(pending) = w.loading_scripts.take() else { return };
@@ -16999,7 +17019,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 if w.loading_scripts.is_some() {
                     let d = w.d();
                     let first = d.find_child(d.dom.root_ref(), "ReplicatedFirst");
-                    if !first.is_some_and(|folder| d.is_ancestor(folder, r)) {
+                    if w.core_starting || !first.is_some_and(|folder| d.is_ancestor(folder, r)) {
                         w.loading_scripts.as_mut().unwrap().push(r);
                         return;
                     }
