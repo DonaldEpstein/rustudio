@@ -4364,6 +4364,22 @@ impl Game {
         }
     }
 
+    /// Destroys server instances whose time is over, as Debris does. Like a
+    /// script's Destroy it leaves them, and what scripts put inside, usable
+    /// for whoever still holds them.
+    fn engine_destroy(&mut self, mut over: Vec<Ref>) {
+        over.retain(|r| self.doc.exists(*r));
+        if over.is_empty() {
+            return;
+        }
+        self.with_side(Side::Server, |rt, _, _| {
+            for r in over {
+                rt.apply_destroy(r);
+            }
+            rt.dispatch();
+        });
+    }
+
     /// The in-game menu's Leave (or the kick dialog's, or `game:Shutdown()`):
     /// closes the session as Stop does, so its BindToClose callbacks run, and
     /// ends it once they have. True when this step is over.
@@ -10071,26 +10087,7 @@ impl Game {
         } else {
             Vec::new()
         };
-        if !expired_ffs.is_empty() {
-            let mut removed = Vec::new();
-            for ff in expired_ffs {
-                if self.doc.exists(ff) {
-                    let old_parent = self.doc.dom.get_by_ref(ff).map(|i| i.parent()).unwrap_or(Ref::none());
-                    self.doc.dom.destroy(ff);
-                    self.doc.mark_tree(ff);
-                    self.record(RepOp::Destroy(ff));
-                    removed.push((ff, old_parent));
-                }
-            }
-            if !removed.is_empty() {
-                self.with_side(Side::Server, |rt, _, _| {
-                    for (ff, old_parent) in removed {
-                        rt.notify_parent(ff, old_parent, Ref::none(), Vec::new());
-                    }
-                    rt.dispatch();
-                });
-            }
-        }
+        self.engine_destroy(expired_ffs);
         // Studio 0.750 spawn effect lifecycle: disable ParticleEmitters after
         // SPAWN_EFFECT_LIFETIME_S (0.25 s live FFlag) and destroy RBX_spawnEffect roots
         // via Debris after SPAWN_EFFECT_LIFETIME_S + SPAWN_EFFECT_DESTROY_DELAY_S (5.25 s).
@@ -10137,26 +10134,7 @@ impl Game {
                 });
             }
         }
-        if !destroy_fx.is_empty() {
-            let mut removed = Vec::new();
-            for r in destroy_fx {
-                if self.doc.exists(r) {
-                    let old_parent = self.doc.dom.get_by_ref(r).map(|i| i.parent()).unwrap_or(Ref::none());
-                    self.doc.dom.destroy(r);
-                    self.doc.mark_tree(r);
-                    self.record(RepOp::Destroy(r));
-                    removed.push((r, old_parent));
-                }
-            }
-            if !removed.is_empty() {
-                self.with_side(Side::Server, |rt, _, _| {
-                    for (r, old_parent) in removed {
-                        rt.notify_parent(r, old_parent, Ref::none(), Vec::new());
-                    }
-                    rt.dispatch();
-                });
-            }
-        }
+        self.engine_destroy(destroy_fx);
         // (the frame's changes reach the clients at their receive point)
 
         self.game_tick_end();
@@ -16760,6 +16738,33 @@ mod autoplay_sound_tests {
             ),
             None
         );
+    }
+
+    /// A spawn's ForceField goes after its Duration; a script that holds it,
+    /// or a part it put inside, can go on using them, as after Destroy.
+    #[test]
+    fn what_a_script_put_in_the_spawn_forcefield_outlives_it() {
+        let mut game = Game::new(None);
+        let ws = game.doc.workspace().unwrap();
+        let spawn = game.doc.find_child(ws, "SpawnLocation").unwrap();
+        game.doc.dom.get_by_ref_mut(spawn).unwrap().properties.insert(rbx_dom_weak::ustr("Duration"), Variant::Int32(1));
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        for _ in 0..10 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        let hold = "local c = game.Players:GetPlayers()[1].Character
+            _G.ff = assert(c:FindFirstChildOfClass('ForceField')) _G.part = Instance.new('Part', _G.ff)
+            _G.gone = 0 _G.ff.Destroying:Connect(function() _G.gone += 1 end)";
+        assert_eq!(game.run_luau(Side::Server, hold), None);
+        for _ in 0..90 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        let used = "assert(not game.Players:GetPlayers()[1].Character:FindFirstChildOfClass('ForceField'))
+            assert(_G.ff.Parent == nil and _G.gone == 1, `{_G.ff.Parent} {_G.gone}`)
+            _G.part.Transparency = 0.5 _G.part:Clone().Parent = workspace _G.part:Destroy()";
+        assert_eq!(game.run_luau(Side::Server, used), None);
+        game.stop_play(&mut ());
     }
 
     #[test]

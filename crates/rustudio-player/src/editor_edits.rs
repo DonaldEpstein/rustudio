@@ -78,19 +78,8 @@ pub(crate) fn apply_doc_edits(rt: &rustudio_engine::runtime::Runtime, edits: Vec
                     }
                 }
             }
-            EditorEdit::Remove(r) => {
-                // The editor's undo stack keeps its own copy, so
-                // remove this subtree after Lua observes its detach.
-                rt.apply_parent(r, Ref::none());
-                rt.dispatch();
-                if let Some(mut w) = rt.world_mut() {
-                    let d = w.dm();
-                    if d.dom.get_by_ref(r).is_some_and(|node| node.parent().is_none()) {
-                        d.dom.destroy(r);
-                        d.mark_tree(r);
-                    }
-                }
-            }
+            // (it goes for good once no script holds it: the collector's)
+            EditorEdit::Remove(r) => rt.apply_parent(r, Ref::none()),
             EditorEdit::Tree(nodes) => {
                 for (index, node) in nodes.into_iter().enumerate() {
                     let r = node.referent();
