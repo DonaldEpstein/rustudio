@@ -10224,17 +10224,16 @@ mod decal_tests {
             surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
         };
 
-        let mut doc = rustudio_core::doc::Document::new_place();
+        // The template's Baseplate and SpawnLocation request an unseeded Plastic detail pack.
+        let mut doc = rustudio_core::doc::Document::empty();
         let root = doc.dom.root_ref();
-        let ms = doc.find_child(root, "MaterialService").unwrap_or_else(|| {
-            doc.dom.insert(root, rbx_dom_weak::InstanceBuilder::new("MaterialService"))
-        });
-        doc.dom.get_by_ref_mut(ms).unwrap().properties.insert(
-            rbx_dom_weak::ustr("Use2022MaterialsXml"),
-            Variant::Bool(false),
+        let ws = doc.dom.insert(root, rbx_dom_weak::InstanceBuilder::new("Workspace"));
+        doc.dom.insert(
+            root,
+            rbx_dom_weak::InstanceBuilder::new("MaterialService")
+                .with_property("Use2022MaterialsXml", false),
         );
-        let ws = doc.workspace().expect("Workspace");
-        // Three distinct baseplate/part materials, more than MATERIAL_LAYERS_PER_FRAME.
+        // Three distinct materials, more than MATERIAL_LAYERS_PER_FRAME.
         let materials = [848u32, 528u32, 816u32]; // Brick, WoodPlanks, Concrete
         let mut parts = Vec::new();
         for (idx, &mat) in materials.iter().enumerate() {
