@@ -20,9 +20,9 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
 
 use crate::thermal::{self, ThermalHeadroomThresholds, ThermalStatus};
+use crate::time::{Duration, Instant};
 
 const HEADROOM_FORECAST_SECONDS: i32 = 10;
 /// `thermal.h`: calling `AThermal_getThermalHeadroom` faster than ~1 Hz may
