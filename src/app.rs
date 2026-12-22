@@ -4328,7 +4328,19 @@ impl Editor {
 impl Editor {
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         self.hud.status_drawn = true;
-        ui.horizontal_centered(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            self.status_counters(ui);
+            let remaining = ui.available_rect_before_wrap();
+            if remaining.width() > 0.0 {
+                ui.shrink_clip_rect(remaining);
+                self.status_details(ui);
+            }
+        });
+    }
+
+    fn status_details(&mut self, ui: &mut egui::Ui) {
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             self.live_status_ui(ui);
             let sel = self.game.doc.selection.len();
             if let Some(s) = self.game.play_status() {
@@ -4360,29 +4372,27 @@ impl Editor {
             } else {
                 "Snap off".into()
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(format!("{:.0} fps", self.fps)).color(theme::text_dim()));
-                if self.game.is_playing() {
-                    ui.separator();
-                    ui.label(
-                        RichText::new(format!("{:.0} Hz sim", self.sim_rate)).color(theme::text_dim()),
-                    )
-                    .on_hover_text("Simulation rate (60 Hz = real-time)");
-                }
-                if let Some(badge) = self.autosave.status_badge() {
-                    ui.separator();
-                    let (icon, col) = if self.autosave.is_saving() {
-                        ("device-floppy", theme::accent())
-                    } else {
-                        ("check", theme::success())
-                    };
-                    ui.label(RichText::new(badge).color(col));
-                    let icon_sz = 12.0;
-                    let (ir, _) = ui.allocate_exact_size(egui::vec2(icon_sz, icon_sz), egui::Sense::hover());
-                    rustudio_engine::ti::paint(ui.painter(), ir, icon, col);
-                }
-            });
         });
+    }
+
+    fn status_counters(&self, ui: &mut egui::Ui) {
+        ui.label(RichText::new(format!("{:.0} fps", self.fps)).color(theme::text_dim()));
+        if self.game.is_playing() {
+            ui.separator();
+            ui.label(RichText::new(format!("{:.0} Hz sim", self.sim_rate)).color(theme::text_dim()))
+                .on_hover_text("Simulation rate (60 Hz = real-time)");
+        }
+        if let Some(badge) = self.autosave.status_badge() {
+            ui.separator();
+            let (icon, col) = if self.autosave.is_saving() {
+                ("device-floppy", theme::accent())
+            } else {
+                ("check", theme::success())
+            };
+            ui.label(RichText::new(badge).color(col));
+            let (ir, _) = ui.allocate_exact_size(egui::Vec2::splat(12.0), egui::Sense::hover());
+            rustudio_engine::ti::paint(ui.painter(), ir, icon, col);
+        }
     }
 
     /// Opens requested scripts as tabs next to the viewport (or focuses
@@ -9774,6 +9784,37 @@ fn lift_for_keyboard(ctx: &egui::Context) -> f32 {
 /// ` (Play: …)` side suffix, so the Server and Client tabs read the same.
 fn play_place_title(title: &str) -> &str {
     title.split(" (Play:").next().unwrap_or(title)
+}
+
+#[test]
+fn status_bar_reserves_space_for_counters() {
+    let ctx = egui::Context::default();
+    let mut app = RustudioApp::new_in(&ctx, None, None, None, Harness::test_empty(), false);
+    app.ed.fps = 56.0;
+    app.ed.game.snap_move = false;
+    for width in [260.0, 1000.0] {
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 24.0))),
+            ..Default::default()
+        }, |ui| app.ed.status_bar(ui));
+        out.textures_delta.clear();
+        let mut fps_left = None;
+        let mut details_right = 0.0_f32;
+        let mut snap_visible = false;
+        for shape in out.shapes {
+            if let egui::Shape::Text(text) = shape.shape {
+                if text.galley.text() == "56 fps" {
+                    fps_left = Some(text.pos.x);
+                } else {
+                    let right = text.pos.x + text.galley.size().x;
+                    details_right = details_right.max(right.min(shape.clip_rect.right()));
+                    snap_visible |= text.galley.text() == "Snap off" && right <= shape.clip_rect.right();
+                }
+            }
+        }
+        assert!(details_right > 0.0 && details_right < fps_left.unwrap());
+        assert_eq!(snap_visible, width == 1000.0);
+    }
 }
 
 #[cfg(test)]
