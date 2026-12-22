@@ -1721,7 +1721,8 @@ impl Editor {
         let harness = self.harness.run.screenshot.is_some()
             || self.harness.selftest.is_some()
             || self.harness.run.bench.is_some()
-            || self.harness.ui_shots.is_some();
+            || self.harness.ui_shots.is_some()
+            || self.harness.run.playtest_only;
         if !harness && path.exists() {
             if let Some(old) = crate::studio_ui::remember_recent(&mut self.ui, &path) {
                 self.start.forget_file_preview(&old);
@@ -1780,6 +1781,10 @@ impl Editor {
                     self.open_model_dom_in_new_place(&label, model_dom);
                 }
                 Err(e) => {
+                    if self.harness.run.playtest_only {
+                        eprintln!("--playtest-only: could not open {}: {e}", path.display());
+                        std::process::exit(2);
+                    }
                     #[cfg(any(target_os = "android", target_os = "ios"))]
                     if dropped_prev_for_ram {
                         self.set_document(Document::new_place());
@@ -1810,6 +1815,11 @@ impl Editor {
                 self.info(format!("Opened {} ({n} instances)", path.display()));
             }
             Err(e) => {
+                // A playtest run has no editor to show the error in: report it on stderr and exit.
+                if self.harness.run.playtest_only {
+                    eprintln!("--playtest-only: could not open {}: {e}", path.display());
+                    std::process::exit(2);
+                }
                 #[cfg(any(target_os = "android", target_os = "ios"))]
                 if dropped_prev_for_ram {
                     self.set_document(Document::new_place());

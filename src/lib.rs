@@ -1343,12 +1343,9 @@ pub fn run() -> eframe::Result<()> {
             ("--ui-shots", ui_shots.is_some()),
             ("--bench", bench.is_some()),
             ("--profile-capture", profile_capture.is_some()),
-            ("--screenshot", screenshot.is_some()),
             ("--demo", demo),
             ("--play-multi", start_play_multi.is_some()),
             ("--team-create", team_create.is_some()),
-            ("--headless", headless),
-            ("--no-render", no_render),
         ];
         if let Some((flag, _)) = clashes.iter().find(|(_, on)| *on) {
             eprintln!("--playtest-only: a window and one Play session only; not with {flag}");
@@ -1452,10 +1449,10 @@ pub fn run() -> eframe::Result<()> {
         None => [1600.0, 900.0],
     };
     // Studio Settings: the user's for plain runs (src/studio_settings.rs).
-    studio_settings::init(layout_store::enabled(&harness));
+    studio_settings::init(layout_store::person_run(&harness));
     // rustudio's own options: likewise only for runs a person drives, never
     // under RUSTUDIO_DETERMINISTIC (crates/rustudio-core/src/rustudio_settings.rs).
-    rustudio_core::rustudio_settings::init(layout_store::enabled(&harness));
+    rustudio_core::rustudio_settings::init(layout_store::person_run(&harness));
     if layout_store::enabled(&harness) {
         android_bridge::set_orientation(rustudio_core::rustudio_settings::rotation_lock_mode());
     }
@@ -1473,8 +1470,13 @@ pub fn run() -> eframe::Result<()> {
         width: 64,
         height: 64,
     };
+    // A playtest window is named for its place; everything else is "rustudio".
+    let title = match (&open, playtest_only) {
+        (Some(p), true) => p.file_stem().map_or_else(|| "rustudio".to_string(), |s| s.to_string_lossy().into_owned()),
+        _ => "rustudio".to_string(),
+    };
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("rustudio")
+        .with_title(title)
         .with_app_id("rustudio")
         .with_icon(icon);
     if !harness.run.no_ui && window_chrome::enabled() {

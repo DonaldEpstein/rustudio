@@ -235,6 +235,13 @@ impl Harness {
     }
 }
 
+/// A run a person drives: a plain run, or a windowed `--playtest-only`, which
+/// plays with the user's settings, account and audio. Its layout, recent files,
+/// autosave and addons stay off (see `enabled`, `plain`).
+pub fn person_run(h: &Harness) -> bool {
+    h.plain() || h.run.playtest_only
+}
+
 /// Whether this run keeps its layout (see the module doc).
 pub fn enabled(h: &Harness) -> bool {
     // RUSTUDIO_LAYOUT=1 forces it (checking a saved layout with --screenshot).
