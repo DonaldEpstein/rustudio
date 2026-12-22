@@ -535,6 +535,14 @@ impl Codegen {
         }
     }
 
+    /// Whether a sampler gives the same at any level of detail.
+    fn has_one_look(&self, id: Id) -> bool {
+        let Some(sampler) = self.sampler_index.get(&id).map(|i| &self.effect.samplers[*i]) else { return false };
+        let state = &self.effect.states[sampler.state];
+        let levels = self.effect.texture(&sampler.texture).map_or(0, |t| t.levels);
+        levels == 1 && state.min_linear == state.mag_linear && !state.anisotropic
+    }
+
     pub fn use_storage(&mut self, id: Id) {
         if let (Some(f), Val::Storage(i)) = (self.function, self.val(id)) {
             let i = *i;
@@ -1184,6 +1192,10 @@ impl Codegen {
                 let g = |i: usize| format!("{}{}{}", slope.0, a[i], slope.1);
                 format!("textureSampleGrad({t}, {s}, {uv}, {}, {}{constant_offset})", g(2), g(3))
             }
+            // One level, read the same way near and far: the slope of the
+            // coordinates changes nothing. Microsoft's older HLSL compiler
+            // refuses slopes in loops it can't unroll.
+            _ if self.has_one_look(object.base) => format!("textureSampleLevel({t}, {s}, {uv}, 0.0f{constant_offset})"),
             _ => {
                 // The level comes from the neighbouring pixels; there are
                 // none but in pixel shaders.

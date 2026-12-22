@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FileId(u32);
@@ -45,6 +46,8 @@ pub struct Library {
     /// File name in lower case to the files called that, in path order.
     by_name: HashMap<String, Vec<FileId>>,
     max_file_bytes: u64,
+    /// The effect files read so far: one scan sees one version of each.
+    texts: Mutex<HashMap<FileId, Arc<[u8]>>>,
     /// More files or folders than the limits allow: some are left out.
     pub truncated: bool,
 }
@@ -54,6 +57,10 @@ const EXTENSIONS: [&str; 10] = ["fx", "fxh", "png", "jpg", "jpeg", "dds", "bmp",
 
 fn extension(path: &str) -> String {
     path.rsplit_once('.').map_or(String::new(), |(_, e)| e.to_ascii_lowercase())
+}
+
+fn is_text(path: &str) -> bool {
+    matches!(extension(path).as_str(), "fx" | "fxh")
 }
 
 impl Library {
@@ -155,8 +162,36 @@ impl Library {
         self.entries.iter().position(of).map(|i| FileId(i as u32))
     }
 
-    pub fn read(&self, id: FileId) -> Result<Vec<u8>, String> {
+    /// The file with a path as [`Library::path`] gives it.
+    pub fn find(&self, path: &str) -> Option<FileId> {
+        self.entries.iter().position(|e| e.path == path).map(|i| FileId(i as u32))
+    }
+
+    pub fn read(&self, id: FileId) -> Result<Arc<[u8]>, String> {
         let e = self.entries.get(id.0 as usize).ok_or("not in the effect folders")?;
+        if !is_text(&e.path) {
+            return self.load(e).map(Into::into);
+        }
+        if let Some(text) = self.texts().get(&id) {
+            return Ok(text.clone());
+        }
+        let text: Arc<[u8]> = self.load(e)?.into();
+        Ok(self.texts().entry(id).or_insert(text).clone())
+    }
+
+    fn texts(&self) -> std::sync::MutexGuard<'_, HashMap<FileId, Arc<[u8]>>> {
+        self.texts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Goes on with the text `old` has of a file, whatever is on disk now.
+    pub fn keep(&self, old: &Library, path: &Path) {
+        let text = old.find_disk(path).and_then(|id| old.texts().get(&id).cloned());
+        if let (Some(id), Some(text)) = (self.find_disk(path), text) {
+            self.texts().insert(id, text);
+        }
+    }
+
+    fn load(&self, e: &Entry) -> Result<Vec<u8>, String> {
         let path = match &e.source {
             Source::Memory(bytes) if bytes.len() as u64 > self.max_file_bytes => return Err(self.too_large()),
             Source::Memory(bytes) => return Ok(bytes.clone()),
@@ -171,7 +206,7 @@ impl Library {
         let mut bytes = Vec::new();
         let file = std::fs::File::open(real).map_err(|e| e.to_string())?;
         // (images are bounded by what decodes them)
-        let max = if matches!(extension(&e.path).as_str(), "fx" | "fxh") { self.max_file_bytes } else { 256 << 20 };
+        let max = if is_text(&e.path) { self.max_file_bytes } else { 256 << 20 };
         file.take(max + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
         if bytes.len() as u64 > max {
             return Err(self.too_large());
@@ -280,10 +315,28 @@ mod tests {
         assert_eq!(paths, ["a.fx", "later.fxh"]);
         // Swapped for a link after the scan: refused when read.
         let later = l.resolve(FileId(0), "later.fxh").unwrap();
-        assert_eq!(l.read(later).unwrap(), b"b");
         std::fs::remove_file(dir.join("fx/later.fxh")).unwrap();
         std::os::unix::fs::symlink(dir.join("secret.fxh"), dir.join("fx/later.fxh")).unwrap();
         assert!(l.read(later).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_scan_sees_one_version_of_a_file_and_can_keep_an_older_one() {
+        let dir = std::env::temp_dir().join(format!("rustudio-reshade-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = std::fs::canonicalize(&dir).unwrap().join("a.fx");
+        std::fs::write(&path, "good").unwrap();
+        let scan = || Library::scan(&[dir.clone()], &LibraryLimits::default());
+        let old = scan();
+        assert_eq!(&*old.read(FileId(0)).unwrap(), b"good");
+        std::fs::write(&path, "broken").unwrap();
+        assert_eq!(&*old.read(FileId(0)).unwrap(), b"good");
+        let new = scan();
+        assert_eq!(&*new.read(FileId(0)).unwrap(), b"broken");
+        new.keep(&old, &path);
+        assert_eq!(&*new.read(FileId(0)).unwrap(), b"good");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

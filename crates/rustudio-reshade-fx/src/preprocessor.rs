@@ -170,7 +170,7 @@ impl Preprocessor<'_> {
         if let Some(c) = self.contents.get(&file) {
             return Ok(c.clone());
         }
-        let mut bytes = self.library.read(file)?;
+        let mut bytes = self.library.read(file)?.to_vec();
         if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
             bytes.drain(..3);
         }

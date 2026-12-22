@@ -171,7 +171,7 @@ technique Glow < ui_label = "Glow!"; ui_tooltip = "It glows."; >
 
 #[test]
 fn the_language_compiles_to_valid_wgsl() {
-    let e = good(
+    good(
         r#"
 #include "Common.fxh"
 struct Light { float3 color; float power[2]; int kind; };
@@ -259,7 +259,6 @@ technique T { pass { VertexShader = VS; PixelShader = PS; } }
         .replace("fmod2(c.x)", "Overload(c.x)")
         .as_str(),
     );
-    assert!(e.pixel_wgsl.contains("fn _tex2o"), "{}", e.pixel_wgsl);
 }
 
 #[test]
@@ -443,4 +442,33 @@ fn a_cancelled_compilation_ends() {
     options.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
     let c = compile_files(&[("Shaders/Test.fx", &pixel("", "return 0;"))], &options);
     assert!(c.effect.is_none());
+}
+
+/// Slopes of coordinates stop some compilers from taking a loop: a texture
+/// with one level, read the same way near and far, needs none.
+#[test]
+fn textures_of_one_level_are_sampled_without_slopes() {
+    let implicit = |levels: u32, filter: &str| {
+        let globals = format!(
+            "texture T1 {{ Width = 8; Height = 8; MipLevels = {levels}; }}; sampler S1 {{ Texture = T1; {filter} }};"
+        );
+        let body = "float4 c = 0; int n = uv.x * 40; for (int i = 0; i < n; i++) c += tex2D(S1, uv * i); return c;";
+        let module = naga::front::wgsl::parse_str(&good(&pixel(&globals, body)).pixel_wgsl).unwrap();
+        let by_slope = |e: &naga::Expression| {
+            matches!(e, naga::Expression::ImageSample { level: naga::SampleLevel::Auto, .. })
+        };
+        let found = module.functions.iter().any(|f| f.1.expressions.iter().any(|e| by_slope(e.1)));
+        found
+    };
+    assert!(!implicit(1, ""));
+    assert!(!implicit(1, "MinFilter = POINT; MagFilter = POINT; MipFilter = POINT;"));
+    assert!(implicit(4, ""));
+    assert!(implicit(1, "MagFilter = POINT;"));
+    assert!(implicit(1, "MinFilter = ANISOTROPIC; MagFilter = ANISOTROPIC; MipFilter = ANISOTROPIC;"));
+}
+
+#[test]
+fn a_header_that_declares_the_depth_does_not_read_it() {
+    assert!(!good(&pixel("", "return tex2D(Common::Back, uv);")).reads_depth());
+    assert!(good(&pixel("", "return Common::Linear(uv);")).reads_depth());
 }

@@ -146,7 +146,7 @@ impl Type {
     pub(crate) fn is_signed(&self) -> bool {
         matches!(self.elem(), Some(Elem::Int | Elem::Float)) && !self.is_boolean()
     }
-    pub(crate) fn is_unsigned(&self) -> bool {
+    pub fn is_unsigned(&self) -> bool {
         self.elem() == Some(Elem::Uint)
     }
     pub(crate) fn is_struct(&self) -> bool {

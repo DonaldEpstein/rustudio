@@ -93,6 +93,11 @@ impl Preset {
         list.iter().position(exact).or_else(|| list.iter().position(|t| t == technique))
     }
 
+    /// Whether a technique is listed at all, on or off.
+    pub fn knows(&self, technique: &str, file: &str) -> bool {
+        Self::position(self.get("", "TechniqueSorting").unwrap_or_default(), technique, file).is_some()
+    }
+
     /// Where a technique comes in the order; None goes after the rest.
     pub fn order(&self, technique: &str, file: &str) -> Option<usize> {
         let sorting = self.get("", "TechniqueSorting").filter(|s| !s.is_empty());

@@ -355,6 +355,13 @@ pub struct Effect {
 }
 
 impl Effect {
+    /// Whether a shader reads the scene's depth (most effects only declare
+    /// it, in a header they share).
+    pub fn reads_depth(&self) -> bool {
+        let read = self.entry_points.iter().flat_map(|p| &p.views).map(|v| &self.views[*v].texture);
+        read.into_iter().any(|t| self.texture(t).is_some_and(|t| t.semantic == "DEPTH"))
+    }
+
     /// The uniform block with every uniform's first value.
     pub fn uniform_block(&self) -> Vec<u8> {
         let mut block = vec![0; self.uniform_size as usize];
