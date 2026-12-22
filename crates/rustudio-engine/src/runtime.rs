@@ -698,6 +698,8 @@ side {
     pub topbar_inset: Option<LRect>,
     /// Current Enum.HumanoidStateType name per Humanoid (Humanoid:GetState).
     pub humanoid_states: HashMap<Ref, &'static str>,
+    /// The players' Humanoids whose Died has fired for this side's scripts.
+    pub died_told: HashSet<Ref>,
     /// Humanoid:SetStateEnabled(state, false) per Humanoid (state names).
     pub states_disabled: HashMap<Ref, HashSet<String>>,
     /// PhysicsService collision groups: one table per Play session, shared
@@ -2532,6 +2534,7 @@ impl World {
             topbar_off: false,
             topbar_inset: None,
             humanoid_states: HashMap::new(),
+            died_told: HashSet::new(),
             states_disabled: HashMap::new(),
             groups: rustudio_core::collision_groups::shared(),
             avatar: None,
@@ -18163,6 +18166,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 w.destroyed.remove(x);
                 w.velocities.remove(x);
                 w.humanoid_states.remove(x);
+                w.died_told.remove(x);
                 w.states_disabled.remove(x);
                 w.desc_rig.remove(x);
                 w.listening.remove(x);
@@ -20650,10 +20654,11 @@ impl Runtime {
     }
 
     fn apply_prop_opts(&self, r: Ref, name: &str, v: Variant, pose_joints: bool) {
-        // A Humanoid's Health from the server fires HealthChanged here, and
-        // a player's character's Died when it reaches 0 (another Humanoid's
-        // Died comes with its Dead state: REE tools/parity/expected/loopback/
-        // humanoid_replication.txt, "rootless" never dies).
+        // A Humanoid's Health from the server fires HealthChanged here. Died
+        // comes with the Dead state (REE
+        // tools/parity/expected/loopback/humanoid_replication.txt, "rootless"
+        // never dies), except for a player's character the session doesn't
+        // step, whose Died fires here.
         let health = (name == "Health")
             .then(|| {
                 let w = world(&self.lua).ok()?;
@@ -20768,7 +20773,7 @@ impl Runtime {
         if let (Some((old, new, character)), Ok(mut w)) = (health, world(&self.lua)) {
             if new != old {
                 w.fire(r, "HealthChanged", vec![Value::Number(new as f64)]);
-                if character && new <= 0.0 && old > 0.0 {
+                if character && new <= 0.0 && old > 0.0 && !domains::anim::session_steps(&self.lua, r) {
                     w.fire(r, "Died", vec![]);
                 }
             }

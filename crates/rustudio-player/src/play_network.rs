@@ -8117,6 +8117,52 @@ mod parallel_solo_parity_tests {
     }
 
 
+    /// However a player's character dies, the server and its client each get
+    /// one Died, with the Humanoid already Dead, and then its StateChanged
+    /// (measured in Studio Play 2026-12-22).
+    #[test]
+    fn parallel_solo_a_death_reaches_both_sides_scripts() {
+        const WATCH: &str = r#"
+            _G.log = {}
+            local c = game:GetService("Players"):GetPlayers()[1].Character
+            local h = c.Humanoid
+            if c:FindFirstChild("ForceField") then c.ForceField:Destroy() end
+            h.Died:Connect(function() table.insert(_G.log, "Died " .. h:GetState().Name) end)
+            h.StateChanged:Connect(function(old, new)
+                if new.Name == "Dead" then table.insert(_G.log, "to Dead") end
+            end)
+        "#;
+        const HUMANOID: &str = "local c = game:GetService('Players'):GetPlayers()[1].Character local h = c.Humanoid ";
+        let mut wrong = Vec::new();
+        for (case, side, kill) in [
+            ("a server script's Health", Side::Server, "h.Health = 0"),
+            ("a server script's TakeDamage", Side::Server, "h:TakeDamage(1000)"),
+            ("the client's Health", Side::Client, "h.Health = 0"),
+            ("the client's ChangeState", Side::Client, "h:ChangeState(Enum.HumanoidStateType.Dead)"),
+            ("a fall", Side::Server, "c:PivotTo(CFrame.new(0, workspace.FallenPartsDestroyHeight + 5, 0))"),
+        ] {
+            let kb = PlayKeyboard::unfocused();
+            let mut pair = LocalSoloPair::new(|_| {});
+            pair.wait_character();
+            assert_eq!(pair.host.run_luau(Side::Server, WATCH), None, "{case}");
+            assert_eq!(pair.guest_game.run_luau(Side::Client, WATCH), None, "{case}");
+            let game = if side == Side::Server { &mut pair.host } else { &mut pair.guest_game };
+            assert_eq!(game.run_luau(side, &format!("{HUMANOID}{kill}")), None, "{case}");
+            for _ in 0..60 {
+                pair.step(&kb);
+            }
+            let check = |on: &str| {
+                format!(
+                    r#"local log = table.concat(_G.log, ", ")
+                    assert(log == "Died Dead, to Dead", "{case}, {on}: " .. log)"#
+                )
+            };
+            wrong.extend(pair.host.run_luau(Side::Server, &check("server")));
+            wrong.extend(pair.guest_game.run_luau(Side::Client, &check("client")));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// A server script that swaps `Player.Character = newCharacter` (e.g.
     /// forcing an R6 rig right while the player spawns) must cross the Play
     /// wire without disconnecting the guest, firing `CharacterRemoving` and

@@ -561,8 +561,25 @@ impl HumPhaseEvents {
                     .and_then(|i| rustudio_engine::ltypes::enum_value(&rt.lua, i).ok())
                     .unwrap_or(Value::Nil)
             };
+            // A player's Humanoid dies once on each side, whichever side
+            // noticed first (its owner, or the server when a script sets Health
+            // = 0). It already reads Dead in Died, which fires just before
+            // StateChanged (measured in Studio Play 2026-12-22: "HealthChanged
+            // 0, Died state=Dead, StateChanged Running>Dead" on the server and
+            // the client, for a script's Health on either side, ChangeState and
+            // a fall).
+            if new == State::Dead {
+                let first = rt.world_mut().is_some_and(|mut w| {
+                    w.humanoid_states.insert(h, new.enum_name());
+                    w.died_told.insert(h)
+                });
+                if !first {
+                    continue;
+                }
+            }
             for (s, on) in [(old, false), (new, true)] {
                 match s {
+                    State::Dead if on => rt.fire(h, "Died", vec![]),
                     State::Jumping => rt.fire(h, "Jumping", vec![Value::Boolean(on)]),
                     State::Freefall => rt.fire(h, "FreeFalling", vec![Value::Boolean(on)]),
                     // The (active) events of held states: true on entering,
@@ -1222,6 +1239,10 @@ pub struct PlaySession {
     /// part is simulated, so a LocalScript's clones (a pot lid and
     /// ingredients) touch on their client.
     client_touches: Vec<(Ref, Ref, bool)>,
+    /// Deaths from `kill_character` (a server script's Health = 0, a fall, an
+    /// explosion) that no state step has reported yet. They go out with the
+    /// next frame's events.
+    deaths: Vec<HumPhaseEvents>,
     /// Humanoid state transitions so far (shown in Output, read by the self-test).
     pub state_log: Vec<String>,
     /// Clicks, chat, tools, sounds and other in-game interaction.
@@ -1436,6 +1457,7 @@ impl PlaySession {
             client_sim: Default::default(),
             client_sim_stepped_pre: false,
             client_touches: Vec::new(),
+            deaths: Vec::new(),
             state_log: Vec::new(),
             game: Default::default(),
             mouse_delta: glam::Vec2::ZERO,
@@ -7213,6 +7235,7 @@ impl Game {
         let respawn_in = self.respawn_time();
         let (model, humanoid, parts) = {
             let Some(s) = self.play.as_mut() else { return };
+            let client_idx = s.active_client;
             let Some(ch) = s.character.as_mut() else {
                 return;
             };
@@ -7220,6 +7243,18 @@ impl Game {
                 return;
             }
             ch.dead = true;
+            if ch.state != State::Dead {
+                s.deaths.push(HumPhaseEvents {
+                    client_idx,
+                    state_changes: vec![(ch.state, State::Dead)],
+                    seat_change: None,
+                    move_event: None,
+                    running_speed: None,
+                    floor_notifications: Vec::new(),
+                    humanoid_server: Some(ch.humanoid),
+                    seat_server: None,
+                });
+            }
             ch.state = State::Dead;
             s.respawn_at = auto.then(|| s.time + respawn_in as f64);
             let mut parts: Vec<Ref> = self
@@ -7284,6 +7319,12 @@ impl Game {
             }
         }
         for r in &parts {
+            // (With BreakJointsOnDeath off, the root part keeps its own
+            // CanCollide: in Studio an R6 root's stays false while its limbs'
+            // turn true. With it on, both turn true.)
+            if !break_joints && self.doc.dom.get_by_ref(*r).is_some_and(|i| i.name == "HumanoidRootPart") {
+                continue;
+            }
             if let Some(inst) = self.doc.dom.get_by_ref_mut(*r) {
                 inst.properties
                     .insert(ustr("CanCollide"), Variant::Bool(true));
@@ -9338,6 +9379,8 @@ impl Game {
                     && !self.play.as_ref().is_some_and(|s| s.map.gameplay_paused())
                 {
                     hum_outs.push((idx, self.hum_pre(dt)));
+                } else {
+                    self.hold_dead_health();
                 }
             }
         }
@@ -9588,6 +9631,9 @@ impl Game {
                 humanoid_server: o.humanoid.is_some().then_some(o.humanoid),
                 seat_server,
             });
+        }
+        if let Some(s) = self.play.as_mut() {
+            hum_events.append(&mut s.deaths);
         }
         if let Some(v) = self.play.as_ref().map(|s| s.viewed_client) {
             self.swap_client(v);
