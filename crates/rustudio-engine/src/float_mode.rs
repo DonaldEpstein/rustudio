@@ -318,29 +318,37 @@ pub fn ldexp_exact(x: f64, e: i32) -> f64 {
 mod tests {
     use super::ldexp_exact;
 
-    /// The square of a tiny turn is subnormal: a server's scripts flush it (its
-    /// length is 0, its quaternion's CFrame no number, as measured), a client's
-    /// render step keeps both. Neither has a length and no CFrame.
+    /// Whether a turn has a length, and its quaternion's CFrame is a number.
+    fn turn(spin: f32) -> (bool, bool) {
+        use rustudio_core::math::cf32;
+        let v = std::hint::black_box([0.0, spin, 0.0f32]);
+        let half = cf32::dot3(v, v).sqrt() * 0.5;
+        let rot = cf32::rot_from_quat(std::hint::black_box([0.0, half * spin, 0.0, 2.0 * half]));
+        (half > 0.0, rot.iter().flatten().all(|x| x.is_finite()))
+    }
+
+    const SPINS: [f32; 5] = [1e-3, 1.1e-19, 4e-20, 1e-21, 4e-23];
+
+    /// The square of a tiny turn is subnormal. A client's render step keeps
+    /// it, and so does every script where there is no flushing mode: the turn
+    /// has a length and a CFrame.
+    #[test]
+    fn a_tiny_turn_is_kept_in_the_render_step() {
+        let _render = super::RenderStepFloat::enter();
+        let _flush = super::FloatFlushGuard::enter();
+        for spin in SPINS {
+            assert_eq!(turn(spin), (true, true), "{spin}");
+        }
+    }
+
+    /// The flushing mode has neither, as measured.
     #[cfg(target_arch = "x86_64")]
     #[test]
-    fn a_tiny_turn_has_a_length_where_it_has_a_cframe() {
-        use super::{FloatFlushGuard, RenderStepFloat};
-        use rustudio_core::math::cf32;
-        let turn = |spin: f32| {
-            let v = std::hint::black_box([0.0, spin, 0.0f32]);
-            let half = cf32::dot3(v, v).sqrt() * 0.5;
-            let rot = cf32::rot_from_quat(std::hint::black_box([0.0, half * spin, 0.0, 2.0 * half]));
-            (half > 0.0, rot.iter().flatten().all(|x| x.is_finite()))
-        };
-        for spin in [1e-3, 1.1e-19, 4e-20, 1e-21, 4e-23] {
+    fn a_tiny_turn_is_flushed_elsewhere() {
+        let _flush = super::FloatFlushGuard::enter();
+        for spin in SPINS {
             let is_normal = spin * spin >= f32::MIN_POSITIVE;
-            {
-                let _flush = FloatFlushGuard::enter();
-                assert_eq!(turn(spin), (is_normal, is_normal), "flushed {spin}");
-            }
-            let _render = RenderStepFloat::enter();
-            let _flush = FloatFlushGuard::enter();
-            assert_eq!(turn(spin), (true, true), "kept {spin}");
+            assert_eq!(turn(spin), (is_normal, is_normal), "{spin}");
         }
     }
 
