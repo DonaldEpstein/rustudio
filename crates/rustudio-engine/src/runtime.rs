@@ -16991,6 +16991,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         for script in pending {
             self.start_collected(script);
         }
+        rustudio_core::load_trace::mark("session: place's client scripts started");
     }
 
     /// Starts a script Play collected, if it is still somewhere it runs, as

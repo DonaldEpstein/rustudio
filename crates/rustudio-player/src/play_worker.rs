@@ -3010,6 +3010,7 @@ impl Game {
         if self.play.is_some() || self.play_starting.is_some() {
             return;
         }
+        rustudio_core::load_trace::mark("session: Play asked");
         self.play_failure = None;
         self.edit_audio.stop_playback();
         let wait_account = mode == RunMode::Play && multi_clients.is_none();
@@ -3139,10 +3140,12 @@ impl Game {
         ),
         String,
     > {
+        rustudio_core::load_trace::mark("session: account ready");
         // Share immutable property maps via COW before cloning so the edit
         // document, worker DataModels, and mirror do not duplicate payloads.
         self.doc.dom.share_properties();
         let mut doc = Document::from_play_dom(self.doc.dom.clone(), self.doc.title.clone());
+        rustudio_core::load_trace::mark("session: place copied for the server");
         doc.kind = self.doc.kind;
         doc.path.clone_from(&self.doc.path);
         doc.cloud.clone_from(&self.doc.cloud);
@@ -3301,18 +3304,19 @@ impl Game {
             if let Some(s) = game.play.as_mut() {
                 s.discard_worker_saved_dom();
             }
+            rustudio_core::load_trace::mark("session: server ready");
         })
         .map_err(|err| err.to_string())?;
         let startup_rx = worker
             .submit(move |game, host| {
                 let mut source = SnapshotSources::default();
                 let ui = host.hooks.capture_play_ui(game);
-                (
-                    Publication::capture_opts(game, &mut source, None, true, ui, false, parallel_clients),
-                    source,
-                )
+                let first = Publication::capture_opts(game, &mut source, None, true, ui, false, parallel_clients);
+                rustudio_core::load_trace::mark("session: first server frame captured");
+                (first, source)
             })
             .map_err(|_| "Play worker stopped during startup".to_string())?;
+        rustudio_core::load_trace::mark("session: threads started");
         Ok((worker, startup_rx, parallel_clients, local_clients, local_showing))
     }
 
@@ -3372,6 +3376,7 @@ impl Game {
             self.append_play_output(startup.log);
             return;
         }
+        rustudio_core::load_trace::mark("session: first server frame received");
         self.play_here = None;
         let saved_sel = self.doc.selection.clone();
         // Keep `self.doc` installed during `startup.apply_with_keep_old` so
@@ -3509,6 +3514,7 @@ impl Game {
             stall_last_client_apply_at: None,
             stall_last_emit_at: None,
         });
+        rustudio_core::load_trace::mark("session: server shown");
     }
 
     fn start_play_threaded_inner(
@@ -3522,6 +3528,7 @@ impl Game {
         if self.play.is_some() || self.play_starting.is_some() {
             return;
         }
+        rustudio_core::load_trace::mark("session: Play asked");
         self.play_failure = None;
         self.edit_audio.stop_playback();
         if mode == RunMode::Play && multi_clients.is_none() {
@@ -3910,6 +3917,9 @@ impl ThreadedPlay {
             rustudio_engine::runtime::domains::world::misc::set_wireframe_doc_alias(main.doc.id, src_doc_id);
             let _ = main.doc.marks_for(Reader::RenderSnapshot);
             main.gui.ack_textbox_edit(frame.tb_ack_seq, &main.doc);
+            if !self.main_showing_local_client {
+                rustudio_core::load_trace::mark("session: client shown");
+            }
             self.main_showing_local_client = true;
         }
         if let Some(s) = main.play.as_mut() {
@@ -4026,6 +4036,9 @@ impl ThreadedPlay {
                                 self.early_client_edits.push((win.client_id, edits));
                             }
                             let src_doc_id = snap.source_document_id();
+                            if win.view.is_none() {
+                                rustudio_core::load_trace::mark("session: client shown");
+                            }
                             if let Ok(Some((old_win_doc, _))) =
                                 snap.apply(&mut win.receiver, &mut win.doc, &mut win.cam)
                             {
@@ -4898,6 +4911,7 @@ impl Game {
                 client_logs.extend(lc.join());
             }
         }
+        rustudio_core::load_trace::mark("session: clients stopped");
         if !client_logs.is_empty() {
             self.append_play_output(client_logs);
         }

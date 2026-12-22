@@ -4351,6 +4351,7 @@ impl Game {
         if !self.is_playing() {
             return;
         }
+        rustudio_core::load_trace::mark("session: Stop asked");
         if self.is_closing() || self.teleport_to.is_some() || self.fixed_dt.is_some() {
             return self.stop_play_now(host);
         }
@@ -4400,12 +4401,14 @@ impl Game {
         #[cfg(target_arch = "wasm32")]
         crate::game_view::web_release_any_pointer_lock();
         self.cancel_play_start();
+        rustudio_core::load_trace::mark("session: ending");
         // (a teleport ends this session to start the destination's)
         let teleporting = self.teleport_to.is_some() || std::mem::take(&mut self.quiet_stop);
         if teleporting {
             self.quiet_stop = true;
         }
         self.stop_play_worker();
+        rustudio_core::load_trace::mark("session: server stopped");
         self.quiet_stop = false;
         if let (Some(r), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
             if let Some(s) = self.play.as_mut() {
@@ -4511,6 +4514,7 @@ impl Game {
             self.scene = rustudio_render::scene::Scene::default();
             host.document_changed(&self.doc);
         }
+        rustudio_core::load_trace::mark("session: edit state back");
         if !teleporting {
             rustudio_engine::play_teleport::clear_request();
             rustudio_engine::play_teleport::set_in_flight(false);
@@ -6673,6 +6677,7 @@ impl Game {
         // A server CharacterAdded listener or StarterCharacterScript may have
         // already replaced `Player.Character` synchronously during spawn.
         self.sync_script_character_active();
+        rustudio_core::load_trace::mark("session: character spawned");
     }
 
     fn reset_character_control_state(s: &mut PlaySession) {

@@ -892,6 +892,8 @@ fn run_client_thread(
     let mut next_step_at = last_step;
     let mut last_display_at: Option<Instant> = None;
     let mut last_publish_at: Option<Instant> = None;
+    let mut is_playable = false;
+    rustudio_core::load_trace::mark("session: client thread ready");
 
     'outer: loop {
         let trace = super::stall_trace::enabled();
@@ -1053,6 +1055,7 @@ fn run_client_thread(
         match step_result {
             Ok(is_joined) => {
                 if is_joined && !joined {
+                    rustudio_core::load_trace::mark("session: client joined");
                     joined = true;
                     pending.sync_audio(&mut game);
                     game.sync_view_size();
@@ -1109,6 +1112,10 @@ fn run_client_thread(
                             })
                     };
                     let capture_ms = t_cap.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+                    if !is_playable && rustudio_core::load_trace::on() && guest.is_playable(&game) {
+                        is_playable = true;
+                        rustudio_core::load_trace::mark("session: client plays its character");
+                    }
                     let log = std::mem::take(&mut game.log);
                     let scopes = rustudio_core::bench::take_sections();
                     let terrain_lod = game.mesh_terrain_lod();

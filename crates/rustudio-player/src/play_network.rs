@@ -1576,6 +1576,7 @@ impl Peer {
             kicked,
         };
         if let Some(welcome_doc) = local_welcome_doc {
+            rustudio_core::load_trace::mark("session: join sent");
             self.link.send_welcome_doc(welcome_doc, player, update)
         } else {
             self.link.send_update(update)
@@ -2056,8 +2057,10 @@ impl Guest {
         if !mirror.class_of(player).is_some_and(|c| c == "Player") {
             return Err("Missing joining player".into());
         }
+        rustudio_core::load_trace::mark("session: join received");
         let scripts_running = rustudio_core::assets::ScriptsRunning::new();
         let (mut client, mut map) = replicate::initial_streamed_client_cow(&mut mirror, player);
+        rustudio_core::load_trace::mark("session: client copy made");
         let local = *map.s2c.get(&player).ok_or("Missing local player")?;
         let players = client
             .find_child(client.dom.root_ref(), "Players")
@@ -2074,6 +2077,7 @@ impl Guest {
                 Variant::Enum(rbx_dom_weak::types::Enum::from_u32(mech::CAMERA_TYPE_FIXED)),
             );
         }
+        rustudio_core::load_trace::mark("session: CoreScripts inserted");
         // Baseline `ClientPhysics` marks before any LocalScript starts so
         // one-shot frame-1 edits (CFrame/Size/CanCollide/Material/Parent) are
         // observed on the very first `collect_client_link_sync`.
@@ -2090,6 +2094,7 @@ impl Guest {
             w.guest_writes = Some(Default::default());
         }
         w.sim.fixed = authority.fixed_simulation;
+        rustudio_core::load_trace::mark("session: client VM made");
         // An empty collider world until one is needed (`Guest::ensure_physics`).
         let physics = Physics::new(&mut Document::placeholder());
         if mirror.path.is_none() {
@@ -2124,6 +2129,7 @@ impl Guest {
             }
         }
         game.sync_view_size();
+        rustudio_core::load_trace::mark("session: client VM bound");
         if let Some(core) = core {
             match core {
                 Ok((installed, note)) => {
@@ -2143,6 +2149,7 @@ impl Guest {
                 Err(e) => game.error(e),
             }
         }
+        rustudio_core::load_trace::mark("session: CoreScripts started");
         // Match `setup_client_player` (play.rs): RunContext=Client Scripts
         // (including IAS `StarterPlayer.PlayerModule.PlayerScriptsLoader`)
         // check `world.client_joined` in `runs_here`.
@@ -2605,6 +2612,16 @@ impl Guest {
         Ok(())
     }
 
+    /// Whether the player has a character here and the place's scripts, which
+    /// move it and the camera, have started.
+    pub(crate) fn is_playable(&self, game: &Game) -> bool {
+        self.core_start.is_none()
+            && game.play.as_ref().is_some_and(|s| {
+                let client = s.other_doc.as_ref();
+                client.is_some_and(|d| Self::local_character_root(d, &s.map.s2c, s.player).is_some())
+            })
+    }
+
     /// Starts the place's scripts once the CoreScripts have started, after a
     /// frame that began at `began`.
     fn start_place_after_core(&mut self, game: &mut Game, began: Instant) {
@@ -2617,6 +2634,7 @@ impl Guest {
             return;
         }
         let persistent_loaded = self.core_start.take().is_some_and(|s| s.persistent_loaded);
+        rustudio_core::load_trace::mark("session: CoreScripts settled");
         game.with_side(Side::Client, |rt, _, _| {
             rt.finish_client_loading();
             if persistent_loaded {
