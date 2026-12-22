@@ -2059,7 +2059,7 @@ fn dock_size_tracker_retains_size_when_switching_tabs_in_same_leaf() {
 }
 
 #[test]
-fn touch_separator_drag_after_far_right_tap_does_not_offset_left() {
+fn desktop_separator_hits_only_the_line_and_touch_drag_does_not_jump() {
     use egui::{Event, Modifiers, PointerButton, Pos2, Rect, TouchDeviceId, TouchId, TouchPhase};
     use egui_dock::{DockArea, TabViewer};
 
@@ -2087,20 +2087,23 @@ fn touch_separator_drag_after_far_right_tap_does_not_offset_left() {
             events,
             ..Default::default()
         };
+        let mut hit = false;
         let mut out = ctx.run_ui(raw, |ui| {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| {
-                    let mut style = egui_dock::Style::from_egui(ui.style().as_ref());
-                    style.separator.width = 4.0;
-                    style.separator.extra_interact_width = 5.0;
+                    let mut style = rustudio_engine::theme::dock_style(ui.style());
                     style.separator.extra = 175.0;
                     DockArea::new(dock)
                         .style(style)
                         .show_inside(ui, &mut SimpleViewer);
+                    if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+                        hit = egui_dock::point_hits_separator(&ctx, pos);
+                    }
                 });
         });
         out.textures_delta.clear();
+        (hit, out.platform_output.cursor_icon)
     };
 
     let sep_mid = |dock: &DockState<Tab>| -> f32 {
@@ -2110,7 +2113,17 @@ fn touch_separator_drag_after_far_right_tap_does_not_offset_left() {
         }
     };
 
-    // Initial layout pass.
+    let desktop = rustudio_core::rustudio_settings::override_ui_mode_for_thread(None, Some(false));
+    run(&mut dock, vec![]);
+    for x in [638.0, 662.0, 650.0] {
+        let pos = Pos2::new(x, 250.0);
+        let (hit, cursor) = run(&mut dock, vec![Event::PointerMoved(pos)]);
+        assert_eq!(hit, x == 650.0);
+        assert_eq!(cursor == egui::CursorIcon::ResizeHorizontal, x == 650.0);
+    }
+    drop(desktop);
+
+    let _touch = rustudio_core::rustudio_settings::override_ui_mode_for_thread(None, Some(true));
     run(&mut dock, vec![]);
     assert!((sep_mid(&dock) - 650.0).abs() <= 1.0);
 
