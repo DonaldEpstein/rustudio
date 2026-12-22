@@ -1428,7 +1428,7 @@ pub fn run() -> eframe::Result<()> {
         plugin_files,
         installed_plugins,
         plugin_dirs,
-        no_plugins,
+        no_plugins: no_plugins || playtest_only,
         plugins_started: false,
         addon_dirs,
         with_addons,
