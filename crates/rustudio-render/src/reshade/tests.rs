@@ -113,7 +113,7 @@ impl Bench {
     }
 
     /// Runs the effects once on the test picture: its pixels, row by row.
-    fn frame(&self, r: &mut ReShade, view: &mut Option<Box<View>>, size: [u32; 2]) -> Vec<[u8; 4]> {
+    fn frame(&self, r: &mut ReShade, view: &mut Option<Box<ViewEffects>>, size: [u32; 2]) -> Vec<[u8; 4]> {
         use wgpu::TextureUsages as U;
         let device = &self.rs.device;
         let extent = wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 };
@@ -458,4 +458,72 @@ fn nothing_runs_unless_a_preset_turns_it_on() {
     for preset in ["", "Techniques=", "TechniqueSorting=T@Test.fx", "Techniques=T@Other.fx"] {
         assert!(ReShade::new(&b.rs, None, config(&text, preset)).is_none(), "{preset:?}");
     }
+}
+
+#[test]
+fn values_change_without_a_build() {
+    let Some(b) = bench() else { return };
+    let text = "#include \"Common.fxh\"
+        uniform float3 Tint = float3(1, 1, 1);
+        PS(Show) { return float4(Tint, 1); } SIMPLE(T, Show)";
+    let mut r = b.start(config(text, "Techniques=T@Test.fx"));
+    let mut view = None;
+    assert_eq!(b.frame(&mut r, &mut view, SIZE)[0], [255; 4]);
+    r.set_values(Arc::new(Preset::parse("Techniques=T@Test.fx\n[Test.fx]\nTint=1,0,0.2\n")));
+    assert_eq!(b.frame(&mut r, &mut view, SIZE)[0], [255, 0, 51, 255]);
+    assert!(!r.is_building());
+    // Taken out of the preset: the default again.
+    r.set_values(Arc::new(Preset::parse("Techniques=T@Test.fx")));
+    assert_eq!(b.frame(&mut r, &mut view, SIZE)[0], [255; 4]);
+}
+
+#[test]
+fn a_technique_with_a_timeout_ends_and_is_named() {
+    let Some(b) = bench() else { return };
+    let text = "#include \"Common.fxh\"
+        PS(White) { return 1; }
+        technique T < timeout = 60; > { pass { VertexShader = VS; PixelShader = White; } }";
+    let mut r = b.start(config(text, "Techniques=T@Test.fx"));
+    let mut view = None;
+    assert_eq!(b.frame(&mut r, &mut view, SIZE)[0], [255; 4]);
+    assert!(r.needs_repaint());
+    std::thread::sleep(Duration::from_millis(80));
+    check(&b.frame(&mut r, &mut view, SIZE), 0, rgb);
+    assert_eq!(r.take_expired(), ["T@Test.fx"]);
+}
+
+/// The budget counts all views: one too many goes without, the others stay.
+#[test]
+fn views_share_the_memory_effects_may_take() {
+    let Some(b) = bench() else { return };
+    let text = "#include \"Common.fxh\"
+        PS(White) { return 1; } SIMPLE(T, White)";
+    let mut r = b.start(config(text, "Techniques=T@Test.fx"));
+    // (room for two and a bit)
+    r.budget = r.chains[0].bytes * 5 / 2;
+    let (mut one, mut two, mut three) = (None, None, None);
+    assert_eq!(b.frame(&mut r, &mut one, SIZE)[0], [255; 4]);
+    assert_eq!(b.frame(&mut r, &mut two, SIZE)[0], [255; 4]);
+    assert_eq!(r.status(), Status::Running);
+    check(&b.frame(&mut r, &mut three, SIZE), 0, rgb);
+    assert!(matches!(r.status(), Status::OutOfMemory(_)));
+    drop(one);
+    assert_eq!(b.frame(&mut r, &mut three, SIZE)[0], [255; 4]);
+    assert_eq!(r.status(), Status::Running);
+}
+
+#[test]
+fn effects_are_proven_once_the_gpu_is_through_with_them() {
+    let Some(b) = bench() else { return };
+    let text = "#include \"Common.fxh\"
+        PS(White) { return 1; } SIMPLE(T, White)";
+    let mut r = b.start(config(text, "Techniques=T@Test.fx"));
+    let mut view = None;
+    assert!(!r.is_proven(Duration::ZERO));
+    for _ in 0..6 {
+        b.frame(&mut r, &mut view, SIZE);
+    }
+    assert!(r.is_proven(Duration::ZERO) && !r.is_proven(Duration::from_secs(60)));
+    r.set_config(config(text, "Techniques=T@Test.fx"));
+    assert!(!r.is_proven(Duration::ZERO));
 }

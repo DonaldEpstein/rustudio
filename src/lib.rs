@@ -82,6 +82,7 @@ pub mod engine_tables;
 pub mod icons;
 mod window_chrome;
 pub mod bytecode_panel;
+pub mod reshade_panel;
 pub mod drafts_panel;
 pub mod live_drafts;
 pub mod live_scripting;

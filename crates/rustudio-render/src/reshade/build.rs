@@ -35,7 +35,12 @@ const DEPTH_DEFINITIONS: [(&str, &str); 4] = [
     ("RESHADE_DEPTH_INPUT_IS_LOGARITHMIC", "0"),
 ];
 
-#[derive(Clone, Debug)]
+/// Whether rustudio sets a definition itself, whatever the preset says.
+pub fn is_fixed_definition(name: &str) -> bool {
+    DEPTH_DEFINITIONS.iter().any(|d| d.0 == name)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Problem {
     /// The effect file, empty for all of them.
     pub file: String,
@@ -112,6 +117,10 @@ impl Gpu {
             // (as a render target it needs a feature of its own)
             F::Rg11B10F => T::Rgba16Float,
         }
+    }
+
+    pub fn budget(&self) -> u64 {
+        self.budget
     }
 
     pub fn depth_format(&self) -> wgpu::TextureFormat {
@@ -295,6 +304,7 @@ pub struct ChainEffect {
     pub file: String,
     pub effect: Effect,
     pub sources: Vec<Source>,
+    /// The uniform block as the effect starts out.
     pub uniforms: Vec<u8>,
     pub uniform_layout: wgpu::BindGroupLayout,
 }
@@ -302,6 +312,8 @@ pub struct ChainEffect {
 pub struct ChainTechnique {
     pub name: String,
     pub effect: usize,
+    /// Milliseconds until it switches itself off.
+    pub timeout: Option<u64>,
     pub passes: Vec<ChainPass>,
 }
 
@@ -318,6 +330,8 @@ pub struct Chain {
     pub depth_format: wgpu::TextureFormat,
     /// The picture is read or written with sRGB conversion somewhere.
     pub srgb_picture: bool,
+    /// GPU memory of a view with these effects.
+    pub bytes: u64,
     /// It looks different in the next frame though nothing moves.
     pub animated: bool,
     pub problems: Vec<Problem>,
@@ -347,6 +361,7 @@ impl Chain {
             uses_depth: false,
             depth_format,
             srgb_picture: false,
+            bytes: 0,
             animated: false,
             problems: Vec::new(),
         }
@@ -362,6 +377,9 @@ impl Chain {
     }
 }
 
+const SLOPES_IN_LOOP: &str = "DirectX can't compile this: a loop whose length differs between pixels uses ddx, ddy, \
+    fwidth or a texture with several mip levels.";
+
 /// Runs `f` and gives the error wgpu had with it, if any.
 fn scoped<T>(device: &wgpu::Device, f: impl FnOnce() -> T) -> Result<T, String> {
     let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
@@ -374,9 +392,39 @@ fn scoped<T>(device: &wgpu::Device, f: impl FnOnce() -> T) -> Result<T, String> 
         Some(wgpu::Error::OutOfMemory { .. }) => Err("the GPU is out of memory".into()),
         Some(e) => {
             // (the innermost cause says what is wrong)
-            let text = e.to_string();
+            let text = e.to_string().replace('\0', "");
             let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-            Err(lines.iter().skip(1).copied().collect::<Vec<_>>().join(" ").chars().take(600).collect())
+            let text: String = lines.iter().skip(1).copied().collect::<Vec<_>>().join(" ").chars().take(600).collect();
+            // (DirectX's compiler: "gradient instruction used in a loop")
+            Err(if text.contains("X3570") { format!("{SLOPES_IN_LOOP} {text}") } else { text })
+        }
+    }
+}
+
+/// How a config's effect is compiled for a picture of `size`.
+pub fn options(library: &fx::Library, preset: &fx::Preset, id: FileId, size: [u32; 2]) -> fx::Options {
+    let mut options = fx::Options::new(size[0], size[1]);
+    let own = |(n, v): &(&str, &str)| (n.to_string(), v.to_string());
+    options.definitions = DEPTH_DEFINITIONS.iter().map(own).collect();
+    options.definitions.extend(preset.definitions(library.file_name(id)));
+    options.definitions.extend(preset.definitions(""));
+    options
+}
+
+/// Whether a preset turns a technique on. One that asks to be on by itself
+/// (`enabled`) is until the preset knows it.
+pub fn is_on(preset: &fx::Preset, t: &fx::Technique, file: &str) -> bool {
+    preset.is_enabled(&t.name, file) || (t.annotations.flag("enabled") && !preset.knows(&t.name, file))
+}
+
+/// The uniform block with the values a preset has.
+pub fn write_values(e: &ChainEffect, preset: &fx::Preset, block: &mut Vec<u8>) {
+    block.clone_from(&e.uniforms);
+    for u in e.effect.uniforms.iter().filter(|u| u.source().is_empty()) {
+        if let Some(saved) = preset.uniform(&e.file, &u.name, &u.ty) {
+            let or_first = |(i, v): (usize, &Option<u32>)| v.unwrap_or(u.initial.v[i.min(15)]);
+            let bits: Vec<u32> = saved.iter().enumerate().map(or_first).collect();
+            u.write(block, 0, &bits);
         }
     }
 }
@@ -396,13 +444,9 @@ pub fn chain(
     let mut failed = HashSet::new();
     for id in config.files() {
         let file = config.library.file_name(id).to_owned();
-        let mut options = fx::Options::new(size[0], size[1]);
+        let mut options = options(&config.library, &config.preset, id, size);
         (options.vendor, options.device) = (info.vendor, info.device);
         options.cancelled = cancelled.clone();
-        let own = |(n, v): &(&str, &str)| (n.to_string(), v.to_string());
-        options.definitions = DEPTH_DEFINITIONS.iter().map(own).collect();
-        options.definitions.extend(config.preset.definitions(&file));
-        options.definitions.extend(config.preset.definitions(""));
         let compiled = fx::compile(&config.library, id, &options);
         if cancelled.load(Ordering::Relaxed) {
             return c;
@@ -417,7 +461,7 @@ pub fn chain(
             failed.insert(file);
             continue;
         };
-        if effect.textures.iter().any(|t| t.semantic == "DEPTH") && !c.uses_depth {
+        if effect.reads_depth() && !c.uses_depth {
             c.uses_depth = true;
             let far = compiled.definitions.iter().find(|d| d.0 == "RESHADE_DEPTH_LINEARIZATION_FAR_PLANE");
             let far = far.and_then(|d| d.1.trim().trim_end_matches(['f', 'F']).parse::<f32>().ok());
@@ -429,19 +473,12 @@ pub fn chain(
         }
         let index = c.effects.len();
         for t in &effect.techniques {
-            if t.annotations.flag("enabled") || config.preset.is_enabled(&t.name, &file) {
+            if is_on(&config.preset, t, &file) {
                 on.push((config.preset.order(&t.name, &file), index, t.name.clone()));
             }
         }
         add_textures(gpu, &mut c, config, id, &file, &effect);
-        let mut uniforms = effect.uniform_block();
-        for u in effect.uniforms.iter().filter(|u| u.source().is_empty() && !u.annotations.flag("nosave")) {
-            if let Some(saved) = config.preset.uniform(&file, &u.name, &u.ty) {
-                let or_first = |(i, v): (usize, &Option<u32>)| v.unwrap_or(u.initial.v[i.min(15)]);
-                let bits: Vec<u32> = saved.iter().enumerate().map(or_first).collect();
-                u.write(&mut uniforms, 0, &bits);
-            }
-        }
+        let uniforms = effect.uniform_block();
         let uniform_layout =
             layout(&gpu.device, &[(0, UNIFORM)], wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE);
         c.effects.push(ChainEffect { file, effect, sources, uniforms, uniform_layout });
@@ -479,6 +516,8 @@ pub fn chain(
             Err(e) => c.problem(&file, &name, true, e),
         }
     }
+    let reads = c.techniques.iter().flat_map(|t| &t.passes).flat_map(|p| &p.reads);
+    c.uses_depth = reads.filter_map(|r| r.texture).any(|t| c.textures[t].content == Content::Depth);
     c.kit = Some(with_mips(gpu, kit, &c));
     try_out(gpu, &mut c);
     c.animated = is_animated(&c);
@@ -621,6 +660,7 @@ fn check_memory(gpu: &Gpu, c: &mut Chain) -> bool {
     }
     // (the picture itself twice, depth and stencil)
     total = total.saturating_add(u64::from(c.size[0]) * u64::from(c.size[1]) * 13);
+    c.bytes = total;
     let message = too_large.or_else(|| {
         let mib = |b: u64| b >> 20;
         (total > gpu.budget).then(|| {
@@ -645,7 +685,9 @@ fn technique(
     modules: &mut HashMap<(usize, Stage), Result<wgpu::ShaderModule, String>>,
 ) -> Result<ChainTechnique, String> {
     let index = c.effects[effect].effect.techniques.iter().position(|t| t.name == name).ok_or("it is not there")?;
-    let list = c.effects[effect].effect.techniques[index].passes.clone();
+    let of = &c.effects[effect].effect.techniques[index];
+    let timeout = of.annotations.int("timeout").filter(|ms| *ms > 0).map(|ms| ms as u64);
+    let list = of.passes.clone();
     if list.len() > mech::RESHADE_MAX_PASSES {
         return Err(format!("it has {} passes, {} is the most", list.len(), mech::RESHADE_MAX_PASSES));
     }
@@ -680,7 +722,7 @@ fn technique(
         };
         passes.push(pass(gpu, c, effect, p, label, &shaders)?);
     }
-    Ok(ChainTechnique { name: name.to_owned(), effect, passes })
+    Ok(ChainTechnique { name: name.to_owned(), effect, timeout, passes })
 }
 
 fn pass(
@@ -1074,7 +1116,7 @@ fn try_out(gpu: &Gpu, c: &mut Chain) {
             for t in 0..chain.techniques.len() {
                 let result = scoped(device, || {
                     let mut encoder = device.create_command_encoder(&Default::default());
-                    view.record(device, &mut encoder, &color, &color_view, &depth_view, Some(t));
+                    view.record(device, &mut encoder, &color, &color_view, &depth_view, |i| i == t);
                     // (never submitted: only whether it is valid counts)
                     drop(encoder.finish());
                 });

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use egui_wgpu::wgpu;
-use rustudio_reshade_fx::{Dim, Elem};
+use rustudio_reshade_fx::{Dim, Elem, Preset};
 
 use super::build::{self, Chain, ChainPass, Content, Read, Work, PICTURE, PICTURE_SRGB};
 use super::sources::{self, Clock, Inputs};
@@ -49,6 +49,8 @@ pub struct View {
     blocks: Vec<Vec<u8>>,
     buffers: Vec<Option<wgpu::Buffer>>,
     states: Vec<Vec<[f64; 2]>>,
+    /// The preset whose values are in `blocks`.
+    values: Option<Arc<Preset>>,
     clock: Clock,
 }
 
@@ -169,6 +171,7 @@ impl View {
             depth_group: None,
             blocks: c.effects.iter().map(|e| e.uniforms.clone()).collect(),
             states: c.effects.iter().map(|e| vec![[0.0; 2]; e.sources.len()]).collect(),
+            values: None,
             clock: Clock::new(),
             work,
             work_view,
@@ -199,11 +202,20 @@ impl View {
         depth: &wgpu::TextureView,
         lens: Lens,
         inputs: &Inputs,
+        values: &Arc<Preset>,
+        runs: impl Fn(usize) -> bool,
     ) {
         let chain = self.chain.clone();
         self.clock.next_frame();
+        let new_values = self.values.as_ref().is_none_or(|v| !Arc::ptr_eq(v, values));
+        if new_values {
+            self.values = Some(values.clone());
+        }
         for (i, e) in chain.effects.iter().enumerate() {
             let Some(buffer) = &self.buffers[i] else { continue };
+            if new_values {
+                build::write_values(e, values, &mut self.blocks[i]);
+            }
             sources::update(&e.effect, &e.sources, &mut self.states[i], &mut self.blocks[i], &mut self.clock, inputs);
             queue.write_buffer(buffer, 0, &self.blocks[i]);
         }
@@ -214,7 +226,7 @@ impl View {
         if self.clock.is_first_frame() {
             self.image_mips(encoder);
         }
-        self.record(device, encoder, picture, picture_view, depth, None);
+        self.record(device, encoder, picture, picture_view, depth, runs);
     }
 
     /// The mip levels of loaded images, which no pass makes.
@@ -228,7 +240,7 @@ impl View {
         }
     }
 
-    /// The commands of a frame, or of technique `only` alone.
+    /// The commands of a frame, with the techniques `runs` says.
     #[allow(clippy::too_many_arguments)]
     pub fn record(
         &mut self,
@@ -237,7 +249,7 @@ impl View {
         picture: &wgpu::Texture,
         picture_view: &wgpu::TextureView,
         depth: &wgpu::TextureView,
-        only: Option<usize>,
+        runs: impl Fn(usize) -> bool,
     ) {
         let chain = self.chain.clone();
         let Some(kit) = &chain.kit else { return };
@@ -267,7 +279,7 @@ impl View {
         }
         // `color` is brought up to date when a pass is about to read it.
         let mut color_is_old = true;
-        for (t, technique) in chain.techniques.iter().enumerate().filter(|(t, _)| only.is_none_or(|o| o == *t)) {
+        for (t, technique) in chain.techniques.iter().enumerate().filter(|(t, _)| runs(*t)) {
             let mut stencil_is_clear = false;
             for (pass, groups) in technique.passes.iter().zip(&self.techniques[t]) {
                 if groups.reads_color && color_is_old {

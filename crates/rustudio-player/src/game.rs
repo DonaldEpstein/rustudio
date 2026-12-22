@@ -42,6 +42,9 @@ pub struct Game {
     pub play: Option<crate::play::PlaySession>,
     /// Edit-mode on-demand Sound loading and preview playback.
     pub edit_audio: crate::edit_audio::EditAudio,
+    /// The user's ReShade effects over the 3D views.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    pub reshade: crate::reshade::Effects,
     pub(crate) play_thread: Option<crate::play_worker::ThreadedPlay>,
     /// Non-blocking Play bootstrap in progress on a background worker thread.
     pub(crate) play_starting: Option<crate::play_worker::PendingPlayStart>,
@@ -457,6 +460,14 @@ impl Game {
         }
     }
 
+    /// The user's effects follow their settings; before the frame's views.
+    pub fn tick_effects(&mut self, ctx: &egui::Context) {
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+        self.reshade.tick(ctx, self.renderer.as_deref_mut(), self.render_state.as_ref());
+        #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+        let _ = ctx;
+    }
+
     pub fn new(render_state: Option<egui_wgpu::RenderState>) -> Self {
         let mut gpu_name: Option<String> = None;
         let renderer = render_state.as_ref().map(|rs| {
@@ -469,14 +480,7 @@ impl Game {
             // The driver's pipeline cache from the last run, before the
             // first pipelines are made (pipeline_cache.rs).
             rustudio_render::pipeline_cache::init(&rs.device, &rs.adapter.get_info(), rustudio_core::assets::cache_dir());
-            #[allow(unused_mut)]
-            let mut renderer = Renderer::with_caps_boxed(&rs.device, &rs.queue, &caps);
-            // RUSTUDIO_RESHADE_PATH / _PRESET: effects for this run.
-            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
-            if let Some(config) = rustudio_render::reshade::Config::from_env() {
-                renderer.set_reshade(rs, Some(config));
-            }
-            renderer
+            Renderer::with_caps_boxed(&rs.device, &rs.queue, &caps)
         });
         let automatic_quality = match gpu_name.as_deref() {
             Some(name) => rustudio_render::quality::Automatic::for_gpu(name),
@@ -498,6 +502,8 @@ impl Game {
             account: crate::account::Account::new(),
             play: None,
             edit_audio: Default::default(),
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+            reshade: Default::default(),
             play_thread: None,
             play_starting: None,
             is_play_worker_game: false,

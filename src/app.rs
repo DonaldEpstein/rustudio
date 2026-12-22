@@ -67,6 +67,8 @@ pub enum Tab {
     Drafts,
     /// Luau Bytecode inspector panel (Window > Script > Bytecode).
     Bytecode,
+    /// ReShade effects over the 3D view (Window > 3D > ReShade Effects).
+    ReShade,
     /// Studio's Avatar Settings (File > Avatar Settings).
     AvatarSettings,
     /// Studio's Terrain Editor (Home / View > Terrain Editor).
@@ -111,6 +113,7 @@ impl Tab {
             Tab::Output => "Output",
             Tab::Drafts => "Drafts",
             Tab::Bytecode => "Bytecode",
+            Tab::ReShade => "ReShade Effects",
             Tab::AvatarSettings => "Avatar Settings",
             Tab::TerrainEditor => "Terrain Editor",
             Tab::Toolbox => "Toolbox",
@@ -465,6 +468,7 @@ pub struct Editor {
     pub part_comments: crate::part_comments::PartCommentsState,
     /// Luau Bytecode inspector panel state (src/bytecode_panel.rs).
     pub bytecode_panel: crate::bytecode_panel::BytecodePanelState,
+    pub reshade_panel: crate::reshade_panel::ReShadePanelState,
     /// Requests switching to the main viewport tab.
     pub switch_to_viewport: bool,
     /// Opt-in customizable touch-first Mobile Studio UI & Edit fly pad.
@@ -965,6 +969,7 @@ impl RustudioApp {
             drafts_panel: Default::default(),
             part_comments: Default::default(),
             bytecode_panel: Default::default(),
+            reshade_panel: Default::default(),
             switch_to_viewport: false,
             mobile_ui: crate::mobile_ui::MobileUiState::default(),
             virtual_mouse: crate::virtual_mouse::VirtualMousePad::new(),
@@ -2279,6 +2284,8 @@ impl Editor {
                 self.native_plugin_handle_file(&plugin_id, &tag, path)
             }
             Purpose::FileSyncProject => self.file_sync.pick = path.display().to_string(),
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+            Purpose::ReShade(what) => self.reshade_picked(what, path),
             Purpose::ProjectParent => {
                 if let Some(d) = self.project_export.as_mut() {
                     d.parent = path.display().to_string();
@@ -4851,6 +4858,7 @@ impl TabViewer for Viewer<'_> {
             Tab::Output => self.ed.output_ui(ui),
             Tab::Drafts => self.ed.drafts_panel_ui(ui),
             Tab::Bytecode => self.ed.bytecode_panel_ui(ui),
+            Tab::ReShade => self.ed.reshade_panel_ui(ui),
             Tab::AvatarSettings => self.ed.avatar_settings_ui(ui),
             Tab::TerrainEditor => self.ed.terrain_editor_ui(ui),
             Tab::Plugin(n) => self.ed.plugin_widget_ui(ui, *n),
@@ -6654,6 +6662,7 @@ impl RustudioApp {
         }
         ed.hud = HudStats::default();
         ed.game.poll_assets();
+        ed.tick_effects(&ctx);
         ed.poll_pending_decal_replaces();
         ed.flush_output_changes();
         self.watchdog.stage("asset polling", "Play tick: scripts/physics");
@@ -6789,7 +6798,7 @@ impl RustudioApp {
             for t in popped {
                 if self.dock.find_tab(&t).is_none()
                     && native_tab_enabled(t, &self.ed)
-                    && !matches!(t, Tab::AvatarSettings | Tab::TerrainEditor | Tab::Toolbox | Tab::AssetManager | Tab::FileSync | Tab::Assistant | Tab::Generator | Tab::ControllerEmulator | Tab::Bytecode)
+                    && !matches!(t, Tab::AvatarSettings | Tab::TerrainEditor | Tab::Toolbox | Tab::AssetManager | Tab::FileSync | Tab::Assistant | Tab::Generator | Tab::ControllerEmulator | Tab::Bytecode | Tab::ReShade)
                 {
                     crate::panels::place(&mut self.dock, t, &self.panels.homes);
                 }
@@ -7307,6 +7316,7 @@ impl RustudioApp {
             (Tab::Output, "Output"),
             (Tab::Drafts, "Drafts"),
             (Tab::Bytecode, "Bytecode"),
+            (Tab::ReShade, "ReShade Effects"),
             (Tab::AvatarSettings, "Avatar Settings"),
             (Tab::TerrainEditor, "Terrain Editor"),
             (Tab::Toolbox, "Toolbox"),

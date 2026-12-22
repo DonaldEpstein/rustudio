@@ -4468,7 +4468,7 @@ impl Game {
         }
     }
 
-    pub fn finish_view_gui(&mut self, ctx: &egui::Context, _rect: Rect, dt: f32) {
+    pub fn finish_view_gui(&mut self, ctx: &egui::Context, rect: Rect, dt: f32) {
         let has_pending = self.renderer.as_ref().is_some_and(|r| r.has_pending_frame());
         let step_dt = self.fixed_dt.unwrap_or(dt);
         // SurfaceGuis / BillboardGuis behind the world stay behind it (round 23).
@@ -4502,6 +4502,8 @@ impl Game {
                     );
                     // Post chain, always-on-top adornments, and highlights combined
                     // into a single post encoder and render-thread submission.
+                    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+                    crate::reshade::Effects::point(ctx, rect, r);
                     r.finish_frame_with_overlays(rs, &self.frame_adorn, &hl, place_highlights);
                     if r.effects_need_repaint() {
                         ctx.request_repaint();
@@ -7594,6 +7596,8 @@ impl Game {
                         *forcefield_clock,
                     );
                 }
+                #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+                crate::reshade::Effects::point(&ctx, rect, r);
                 r.finish_frame_with_overlays(rs, adorn_list, &hl, hl.len());
                 if r.effects_need_repaint() {
                     ctx.request_repaint();

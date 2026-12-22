@@ -18,18 +18,20 @@ mod sources;
 mod view;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
 use egui_wgpu::wgpu;
+use rustudio_core::time::{Duration, Instant};
+pub use rustudio_reshade_fx as fx;
 use rustudio_reshade_fx::{FileId, Library, LibraryLimits, Preset};
 
-pub use build::Problem;
+pub use build::{is_fixed_definition, is_on, options, Problem};
 use build::{Chain, Gpu};
 pub use sources::Inputs;
 pub use view::Lens;
-pub(crate) use view::View;
+use view::View;
 
 /// Device features effects use where the GPU has them. Without, 32-bit float
 /// and 16-bit normalized textures are 16-bit floats, and the border address
@@ -62,6 +64,11 @@ impl Config {
         self.library.effects().filter(named).filter(|id| seen.insert(self.library.file_name(*id).to_owned())).collect()
     }
 
+    /// Whether the preset turns on anything there is.
+    pub fn runs(&self) -> bool {
+        !self.files().is_empty()
+    }
+
     /// `RUSTUDIO_RESHADE_PATH` (folders, as in PATH) with
     /// `RUSTUDIO_RESHADE_PRESET` (a preset file): effects for one run,
     /// whatever the settings say.
@@ -79,6 +86,43 @@ impl Config {
         let library = Library::scan(&folders, &LibraryLimits::default());
         Some(Config { library: Arc::new(library), preset: Arc::new(Preset::parse(&text)) })
     }
+}
+
+/// How the effects are doing, for the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    Building,
+    Running,
+    /// Built, but nothing of it can run.
+    Nothing,
+    /// Switched off, or left out of some views, for lack of GPU memory.
+    OutOfMemory(String),
+}
+
+/// GPU memory a view's effects count for while it lives.
+struct Share {
+    used: Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl Share {
+    fn take(used: &Arc<AtomicU64>, bytes: u64, most: u64) -> Option<Share> {
+        let fits = |now: u64| now.checked_add(bytes).filter(|n| *n <= most);
+        used.try_update(Ordering::Relaxed, Ordering::Relaxed, fits).ok()?;
+        Some(Share { used: used.clone(), bytes })
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+/// One view's effects.
+pub struct ViewEffects {
+    view: View,
+    _share: Share,
 }
 
 struct Request {
@@ -101,8 +145,25 @@ pub struct ReShade {
     worker: Option<std::thread::JoinHandle<()>>,
     pub inputs: Inputs,
     /// GPU memory ran short: off until the next config.
-    out_of_memory: bool,
+    out_of_memory: Option<String>,
     oom_epoch: u64,
+    /// What all views' effects take, and may take.
+    used: Arc<AtomicU64>,
+    budget: u64,
+    /// A view goes without: the others leave no room.
+    crowded: bool,
+    /// When techniques with a `timeout` began, and those whose time is up.
+    began: Vec<(String, Instant)>,
+    expired: Vec<String>,
+    trial: Trial,
+}
+
+/// Whether the GPU got through frames of the newest effects.
+#[derive(Default)]
+struct Trial {
+    since: Option<Instant>,
+    frames: u32,
+    done: Arc<AtomicBool>,
 }
 
 impl ReShade {
@@ -113,12 +174,13 @@ impl ReShade {
             log::warn!(target: "rustudio::reshade", "ReShade effects need Vulkan, DirectX 12 or Metal");
             return None;
         }
-        if config.files().is_empty() {
+        if !config.runs() {
             return None;
         }
         let (to_worker, requests) = std::sync::mpsc::channel::<Request>();
         let (results, from_worker) = std::sync::mpsc::channel();
         let gpu = Gpu::new(rs, vram);
+        let budget = gpu.budget();
         let spawned = std::thread::Builder::new()
             .name("rustudio-reshade".into())
             .stack_size(crate::SHADER_STACK_SIZE)
@@ -164,8 +226,14 @@ impl ReShade {
             to_worker,
             from_worker,
             inputs: Inputs::default(),
-            out_of_memory: false,
+            out_of_memory: None,
             oom_epoch: crate::gpu_health::oom_epoch(),
+            used: Arc::default(),
+            budget,
+            crowded: false,
+            began: Vec::new(),
+            expired: Vec::new(),
+            trial: Trial::default(),
         })
     }
 
@@ -176,8 +244,44 @@ impl ReShade {
         self.cancelled.store(true, Ordering::Relaxed);
         self.cancelled = Arc::default();
         self.building.clear();
-        self.out_of_memory = false;
+        self.out_of_memory = None;
         self.oom_epoch = crate::gpu_health::oom_epoch();
+        self.trial = Trial::default();
+        // (switched off and on again, a timeout starts over)
+        let on = self.config.preset.get("", "Techniques").unwrap_or_default();
+        self.began.retain(|(t, _)| on.contains(t));
+        self.expired.retain(|t| on.contains(t));
+    }
+
+    /// Other uniform values for the same techniques: nothing is built.
+    pub fn set_values(&mut self, preset: Arc<Preset>) {
+        self.config.preset = preset;
+    }
+
+    pub fn status(&self) -> Status {
+        if let Some(why) = &self.out_of_memory {
+            return Status::OutOfMemory(why.clone());
+        }
+        if self.is_building() {
+            return Status::Building;
+        }
+        if self.crowded {
+            let most = self.budget >> 20;
+            return Status::OutOfMemory(format!("a view goes without effects: all views together may take {most} MiB"));
+        }
+        let runs = self.chains.iter().any(|c| c.generation == self.generation && c.runs());
+        if runs || self.chains.is_empty() { Status::Running } else { Status::Nothing }
+    }
+
+    /// The newest effects have run for a while, and the GPU finished frames
+    /// with them.
+    pub fn is_proven(&self, after: Duration) -> bool {
+        self.trial.done.load(Ordering::Relaxed) && self.trial.since.is_some_and(|t| t.elapsed() >= after)
+    }
+
+    /// Techniques (`Name@File.fx`) that switched themselves off.
+    pub fn take_expired(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.expired)
     }
 
     fn take_results(&mut self) {
@@ -209,13 +313,13 @@ impl ReShade {
         let epoch = crate::gpu_health::oom_epoch();
         if epoch != self.oom_epoch {
             self.oom_epoch = epoch;
-            if crate::gpu_health::oom_seen() && !self.out_of_memory {
-                self.out_of_memory = true;
+            if crate::gpu_health::oom_seen() && self.out_of_memory.is_none() {
+                self.out_of_memory = Some("effects are off: GPU memory is short".into());
                 self.chains.clear();
                 log::warn!(target: "rustudio::reshade", "effects are off: GPU memory is short");
             }
         }
-        if self.out_of_memory {
+        if self.out_of_memory.is_some() {
             return None;
         }
         let current = |c: &&Arc<Chain>| c.generation == self.generation && c.size == size;
@@ -257,7 +361,7 @@ impl ReShade {
     /// The effects move by themselves, or some are about to appear: the view
     /// has to be drawn again though nothing in it changed.
     pub fn needs_repaint(&self) -> bool {
-        self.is_building() || self.chains.iter().any(|c| c.runs() && c.animated)
+        self.is_building() || !self.began.is_empty() || self.chains.iter().any(|c| c.runs() && c.animated)
     }
 
     /// What went wrong in the newest build.
@@ -271,7 +375,7 @@ impl ReShade {
         &mut self,
         rs: &egui_wgpu::RenderState,
         encoder: &mut wgpu::CommandEncoder,
-        view: &mut Option<Box<View>>,
+        view: &mut Option<Box<ViewEffects>>,
         picture: &wgpu::Texture,
         picture_view: &wgpu::TextureView,
         depth: &wgpu::TextureView,
@@ -281,22 +385,67 @@ impl ReShade {
             *view = None;
             return;
         };
-        if view.as_ref().is_none_or(|v| !Arc::ptr_eq(v.chain(), &chain)) {
+        if view.as_ref().is_none_or(|v| !Arc::ptr_eq(v.view.chain(), &chain)) {
             // (the old one first: both may not fit)
             *view = None;
-            match View::new(&rs.device, chain) {
-                Ok(v) => *view = Some(Box::new(v)),
+            let Some(share) = Share::take(&self.used, chain.bytes, self.budget) else {
+                self.crowded = true;
+                return;
+            };
+            self.crowded = false;
+            match View::new(&rs.device, chain.clone()) {
+                Ok(made) => *view = Some(Box::new(ViewEffects { view: made, _share: share })),
                 Err(e) => {
-                    self.out_of_memory = true;
                     log::warn!(target: "rustudio::reshade", "effects are off: {e}");
+                    self.out_of_memory = Some(format!("effects are off: {e}"));
                     return;
                 }
             }
         }
+        self.note_timeouts(&chain);
+        if chain.generation == self.generation {
+            self.try_frame(&rs.queue);
+        }
         if let Some(v) = view {
-            v.encode(&rs.device, &rs.queue, encoder, picture, picture_view, depth, lens, &self.inputs);
+            let runs = |i: usize| {
+                let t = &chain.techniques[i];
+                t.timeout.is_none() || !self.expired.iter().any(|e| is_named(e, &t.name, &chain.effects[t.effect].file))
+            };
+            let preset = &self.config.preset;
+            v.view.encode(&rs.device, &rs.queue, encoder, picture, picture_view, depth, lens, &self.inputs, preset, runs);
         }
     }
+
+    fn note_timeouts(&mut self, chain: &Chain) {
+        for t in &chain.techniques {
+            let Some(ms) = t.timeout else { continue };
+            let file = &chain.effects[t.effect].file;
+            if self.expired.iter().any(|e| is_named(e, &t.name, file)) {
+                continue;
+            }
+            match self.began.iter().position(|(n, _)| is_named(n, &t.name, file)) {
+                None => self.began.push((format!("{}@{file}", t.name), Instant::now())),
+                Some(i) if self.began[i].1.elapsed() >= Duration::from_millis(ms) => {
+                    self.expired.push(self.began.swap_remove(i).0);
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    fn try_frame(&mut self, queue: &wgpu::Queue) {
+        self.trial.since.get_or_insert_with(Instant::now);
+        self.trial.frames = self.trial.frames.saturating_add(1);
+        // (reported once the frames submitted by then are through)
+        if self.trial.frames == 4 {
+            let done = self.trial.done.clone();
+            queue.on_submitted_work_done(move || done.store(true, Ordering::Relaxed));
+        }
+    }
+}
+
+fn is_named(id: &str, technique: &str, file: &str) -> bool {
+    id.split_once('@') == Some((technique, file))
 }
 
 impl Drop for ReShade {

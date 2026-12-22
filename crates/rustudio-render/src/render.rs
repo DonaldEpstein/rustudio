@@ -7126,13 +7126,13 @@ pub struct Renderer {
     #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     reshade: Option<Box<crate::reshade::ReShade>>,
     #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
-    reshade_view: Option<Box<crate::reshade::View>>,
+    reshade_view: Option<Box<crate::reshade::ViewEffects>>,
 }
 
 #[derive(Default)]
 struct ExtraViewportTarget {
     #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
-    reshade_view: Option<Box<crate::reshade::View>>,
+    reshade_view: Option<Box<crate::reshade::ViewEffects>>,
     water_clock: crate::water::WaterClock,
     target: Option<Target>,
     texture_id: Option<egui::TextureId>,

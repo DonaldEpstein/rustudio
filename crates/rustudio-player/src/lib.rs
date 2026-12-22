@@ -27,6 +27,8 @@ mod virtual_pad;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod player_app;
 pub mod profiler_counters;
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+pub mod reshade;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod run_harness;
 

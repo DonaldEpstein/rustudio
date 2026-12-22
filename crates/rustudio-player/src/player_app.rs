@@ -137,6 +137,7 @@ impl PlayerApp {
         game.frame_no += 1;
         rustudio_core::load_trace::frame(game.frame_no - 1, dt as f64 * 1000.0);
         game.poll_assets();
+        game.tick_effects(&ctx);
         game.game_keys(&ctx, true);
         if let Some(net) = &mut self.network {
             let step = game.play_step(dt);

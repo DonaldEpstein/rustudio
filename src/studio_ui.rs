@@ -586,6 +586,7 @@ pub const WINDOW: &[M] = &[
         I("Material Generator", "", "material_generator"),
         I("Generate Mesh", "", "generate_mesh"),
         I("Generate Texture", "", "generate_texture"),
+        I("ReShade Effects", "", "panel_reshade"),
         I("Terrain", "", "terrain_editor"),
     ]),
     Sub("Avatar", &[I("Clip Editor+", "", "bee_animate"), I("Legacy Clip Editor", "", "clip_editor"), I("Accessory", "", "accessory_editor"), I("Setup", "", "avatar_setup")]),
