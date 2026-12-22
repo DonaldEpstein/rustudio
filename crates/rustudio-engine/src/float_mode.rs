@@ -318,6 +318,32 @@ pub fn ldexp_exact(x: f64, e: i32) -> f64 {
 mod tests {
     use super::ldexp_exact;
 
+    /// The square of a tiny turn is subnormal: a server's scripts flush it (its
+    /// length is 0, its quaternion's CFrame no number, as measured), a client's
+    /// render step keeps both. Neither has a length and no CFrame.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_tiny_turn_has_a_length_where_it_has_a_cframe() {
+        use super::{FloatFlushGuard, RenderStepFloat};
+        use rustudio_core::math::cf32;
+        let turn = |spin: f32| {
+            let v = std::hint::black_box([0.0, spin, 0.0f32]);
+            let half = cf32::dot3(v, v).sqrt() * 0.5;
+            let rot = cf32::rot_from_quat(std::hint::black_box([0.0, half * spin, 0.0, 2.0 * half]));
+            (half > 0.0, rot.iter().flatten().all(|x| x.is_finite()))
+        };
+        for spin in [1e-3, 1.1e-19, 4e-20, 1e-21, 4e-23] {
+            let is_normal = spin * spin >= f32::MIN_POSITIVE;
+            {
+                let _flush = FloatFlushGuard::enter();
+                assert_eq!(turn(spin), (is_normal, is_normal), "flushed {spin}");
+            }
+            let _render = RenderStepFloat::enter();
+            let _flush = FloatFlushGuard::enter();
+            assert_eq!(turn(spin), (true, true), "kept {spin}");
+        }
+    }
+
     #[test]
     fn ldexp_rounds_subnormal_results_to_nearest_even() {
         let cases: &[(f64, i32)] = &[

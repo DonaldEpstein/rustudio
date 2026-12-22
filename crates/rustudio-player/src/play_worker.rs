@@ -5171,13 +5171,27 @@ mod server_mailbox_tests {
 
     /// A solo Play with `source` as its server script, its client shown.
     fn parallel_solo_play(source: &str) -> Game {
+        parallel_solo_play_with(source, "", "")
+    }
+
+    /// `parallel_solo_play` with a LocalScript in ReplicatedFirst and a module
+    /// "Shared" in ReplicatedStorage.
+    fn parallel_solo_play_with(source: &str, client: &str, shared: &str) -> Game {
         let mut game = Game::new(None);
         game.default_player_scripts = false;
         game.keep_game_settings = false;
         let root = game.doc.dom.root_ref();
         let sss = game.doc.find_child(root, "ServerScriptService").unwrap();
-        let script = rbx_dom_weak::InstanceBuilder::new("Script").with_property("Source", source.to_string());
-        game.doc.dom.insert(sss, script);
+        let script = |class: &str, source: &str| {
+            rbx_dom_weak::InstanceBuilder::new(class).with_property("Source", source.to_string())
+        };
+        game.doc.dom.insert(sss, script("Script", source));
+        for (service, class, source) in [("ReplicatedFirst", "LocalScript", client), ("ReplicatedStorage", "ModuleScript", shared)] {
+            if !source.is_empty() {
+                let parent = game.doc.find_child(root, service).unwrap();
+                game.doc.dom.insert(parent, script(class, source).with_name("Shared"));
+            }
+        }
         game.start_play_threaded(RunMode::Play, &mut (), false, None);
         assert!(game.is_parallel_play());
         game.show_play_target(Side::Client, 0, &mut ());
@@ -5288,6 +5302,129 @@ mod server_mailbox_tests {
             game.drain_play_clients_for_render(None);
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        game.stop_play(&mut ());
+    }
+
+    /// One tick of a turning body, as a physics engine written in Luau makes
+    /// it: its spin dies away and its CFrame turns by a quaternion.
+    const TURNING_BODY: &str = "
+        local Body = {}
+        function Body.new() return { cframe = CFrame.new(0, 3, 0), spin = 0, time = 0 } end
+        function Body.step(body, input)
+            for _ = 1, 4 do
+                body.spin += (input.turn * 6 - body.spin) * 0.42
+                local turn = Vector3.new(0, body.spin / 240, 0)
+                local at = body.cframe.Position + body.cframe.LookVector * input.walk / 240
+                local half = turn.Magnitude * 0.5
+                if half > 0 then
+                    local sin = math.sin(half)
+                    body.cframe = CFrame.new(at.X, at.Y, at.Z, sin * turn.X, sin * turn.Y, sin * turn.Z, 2 * math.cos(half) * half)
+                        * body.cframe.Rotation
+                else
+                    body.cframe = CFrame.new(at) * body.cframe.Rotation
+                end
+            end
+            body.time += 1 / 60
+        end
+        return Body";
+
+    /// A client that predicts its body in the render step and a server that
+    /// steps it in Heartbeat with the same input for the same tick agree on
+    /// every tick: from the join on, while the input changes, after either
+    /// side stood still for 0.2 s and 2 s, and after a respawn.
+    #[test]
+    fn a_client_that_predicts_in_its_render_step_agrees_with_the_server() {
+        let mut game = parallel_solo_play_with(
+            "local Body = require(game.ReplicatedStorage.Shared)
+            local commands = Instance.new('RemoteEvent') commands.Name = 'Commands' commands.Parent = game.ReplicatedStorage
+            local queue, body = {}, Body.new()
+            commands.OnServerEvent:Connect(function(_, command) table.insert(queue, command) end)
+            game:GetService('RunService').Heartbeat:Connect(function()
+                for _, command in queue do
+                    if command.respawn then
+                        body = Body.new()
+                        task.spawn(function() game.Players:GetPlayers()[1]:LoadCharacter() end)
+                    end
+                    Body.step(body, command)
+                    workspace:SetAttribute('Time', body.time)
+                    commands:FireAllClients(command.tick, body.time, { body.cframe:GetComponents() })
+                end
+                table.clear(queue)
+            end)",
+            "local Run = game:GetService('RunService')
+            local Body = require(game:GetService('ReplicatedStorage'):WaitForChild('Shared'))
+            local commands = game.ReplicatedStorage:WaitForChild('Commands')
+            local body, tick, start, predicted = Body.new(), 0, os.clock(), {}
+            _G.confirmed, _G.corrected, _G.bad = 0, 0, 0
+            Run:BindToRenderStep('Predict', Enum.RenderPriority.Camera.Value - 1, function()
+                while tick < (os.clock() - start) * 60 do
+                    tick += 1
+                    local command = { tick = tick, turn = if tick % 90 < 20 then (tick // 90) % 3 - 1 else 0, walk = tick // 50 % 2 * 16 }
+                    if _G.respawn then _G.respawn, command.respawn, body = nil, true, Body.new() end
+                    Body.step(body, command)
+                    if body.cframe ~= body.cframe then _G.bad += 1 end
+                    predicted[tick] = { body.time, body.cframe }
+                    commands:FireServer(command)
+                end
+            end)
+            commands.OnClientEvent:Connect(function(at, time, parts)
+                local mine = predicted[at]
+                local is_same = mine[1] == time
+                for i, value in { mine[2]:GetComponents() } do is_same = is_same and math.abs(value - parts[i]) < 1e-5 end
+                if not is_same then
+                    _G.corrected += 1
+                    _G.last = `tick {at}: {time} {CFrame.new(table.unpack(parts))} ~= {mine[1]} {mine[2]}`
+                end
+                _G.confirmed, predicted[at] = at, nil
+            end)",
+            TURNING_BODY,
+        );
+        let identity = rustudio_engine::runtime::security::COMMAND;
+        let until = |game: &mut Game, holds: &str| {
+            let ctx = egui::Context::default();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while let Some(err) = game.threaded_luau_client(0, holds, identity) {
+                assert!(std::time::Instant::now() < deadline, "{holds}: {err}");
+                game.frame_no += 1;
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+                game.drain_play_clients_for_render(None);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let agree = |game: &mut Game, ticks: u32| {
+            let from = format!("_G.goal = _G.confirmed + {ticks}");
+            assert_eq!(game.threaded_luau_client(0, &from, identity), None);
+            until(game, "assert(_G.confirmed >= _G.goal)");
+            let check = "assert(_G.corrected == 0 and _G.bad == 0, `{_G.corrected} corrected, {_G.bad} not a number, {_G.last}`)";
+            assert_eq!(game.threaded_luau_client(0, check, identity), None);
+        };
+        play_until(&mut game, "the client joins", |g| g.parallel_client_joined());
+        until(&mut game, "assert(_G.confirmed)");
+        agree(&mut game, 200);
+        for stall in [0.2, 2.0] {
+            let wait = format!("local t = os.clock() while os.clock() - t < {stall} do end");
+            assert_eq!(game.threaded_luau_client(0, &wait, identity), None);
+            agree(&mut game, 120);
+            assert_eq!(game.threaded_luau(Side::Server, &wait, identity), None);
+            agree(&mut game, 120);
+        }
+        assert_eq!(game.threaded_luau_client(0, "_G.respawn = true", identity), None);
+        agree(&mut game, 120);
+        game.stop_play(&mut ());
+    }
+
+    /// ReplicatedFirst's scripts start before the place counts as loaded, the
+    /// others after it, whether or not CoreScripts start first.
+    #[test]
+    fn a_solo_client_loads_after_replicated_first() {
+        let mut game = parallel_solo_play_with(
+            "",
+            "local before = game:IsLoaded()
+            game.Loaded:Wait()
+            print(`loaded: {before} then {game:IsLoaded()}`)",
+            "",
+        );
+        play_until(&mut game, "the script goes on", |g| g.log.iter().any(|l| l.text.contains("loaded: false then true")));
         game.stop_play(&mut ());
     }
 
