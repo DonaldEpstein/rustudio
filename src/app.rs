@@ -4474,6 +4474,18 @@ impl Editor {
     }
 
     fn confirm_ui(&mut self, ctx: &egui::Context) {
+        if let Some(what) = &self.game.play_failure {
+            let mut is_read = false;
+            egui::Modal::new(egui::Id::new("play_failure")).show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.label(RichText::new("The playtest crashed").strong());
+                ui.label(what);
+                is_read = ui.button("OK").clicked();
+            });
+            if is_read {
+                self.game.play_failure = None;
+            }
+        }
         if let Some(pending) = self.confirm_saving.clone() {
             let still_waiting = match pending.kind {
                 WaitSaveKind::CloudUpload => self.cloud_upload_pending(),

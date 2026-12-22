@@ -172,14 +172,20 @@ impl RunHarness {
         self.finished = true;
         let errors = game.log.iter().filter(|l| l.level == Level::Error).count();
         let warnings = game.log.iter().filter(|l| l.level == Level::Warn).count();
-        let playtest_failed = reason == "playtest-failed";
-        let code = i32::from(playtest_failed || (self.fail_on_error && errors > 0));
-        if playtest_failed {
+        let crash = game.play_failure.as_ref().filter(|_| self.playtest_only);
+        let reason = if crash.is_some() { "playtest-crashed" } else { reason };
+        let code = if let Some(what) = crash {
+            eprintln!("--playtest-only: {what}");
+            3
+        } else if reason == "playtest-failed" {
             eprintln!("--playtest-only: Play did not start");
-        }
-        if code != 0 && !playtest_failed {
+            1
+        } else if self.fail_on_error && errors > 0 {
             eprintln!("--fail-on-error: {errors} error line(s) in the Output");
-        }
+            1
+        } else {
+            0
+        };
         EXIT_CODE.store(code, std::sync::atomic::Ordering::Relaxed);
         if reason != "shots" && reason != "bench" {
             if let Some(out) = &self.log_out {

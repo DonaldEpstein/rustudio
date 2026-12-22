@@ -83,7 +83,8 @@ rustudio place.rbxl --headless --play-only --window 1200x900 --device-scale 1.5 
 # addons) and your own settings, account and sound. Studio's shortcuts go to the
 # game. The place file is read, never saved. Leave in the in-game menu or closing
 # the window stops Play (BindToClose runs; closing again ends it at once) and exits
-# 0; a place that can't be played exits 2, Play that doesn't start 1. The capture
+# 0; a place that can't be played exits 2, Play that doesn't start 1, and a crash of
+# its client or server 3 (what happened is on stderr). The capture
 # and input options above work with it; other modes, --device, --action and
 # --plugin don't.
 rustudio --playtest-only place.rbxl

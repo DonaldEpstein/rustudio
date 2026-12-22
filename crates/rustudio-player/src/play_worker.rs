@@ -72,6 +72,8 @@ pub(super) mod stall_trace {
     }
 }
 
+const SERVER_CRASHED: &str = "The Play server crashed: Play stopped";
+
 type Job = Box<dyn FnOnce(&mut Game, &mut WorkerHost) + Send>;
 
 pub(crate) struct PlayWorker {
@@ -271,6 +273,11 @@ impl PlayWorker {
             let _ = done.send(run(game, host));
         })?;
         Ok(reply)
+    }
+
+    /// The thread is gone though nobody ended it: it crashed.
+    fn is_dead(&self) -> bool {
+        self.thread.as_ref().is_some_and(JoinHandle::is_finished)
     }
 
     fn post(&self, run: impl FnOnce(&mut Game, &mut WorkerHost) + Send + 'static) -> Result<(), mpsc::RecvError> {
@@ -1652,6 +1659,8 @@ pub(crate) struct ThreadedPlay {
     /// `game:Shutdown()` so `threaded_step` can run `stop_play(host)` while
     /// `main.play` (`saved_doc` / `saved_cam`) is still intact.
     leave_requested: bool,
+    /// Clients that ended by themselves, and how: `(client_id, name, how)`.
+    failed_clients: Vec<(u64, String, String)>,
     /// Editor changes to a client's mirror found when its next frame arrived
     /// (made earlier in the same UI pass), waiting for the next dispatch:
     /// `(client_id, edits)`.
@@ -3001,6 +3010,7 @@ impl Game {
         if self.play.is_some() || self.play_starting.is_some() {
             return;
         }
+        self.play_failure = None;
         self.edit_audio.stop_playback();
         let wait_account = mode == RunMode::Play && multi_clients.is_none();
         if wait_account {
@@ -3493,6 +3503,7 @@ impl Game {
             last_drained_frame: 0,
             drained_since_dispatch: true,
             leave_requested: false,
+            failed_clients: Vec::new(),
             early_client_edits: Vec::new(),
             stall_last_main_at: None,
             stall_last_client_apply_at: None,
@@ -3511,6 +3522,7 @@ impl Game {
         if self.play.is_some() || self.play_starting.is_some() {
             return;
         }
+        self.play_failure = None;
         self.edit_audio.stop_playback();
         if mode == RunMode::Play && multi_clients.is_none() {
             for (level, text) in self.account.settle_for_play(std::time::Duration::from_secs(20), true) {
@@ -3564,6 +3576,10 @@ impl Game {
     /// Joins the preceding publication only at the display boundary. The
     /// next step runs while the viewport reads the completed mirror.
     pub(crate) fn threaded_step(&mut self, mut keyboard: PlayKeyboard, dt: f32, host: &mut dyn GameHost) {
+        let failed = self.play_thread.as_mut().map(|t| std::mem::take(&mut t.failed_clients));
+        for (id, name, how) in failed.into_iter().flatten() {
+            self.client_failed(id, &name, &how, host);
+        }
         if self.play_thread.as_ref().is_some_and(|t| t.leave_requested) && self.leave_step(host) {
             return;
         }
@@ -3774,6 +3790,28 @@ impl Game {
         }
     }
 
+    /// A client ended by itself. Its view would stand still without a word:
+    /// the last one ends Play as its Leave would, another only leaves.
+    fn client_failed(&mut self, id: u64, name: &str, how: &str, host: &mut dyn GameHost) {
+        let Some(t) = self.play_thread.as_mut() else { return };
+        let Some(idx) = t.local_clients.iter().position(|c| c.client_id == id) else { return };
+        let is_last = t.local_clients.len() == 1;
+        t.leave_requested |= is_last;
+        let after = if is_last { "Play stopped" } else { "it left Play" };
+        let who = if name == "Client" { "The client".to_owned() } else { format!("{name}'s client") };
+        self.play_failed(format!("{who} {how}: {after}"));
+        if !is_last {
+            self.remove_worker_client(idx, host);
+        }
+    }
+
+    /// Play lost its server or a client: says so in Output, in the editor's
+    /// message and at the end of a --playtest-only run.
+    fn play_failed(&mut self, what: String) {
+        self.error(what.clone());
+        self.play_failure = Some(what);
+    }
+
     pub(crate) fn threaded_luau(&mut self, side: Side, code: &str, identity: u8) -> Option<String> {
         let edits = EditorEdits::take(self);
         let multi_window = self.is_multi_window();
@@ -3934,6 +3972,9 @@ impl ThreadedPlay {
         let mut any_leave = false;
         let already_drained_this_frame = self.drained_since_dispatch && self.last_drained_frame == main.frame_no;
         for (idx, lc) in self.local_clients.iter_mut().enumerate() {
+            if let Some(how) = lc.take_failure() {
+                self.failed_clients.push((lc.client_id, lc.name.clone(), how));
+            }
             // If another client tab already drained all mailboxes on this
             // frame, only re-poll the specific target client being rendered now.
             if already_drained_this_frame && target_idx != Some(idx) {
@@ -4358,7 +4399,8 @@ impl ThreadedPlay {
             let (pubs, stopped) = mailbox
                 .lock()
                 .map(|mut mb| (std::mem::take(&mut mb.publications), mb.stopped))
-                .unwrap_or_default();
+                .unwrap_or((Vec::new(), true));
+            let stopped = stopped || self.worker.is_dead();
             for mut frame in pubs {
                 if self.parallel_clients && self.main_showing_local_client {
                     if let PublishedFrame::Updated(pres) = &mut frame.frame {
@@ -4372,7 +4414,7 @@ impl ThreadedPlay {
                 }
             }
             if stopped && main.play.is_some() {
-                main.error("Play worker stopped before publishing its frame");
+                main.play_failed(SERVER_CRASHED.into());
                 main.stop_play(host);
                 return Receive::Stopped;
             }
@@ -4414,7 +4456,7 @@ impl ThreadedPlay {
             }
             self.pending = None;
             let Some((frame, source)) = result else {
-                main.error("Play worker stopped before publishing its frame");
+                main.play_failed(SERVER_CRASHED.into());
                 main.stop_play(host);
                 return Receive::Stopped;
             };
@@ -5197,6 +5239,115 @@ mod server_mailbox_tests {
             let log: Vec<_> = game.log.iter().map(|l| &l.text).collect();
             assert!(log.iter().any(|l| l.contains(closed)), "{side:?}: {log:?}");
         }
+    }
+
+    /// The client's thread and the server's stand still for a while, so what
+    /// was sent meanwhile comes at once; Play goes on as before. (The server
+    /// tells of something every 0.1 s: longer than the client's clock may lag.)
+    #[test]
+    fn a_client_carries_on_after_updates_stalled() {
+        let mut game = parallel_solo_play(
+            "local beat = Instance.new('IntValue') beat.Name = 'Beat' beat.Parent = workspace
+            while task.wait(0.1) do beat.Value += 1 workspace:SetAttribute('Beat', beat.Value) end",
+        );
+        play_until(&mut game, "the character spawns", |g| g.log.iter().any(|l| l.text.starts_with("Character body")));
+        let beat = |g: &Game| {
+            let value = g.doc.find_named(g.doc.workspace()?, "Beat")?;
+            match g.doc.prop(value, "Value") {
+                Some(rbx_dom_weak::types::Variant::Int64(n)) => Some(n),
+                _ => None,
+            }
+        };
+        play_until(&mut game, "the client hears the server", |g| beat(g).is_some_and(|b| b > 15));
+        let identity = rustudio_engine::runtime::security::COMMAND;
+        assert_eq!(game.threaded_luau_client(0, "assert(workspace:GetAttribute('Beat') > 15)", identity), None);
+        for stall in [0.2, 2.0] {
+            let wait = format!("local t = os.clock() while os.clock() - t < {stall} do end");
+            for is_client in [true, false] {
+                let before = beat(&game).unwrap();
+                let err = if is_client {
+                    game.threaded_luau_client(0, &wait, identity)
+                } else {
+                    game.threaded_luau(Side::Server, &wait, identity)
+                };
+                assert_eq!(err, None);
+                play_until(&mut game, "the client goes on", |g| beat(g).is_some_and(|b| b > before + 5));
+            }
+        }
+        assert_eq!(game.play_failure, None);
+        let move_it = "local c = game.Players.LocalPlayer.Character \
+            _G.from = c.HumanoidRootPart.Position c.Humanoid:MoveTo(_G.from + Vector3.new(10, 0, 0))";
+        assert_eq!(game.threaded_luau_client(0, move_it, identity), None);
+        let moved = "assert((game.Players.LocalPlayer.Character.HumanoidRootPart.Position - _G.from).Magnitude > 4)";
+        let ctx = egui::Context::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while game.threaded_luau_client(0, moved, identity).is_some() {
+            assert!(std::time::Instant::now() < deadline, "the character moves");
+            game.frame_no += 1;
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            game.drain_play_clients_for_render(None);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        game.stop_play(&mut ());
+    }
+
+    /// What the editor deletes stays usable for a script that holds it.
+    #[test]
+    fn a_script_keeps_what_the_editor_deletes() {
+        let mut game = parallel_solo_play(
+            "local part = Instance.new('Part') part.Name = 'Target' part.Anchored = true part.Parent = workspace
+            part.AncestryChanged:Wait()
+            print(`{part.Name} went to {part.Parent}`)",
+        );
+        game.show_play_target(Side::Server, 0, &mut ());
+        let target = |g: &Game| g.doc.workspace().and_then(|ws| g.doc.find_named(ws, "Target"));
+        play_until(&mut game, "the view shows the part", |g| target(g).is_some());
+        let part = target(&game).unwrap();
+        game.doc.mark_tree(part);
+        game.doc.dom.destroy(part);
+        play_until(&mut game, "the script goes on", |g| g.log.iter().any(|l| l.text.contains("Target went to nil")));
+        assert!(target(&game).is_none());
+        game.stop_play(&mut ());
+    }
+
+    /// A client that crashes: alone it ends Play, and the server's callbacks
+    /// run; with others it only leaves. It is said either way.
+    #[test]
+    fn a_crashed_client_is_not_left_standing() {
+        let crash = |game: &Game, idx: usize| {
+            game.play_thread.as_ref().unwrap().local_clients[idx].send(local_clients::ClientCmd::Panic);
+        };
+        let mut game = parallel_solo_play("game:BindToClose(function() task.wait(0.2) print('server saved') end)");
+        play_until(&mut game, "the client joins", |g| g.parallel_client_joined());
+        crash(&game, 0);
+        play_until(&mut game, "Play ends", |g| !g.is_playing());
+        let what = game.play_failure.take().expect("told");
+        assert!(what.contains("The client crashed (a test's panic") && what.ends_with("Play stopped"), "{what}");
+        assert!(game.log.iter().any(|l| l.level == rustudio_core::log::Level::Error && l.text == what));
+        assert!(game.log.iter().any(|l| l.text.contains("server saved")));
+
+        let mut game = Game::new(None);
+        game.default_player_scripts = false;
+        game.keep_game_settings = false;
+        game.start_play_multi_threaded(2, &mut (), false, None);
+        play_until(&mut game, "a client joins", |g| g.parallel_client_joined());
+        crash(&game, 1);
+        play_until(&mut game, "it leaves", |g| g.play_failure.is_some());
+        let what = game.play_failure.clone().unwrap();
+        assert!(what.starts_with("Player2's client crashed") && what.ends_with("it left Play"), "{what}");
+        assert!(game.is_playing());
+        assert_eq!(game.play_thread.as_ref().unwrap().local_clients.len(), 1);
+        game.stop_play(&mut ());
+    }
+
+    /// The server's thread is gone: Play stops and it is said.
+    #[test]
+    fn a_crashed_server_stops_play() {
+        let mut game = parallel_solo_play("");
+        play_until(&mut game, "the client joins", |g| g.parallel_client_joined());
+        let _ = game.play_thread.as_ref().unwrap().worker.post(|_, _| panic!("a test's panic"));
+        play_until(&mut game, "Play stops", |g| !g.is_playing());
+        assert_eq!(game.play_failure.as_deref(), Some(SERVER_CRASHED));
     }
 
     /// A server script's Kick reaches the client on its own thread: its

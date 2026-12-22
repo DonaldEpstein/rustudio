@@ -46,6 +46,9 @@ pub struct Game {
     #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     pub reshade: crate::reshade::Effects,
     pub(crate) play_thread: Option<crate::play_worker::ThreadedPlay>,
+    /// Play lost its server or a client to a crash: what happened, until the
+    /// editor's message about it is closed or Play starts again.
+    pub play_failure: Option<String>,
     /// Non-blocking Play bootstrap in progress on a background worker thread.
     pub(crate) play_starting: Option<crate::play_worker::PendingPlayStart>,
     /// True on the worker-owned `Game` inside `PlayWorker` (so `start_play`
@@ -518,6 +521,7 @@ impl Game {
             #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
             reshade: Default::default(),
             play_thread: None,
+            play_failure: None,
             play_starting: None,
             is_play_worker_game: false,
             teleport_job: None,
