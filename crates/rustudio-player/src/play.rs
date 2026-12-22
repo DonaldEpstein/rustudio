@@ -29,7 +29,7 @@ use rustudio_engine::ltypes::LEnumItem;
 use rustudio_core::math::Xform;
 use rustudio_core::mech;
 use rustudio_physics::physics::{CharBody, Physics, PhysicsFrame, PhysicsJob, StepResult};
-use rustudio_engine::replicate::{self, RepMap};
+use rustudio_engine::replicate::{self, kept_on_spawn, RepMap};
 use rustudio_core::body::State;
 use rustudio_engine::runtime::PlayTouch;
 use rustudio_engine::rig::{self, Rig, RigType};
@@ -878,7 +878,6 @@ pub(super) struct ClientSlot {
     camera_relative: bool,
     camera_scriptable: bool,
     vehicle_keys: Option<(Ref, f32, f32)>,
-    gui_character: Option<Ref>,
     owner_sent: HashMap<(Ref, &'static str), Variant>,
     own_client: std::cell::RefCell<Option<((u64, usize, u64), rustc_hash::FxHashSet<Ref>)>>,
     client_tag: String,
@@ -1293,9 +1292,6 @@ pub struct PlaySession {
     /// The client refs of the physics skip set (play_game.rs `own_parts`),
     /// with the fingerprint of the set and map sizes it was mapped from.
     pub(crate) own_client: std::cell::RefCell<Option<((u64, usize, u64), rustc_hash::FxHashSet<Ref>)>>,
-    /// The model the client last saw as its Player.Character (server ref)
-    /// (`reset_client_player_gui`).
-    gui_character: Option<Ref>,
     /// The owner-sent properties' client values last seen
     /// (`replicate_owner_props`): (server ref, property) → value.
     owner_sent: HashMap<(Ref, &'static str), Variant>,
@@ -1411,7 +1407,6 @@ impl PlaySession {
             npcs: Default::default(),
             own_client: Default::default(),
             own_tables_at: None,
-            gui_character: None,
             owner_sent: HashMap::new(),
             mode,
             authority: Default::default(),
@@ -1593,7 +1588,6 @@ impl PlaySession {
             camera_relative: std::mem::replace(&mut self.camera_relative, incoming.camera_relative),
             camera_scriptable: std::mem::replace(&mut self.camera_scriptable, incoming.camera_scriptable),
             vehicle_keys: std::mem::replace(&mut self.vehicle_keys, incoming.vehicle_keys),
-            gui_character: std::mem::replace(&mut self.gui_character, incoming.gui_character),
             owner_sent: std::mem::replace(&mut self.owner_sent, incoming.owner_sent),
             own_client: std::mem::replace(&mut self.own_client, incoming.own_client),
             client_tag: std::mem::replace(&mut self.client_tag, incoming.client_tag),
@@ -3256,7 +3250,6 @@ impl Game {
                 camera_relative: false,
                 camera_scriptable: false,
                 vehicle_keys: None,
-                gui_character: None,
                 owner_sent: HashMap::new(),
                 own_client: Default::default(),
                 client_tag: if multi_client {
@@ -3801,7 +3794,6 @@ impl Game {
                 s.camera_relative = false;
                 s.camera_scriptable = false;
                 s.vehicle_keys = None;
-                s.gui_character = None;
                 s.owner_sent.clear();
                 s.own_client = Default::default();
                 s.client_tag = name.clone();
@@ -3851,7 +3843,6 @@ impl Game {
                     camera_relative: false,
                     camera_scriptable: false,
                     vehicle_keys: None,
-                    gui_character: None,
                     owner_sent: HashMap::new(),
                     own_client: Default::default(),
                     client_tag: name.clone(),
@@ -4055,7 +4046,6 @@ impl Game {
                 s.camera_relative = false;
                 s.camera_scriptable = false;
                 s.vehicle_keys = None;
-                s.gui_character = None;
                 s.owner_sent.clear();
                 s.own_client = Default::default();
                 s.sa_input_queue.clear();
@@ -6543,6 +6533,17 @@ impl Game {
 
         // A new Backpack on each spawn (refill_backpack).
         let first = self.play.as_ref().is_some_and(|s| s.spawns == 0);
+        // (a character set by a script has already filled the PlayerGui)
+        let first_gui = first
+            && !self
+                .with_side(Side::Server, |rt, _, _| {
+                    rt.lua
+                        .globals()
+                        .get::<mlua::Function>("__rs_player_gui_spawned")
+                        .and_then(|f| f.call::<bool>(rt.inst(player)))
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
         if let Some(s) = self.play.as_mut() {
             s.initial_spawn_frames = None;
             s.spawns += 1;
@@ -6661,7 +6662,7 @@ impl Game {
             .unwrap_or_default();
         // The Character change has reached the client: its own PlayerGui
         // resets now, before its CharacterAdded.
-        self.reset_client_player_gui(player, m);
+        self.reset_client_player_gui(player);
         let (cplayer, cmodel) = match self.play.as_ref() {
             Some(s) => (s.map.s2c.get(&player).copied(), s.map.s2c.get(&m).copied()),
             None => (None, None),
@@ -6761,7 +6762,7 @@ impl Game {
             Some(Variant::Ref(cur)) if cur.is_some() && cur != m
         );
         if !replaced_during_spawn {
-            let gui_copies = self.reset_player_gui(player, first);
+            let gui_copies = self.reset_player_gui(player, first_gui);
             self.replicate_now();
             if let Some(cp) = cplayer {
                 self.start_client_gui(cp, &gui_copies);
@@ -7032,6 +7033,8 @@ impl Game {
     /// ResetOnSpawn false (a Folder too, made by a script or copied); the
     /// first spawn keeps what scripts made before it. Then StarterGui's
     /// children are copied in (a ResetOnSpawn false gui only the first time).
+    /// With StarterGui.ResetPlayerGuiOnSpawn off, only the first spawn does
+    /// anything.
     /// Server Scripts in the copies start now; returns the copies for the
     /// client, whose LocalScripts start after its CharacterAdded.
     fn reset_player_gui(&mut self, player: Ref, first: bool) -> Vec<Ref> {
@@ -7042,6 +7045,9 @@ impl Game {
         ) else {
             return Vec::new();
         };
+        if !first && !replicate::resets_player_gui(&self.doc) {
+            return Vec::new();
+        }
         let old: Vec<Ref> = self
             .doc
             .dom
@@ -7052,7 +7058,7 @@ impl Game {
             .filter(|c| !first && !kept_on_spawn(&self.doc, *c))
             .collect();
         self.with_side(Side::Server, |rt, _, _| {
-            for c in &old {
+            for c in old.iter().rev() {
                 rt.apply_destroy(*c);
             }
         });
@@ -7077,38 +7083,23 @@ impl Game {
         copies
     }
 
-    /// The client's own PlayerGui reset, done as a Roblox client does it:
-    /// the moment the server's Player.Character change reaches it, before
-    /// its CharacterAdded fires: from the second character on, while
-    /// StarterGui.ResetPlayerGuiOnSpawn is on, it destroys every child that
-    /// isn't a LayerCollector with ResetOnSpawn false [verified: matches
-    /// Roblox]. What a CharacterAdded handler
-    /// or a GUI script puts in PlayerGui from then on stays; done after
-    /// CharacterAdded, the reset destroyed a HUD such a handler had just
-    /// cloned in.
-    fn reset_client_player_gui(&mut self, player: Ref, m: Ref) {
-        let Some(s) = self.play.as_mut() else { return };
-        match s.gui_character.replace(m) {
-            Some(seen) if seen != m => {}
-            _ => return,
-        }
-        let root = self.doc.dom.root_ref();
-        let reset = !self
-            .doc
-            .find_child(root, "StarterGui")
-            .is_some_and(|sg| matches!(self.doc.prop(sg, "ResetPlayerGuiOnSpawn"), Some(Variant::Bool(false))));
-        let Some(gone) = self.play.as_ref().filter(|_| reset).and_then(|s| {
+    /// Resets the client's own PlayerGui for a loaded character
+    /// (`Runtime::reset_own_player_gui`) when its Player.Character change
+    /// reaches the client, before CharacterAdded. Any later, and it would
+    /// destroy a GUI that a CharacterAdded handler had just cloned in. The
+    /// server hasn't reset its own yet, so everything a spawn doesn't keep is
+    /// removed.
+    fn reset_client_player_gui(&mut self, player: Ref) {
+        let Some((cp, gone)) = self.play.as_ref().and_then(|s| {
             let cd = s.other_doc.as_ref()?;
-            let pg = cd.find_child(*s.map.s2c.get(&player)?, "PlayerGui")?;
-            let children = cd.dom.get_by_ref(pg)?.children().to_vec();
-            Some(children.into_iter().filter(|c| !kept_on_spawn(cd, *c)).collect::<Vec<Ref>>())
+            let cp = *s.map.s2c.get(&player)?;
+            let children = cd.dom.get_by_ref(cd.find_child(cp, "PlayerGui")?)?.children().to_vec();
+            Some((cp, children.into_iter().filter(|c| !kept_on_spawn(cd, *c)).collect::<Vec<Ref>>()))
         }) else {
             return;
         };
         self.with_side(Side::Client, |rt, _, _| {
-            for c in gone {
-                rt.apply_destroy(c);
-            }
+            rt.reset_own_player_gui(cp, gone);
             rt.dispatch();
         });
     }
@@ -11814,15 +11805,6 @@ fn apply_guest_camera_yaw_in_doc(
     true
 }
 
-/// LocalScripts (and RunContext=Client Scripts) under the given client instances.
-/// What a character spawn leaves in PlayerGui: a LayerCollector (ScreenGui,
-/// BillboardGui, SurfaceGui) with ResetOnSpawn false. Everything else there
-/// goes (measured in Studio Play, a script's Folder too).
-fn kept_on_spawn(d: &Document, r: Ref) -> bool {
-    d.class_of(r).is_some_and(|c| doc::is_a(&c, "LayerCollector"))
-        && matches!(d.prop(r, "ResetOnSpawn"), Some(Variant::Bool(false)))
-}
-
 /// Starts, on threads of their own, what Play's client waits on as its
 /// CoreScripts start (the decoded patch and their first web answers), so a
 /// Play started later finds them ready: while a window makes its GPU device
@@ -11924,6 +11906,7 @@ fn load_core_scripts(cdoc: &mut Document) -> Result<(rustudio_core::core_scripts
     Ok((installed, note))
 }
 
+/// LocalScripts (and RunContext=Client Scripts) under the given client instances.
 fn client_scripts(cd: &Document, under: &[Option<Ref>]) -> Vec<Ref> {
     let mut out = Vec::new();
     for u in under.iter().flatten() {
@@ -14308,6 +14291,88 @@ mod client_start_order_tests {
             "#),
             None
         );
+    }
+
+    /// When a server script respawns a player by setting Player.Character, the
+    /// client's own PlayerGui resets too, as it does for LoadCharacter and
+    /// before CharacterAdded fires (measured in Studio Play 2026-12-22). GUIs
+    /// made by a LocalScript used to stay for good.
+    #[test]
+    fn a_character_a_script_sets_resets_the_clients_player_gui() {
+        const LOAD: &str = "game:GetService('Players'):GetPlayers()[1]:LoadCharacter()";
+        const SET: &str = r#"
+            local p = game:GetService("Players"):GetPlayers()[1]
+            p.Character.Archivable = true
+            local new = p.Character:Clone()
+            new.Parent = workspace
+            p.Character = new
+        "#;
+        const CLEAR_THEN_SET: &str = r#"
+            local p = game:GetService("Players"):GetPlayers()[1]
+            p.Character.Archivable = true
+            local new = p.Character:Clone()
+            p.Character = nil
+            new.Parent = workspace
+            p.Character = new
+        "#;
+        const SET_THEN_PARENT: &str = r#"
+            local p = game:GetService("Players"):GetPlayers()[1]
+            p.Character.Archivable = true
+            local new = p.Character:Clone()
+            p.Character = new
+            new.Parent = workspace
+        "#;
+        for (case, respawns) in [
+            ("set", &[SET][..]),
+            ("cleared, then set", &[CLEAR_THEN_SET][..]),
+            ("cleared, then set, then loaded", &[CLEAR_THEN_SET, LOAD][..]),
+            ("set, then parented", &[SET_THEN_PARENT][..]),
+            ("set, then loaded", &[SET, LOAD][..]),
+            ("loaded, then set", &[LOAD, SET][..]),
+        ] {
+            let mut game = Game::new(None);
+            game.start_play_joined();
+            tick(&mut game, 30);
+            assert_eq!(
+                game.run_luau(Side::Client, r#"
+                    local lp = game:GetService("Players").LocalPlayer
+                    _G.log = {}
+                    lp.CharacterRemoving:Connect(function()
+                        table.insert(_G.log, "removing " .. tostring(lp.PlayerGui:FindFirstChild("Hud") ~= nil))
+                    end)
+                    lp.CharacterAdded:Connect(function()
+                        table.insert(_G.log, "added " .. tostring(lp.PlayerGui:FindFirstChild("Hud") ~= nil))
+                        local g = Instance.new("ScreenGui"); g.Name = "FromAdded"; g.Parent = lp.PlayerGui
+                    end)
+                    local k = Instance.new("ScreenGui"); k.Name = "Keeps"; k.ResetOnSpawn = false; k.Parent = lp.PlayerGui
+                "#),
+                None
+            );
+            for respawn in respawns {
+                assert_eq!(
+                    game.run_luau(Side::Client, r#"
+                        _G.log = {}
+                        local g = Instance.new("ScreenGui"); g.Name = "Hud"
+                        g.Parent = game:GetService("Players").LocalPlayer.PlayerGui
+                    "#),
+                    None
+                );
+                assert_eq!(game.run_luau(Side::Server, respawn), None, "{case}");
+                tick(&mut game, 30);
+                let check = format!(
+                    r#"
+                    local pg = game:GetService("Players").LocalPlayer.PlayerGui
+                    local function n(name) local k = 0 for _, c in pg:GetChildren() do if c.Name == name then k += 1 end end return k end
+                    local log = table.concat(_G.log, ", ")
+                    assert(n("Hud") == 0, "{case}: Hud stayed: " .. log)
+                    assert(n("Keeps") == 1, "{case}: Keeps was removed")
+                    assert(n("FromAdded") == 1, "{case}: FromAdded left: " .. n("FromAdded"))
+                    assert(log:match("^removing %a+, added false$"), "{case}: " .. log)
+                    "#
+                );
+                assert_eq!(game.run_luau(Side::Client, &check), None);
+            }
+        }
     }
 
     /// What a client's CharacterAdded handler puts in PlayerGui survives the

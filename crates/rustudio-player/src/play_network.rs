@@ -2353,6 +2353,15 @@ impl Guest {
                         continue;
                     }
                     if let (Some(&target), Some(&value)) = (map.s2c.get(&owner), map.s2c.get(&arg)) {
+                        // (the host only reset its own filtered copy of the client.
+                        // What LocalScripts made is on this side.)
+                        if matches!(signal, PlayerSignal::CharacterAdded) {
+                            let stale = match (mirror, rt.world_mut()) {
+                                (Some(server), Some(w)) => replicate::stale_player_gui(server, w.d(), map, target),
+                                _ => Vec::new(),
+                            };
+                            rt.reset_own_player_gui(target, stale);
+                        }
                         rt.fire(target, signal.name(), vec![rt.inst(value)]);
                         rt.dispatch();
                     }
@@ -2395,9 +2404,6 @@ impl Guest {
             }
             if !delta.ops.is_empty() {
                 replicate::apply(mirror.unwrap(), rt, map, delta.ops);
-                if let Some(mut w) = rt.world_mut() {
-                    w.character_writes.clear();
-                }
                 rt.settle_tool_arrivals();
                 for (r, call) in particles {
                     if let Some(&c) = map.s2c.get(&r) {
@@ -8875,6 +8881,130 @@ mod parallel_solo_parity_tests {
             .collect();
         let old = |call| ("Old".to_string(), call);
         assert_eq!(calls, [old(Some(7)), old(None), old(Some(3)), ("Effect".to_string(), Some(20))]);
+    }
+
+    /// Every respawn resets the PlayerGui that a client's own LocalScripts
+    /// filled, before CharacterAdded. In this Play the client is a guest. Only
+    /// the host's filtered copy used to be reset, and it never holds those
+    /// GUIs, so they stayed for good. The cases and what is left after each
+    /// were measured in Studio Play 2026-12-22.
+    #[test]
+    fn parallel_solo_respawns_reset_the_clients_own_gui() {
+        const NEW: &str = r#"
+            local p = game:GetService("Players"):GetPlayers()[1]
+            local function rig()
+                local m = Instance.new("Model") m.Name = p.Name
+                local r = Instance.new("Part") r.Name = "HumanoidRootPart" r.Anchored = true
+                r.Position = Vector3.new(0, 10, 0) r.Parent = m
+                Instance.new("Humanoid").Parent = m
+                m.PrimaryPart = r
+                return m
+            end
+        "#;
+        const LOAD: &str = "p:LoadCharacter()";
+        const SET: &str = "local c = rig() c.Parent = workspace p.Character = c";
+        const SET_THEN_PARENT: &str = "local c = rig() p.Character = c c.Parent = workspace";
+        const NIL_THEN_SET: &str = "local c = rig() p.Character = nil c.Parent = workspace p.Character = c";
+        // (setting a model that isn't parented yet changes nothing until it is)
+        const SET_UNPARENTED: &str = "_G.late = rig() p.Character = _G.late";
+        const PARENT_IT: &str = "_G.late.Parent = workspace";
+        const NIL: &str = "p.Character = nil";
+        const SAME: &str = "p.Character = p.Character";
+        const RESET_OFF: &str = "game:GetService('StarterGui').ResetPlayerGuiOnSpawn = false";
+        // Hud, Folder, Keeps, FromAdded, SgResets, SgKeeps, ServerMade
+        const RESET: &str = "0 0 1 1 1 1 0";
+        const LEFT: &str = "1 1 1 0 1 1 1";
+        const ONLY_ADDED: &str = "1 1 1 1 1 1 1";
+        // (is the first character auto-loaded, then each respawn and what is left after it)
+        let sessions: [(bool, &[(&str, &str)]); 5] = [
+            (true, &[(NIL_THEN_SET, RESET), (LOAD, RESET), (SET_UNPARENTED, LEFT), (PARENT_IT, RESET), (LOAD, RESET)]),
+            // (one that is replaced while it waits never becomes the Character)
+            (true, &[(SET_UNPARENTED, LEFT), (SET, RESET), (PARENT_IT, LEFT), (SET_UNPARENTED, LEFT), (LOAD, RESET), (PARENT_IT, LEFT)]),
+            (true, &[(LOAD, RESET), (SET, RESET), (SET_THEN_PARENT, RESET), (NIL, LEFT), (SET, RESET), (SAME, LEFT), (LOAD, RESET)]),
+            (false, &[(SET, ONLY_ADDED), (SET, RESET), (LOAD, RESET)]),
+            (false, &[(SET, ONLY_ADDED), (LOAD, RESET), (RESET_OFF, LEFT), (SET, ONLY_ADDED), (LOAD, ONLY_ADDED)]),
+        ];
+        let kb = PlayKeyboard::unfocused();
+        for (n, (auto, steps)) in sessions.into_iter().enumerate() {
+            let mut pair = LocalSoloPair::new(|doc| {
+                let root = doc.dom.root_ref();
+                let players = doc.find_child(root, "Players").unwrap();
+                doc.dom.get_by_ref_mut(players).unwrap().properties.insert(ustr("CharacterAutoLoads"), Variant::Bool(auto));
+                let sg = doc.find_child(root, "StarterGui").unwrap();
+                doc.dom.insert(sg, InstanceBuilder::new("ScreenGui").with_name("SgResets"));
+                doc.dom.insert(sg, InstanceBuilder::new("ScreenGui").with_name("SgKeeps").with_property("ResetOnSpawn", false));
+            });
+            if auto {
+                pair.wait_character();
+            } else {
+                for _ in 0..60 {
+                    pair.step(&kb);
+                }
+            }
+            assert_eq!(
+                pair.guest_game.run_luau(Side::Client, r#"
+                    local lp = game:GetService("Players").LocalPlayer
+                    lp.CharacterAdded:Connect(function()
+                        _G.hud_at_added = lp.PlayerGui:FindFirstChild("Hud") ~= nil
+                        local g = Instance.new("ScreenGui") g.Name = "FromAdded" g.Parent = lp.PlayerGui
+                    end)
+                "#),
+                None
+            );
+            for (i, (respawn, left)) in steps.iter().enumerate() {
+                let case = format!("session {n}, step {i}: {respawn}");
+                assert_eq!(
+                    pair.guest_game.run_luau(Side::Client, r#"
+                        local pg = game:GetService("Players").LocalPlayer.PlayerGui
+                        for _, name in { "Hud", "Folder", "Keeps", "FromAdded" } do
+                            local old = pg:FindFirstChild(name)
+                            while old do old:Destroy() old = pg:FindFirstChild(name) end
+                        end
+                        _G.hud_at_added = nil
+                        for _, name in { "Hud", "Keeps" } do
+                            local g = Instance.new("ScreenGui") g.Name = name g.ResetOnSpawn = name == "Hud" g.Parent = pg
+                        end
+                        local f = Instance.new("Folder") f.Name = "Folder" f.Parent = pg
+                    "#),
+                    None
+                );
+                assert_eq!(
+                    pair.host.run_luau(Side::Server, r#"
+                        local pg = game:GetService("Players"):GetPlayers()[1].PlayerGui
+                        local old = pg:FindFirstChild("ServerMade")
+                        if old then old:Destroy() end
+                        local g = Instance.new("ScreenGui") g.Name = "ServerMade" g.Parent = pg
+                    "#),
+                    None
+                );
+                for _ in 0..10 {
+                    pair.step(&kb);
+                }
+                assert_eq!(pair.host.run_luau(Side::Server, &format!("{NEW}\n{respawn}")), None, "{case}");
+                for _ in 0..30 {
+                    pair.step(&kb);
+                }
+                let counts = LocalSoloPair::eval(
+                    &mut pair.guest_game,
+                    Side::Client,
+                    r#"(function()
+                        local out = {}
+                        for _, name in { "Hud", "Folder", "Keeps", "FromAdded", "SgResets", "SgKeeps", "ServerMade" } do
+                            local k = 0
+                            for _, c in game.Players.LocalPlayer.PlayerGui:GetChildren() do if c.Name == name then k += 1 end end
+                            table.insert(out, k)
+                        end
+                        return table.concat(out, " ")
+                    end)()"#,
+                );
+                // (a first character fills an empty PlayerGui)
+                assert_eq!(&counts, left, "{case}");
+                if *left == RESET {
+                    let hud = LocalSoloPair::eval(&mut pair.guest_game, Side::Client, "_G.hud_at_added");
+                    assert_eq!(hud, "false", "{case}: reset before CharacterAdded");
+                }
+            }
+        }
     }
 
     /// A server script that swaps `Player.Character = newCharacter` (e.g.

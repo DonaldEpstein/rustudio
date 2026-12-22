@@ -1837,22 +1837,25 @@ end
 -- on spawn destroyed, the last first, then StarterGui's copied in again in
 -- its order; the player's first spawn copies all of StarterGui's. Any gui
 -- but a LayerCollector whose ResetOnSpawn is false resets (REE
--- services/players.rs reset_player_gui).
+-- services/players.rs reset_player_gui). With StarterGui's
+-- ResetPlayerGuiOnSpawn off, only the first spawn does anything (measured in
+-- Studio Play 2026-12-22).
 function __rs_spawn_player_gui(player)
 	local gui = player:FindFirstChildOfClass("PlayerGui")
 	if not gui then return end
 	local function resets(x)
 		return not (x:IsA("LayerCollector") and not x.ResetOnSpawn)
 	end
+	local starter = game:FindService("StarterGui")
 	local first = not gui_spawned[player]
 	gui_spawned[player] = true
+	if not first and starter and not starter.ResetPlayerGuiOnSpawn then return end
 	if not first then
 		local kids = gui:GetChildren()
 		for i = #kids, 1, -1 do
 			if resets(kids[i]) then kids[i]:Destroy() end
 		end
 	end
-	local starter = game:FindService("StarterGui")
 	if starter then
 		for _, child in starter:GetChildren() do
 			if first or resets(child) then
@@ -1861,6 +1864,23 @@ function __rs_spawn_player_gui(player)
 			end
 		end
 	end
+end
+
+-- Whether a spawn has already filled this player's PlayerGui. After a
+-- character a script set, a loaded one is not the player's first (play.rs).
+function __rs_player_gui_spawned(player)
+	return gui_spawned[player] == true
+end
+
+-- When a script sets a Character that isn't in the DataModel yet, the
+-- PlayerGui resets once it is parented (measured in Studio Play 2026-12-22).
+function __rs_player_gui_waits(player, character)
+	local waiting
+	waiting = character.AncestryChanged:Connect(function()
+		if not character:IsDescendantOf(game) then return end
+		waiting:Disconnect()
+		if player.Character == character then __rs_spawn_player_gui(player) end
+	end)
 end
 
 -- The engine queues this after constructing an avatar and dispatching server
