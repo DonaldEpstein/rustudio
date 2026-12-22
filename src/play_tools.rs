@@ -11,7 +11,7 @@ use egui::PointerButton;
 use rbx_dom_weak::types::Ref;
 use rustudio_core::doc::Document;
 
-use crate::app::{Editor, Tool};
+use crate::app::{Editor, SelectionInfo, Tool};
 use crate::game_view::ClientView;
 
 /// The editing tools as Play found them.
@@ -22,6 +22,84 @@ pub(crate) struct EditTools {
     terrain: Option<crate::terrain_editor::Tool>,
     /// The tool plugins were last told is selected (GetSelectedRibbonTool).
     reported: Option<Tool>,
+}
+
+/// A DataModel as the ribbon, the menus and the shortcuts act on it.
+pub(crate) struct ActView<'a> {
+    pub(crate) doc: &'a Document,
+    scene: &'a rustudio_render::scene::Scene,
+    info: Option<&'a std::cell::RefCell<SelectionInfo>>,
+    /// It is a Client window's.
+    pub(crate) client: bool,
+    /// Explorer shows it too.
+    in_explorer: bool,
+}
+
+impl ActView<'_> {
+    fn with_info<R>(&self, f: impl FnOnce(&mut SelectionInfo) -> R) -> R {
+        let fresh = Default::default();
+        let mut info = SelectionInfo::current(self.info.unwrap_or(&fresh), self.doc, self.scene);
+        f(&mut info)
+    }
+
+    /// The selected parts.
+    pub(crate) fn parts(&self) -> std::rc::Rc<Vec<Ref>> {
+        self.with_info(|info| info.parts())
+    }
+
+    pub(crate) fn parts_all(&self, prop: &'static str) -> bool {
+        self.with_info(|info| info.all(self.doc, prop))
+    }
+
+    /// Whether action `a` can be done here. Files and imports are read and
+    /// written in the background, into the main document; server scripts never
+    /// run on a client; its camera is the game's.
+    pub(crate) fn supports(&self, a: &str) -> bool {
+        match a {
+            "import_model" | "import_3d" | "character" | "script" | "focus" => !self.client,
+            "rename" => self.in_explorer,
+            a => !(self.client && a.starts_with("character:")),
+        }
+    }
+}
+
+/// Actions on what is selected (or into it), for `run_action` and `ui_action`:
+/// they work on the DataModel in front. The others are the editor's own.
+pub(crate) fn acts_on_selection(a: &str) -> bool {
+    matches!(
+        a,
+        "undo"
+            | "redo"
+            | "cut"
+            | "copy"
+            | "paste"
+            | "paste_into"
+            | "paste_original"
+            | "paste_into_original"
+            | "duplicate"
+            | "delete"
+            | "rename"
+            | "group"
+            | "group_folder"
+            | "ungroup"
+            | "union"
+            | "intersect"
+            | "negate"
+            | "separate"
+            | "lock"
+            | "anchor"
+            | "unlock_all"
+            | "select_all"
+            | "rotate_selection"
+            | "tilt_selection"
+            | "focus"
+            | "insert_object"
+            | "part"
+            | "gui"
+            | "script"
+            | "attachment"
+            | "weld"
+    ) || ["part_", "class:", "constraint:"].iter().any(|p| a.starts_with(p))
 }
 
 /// What the tools keep for one view: the main viewport's is in the Editor's
@@ -40,7 +118,7 @@ pub(crate) struct ToolView {
     adorn_picks: Vec<crate::viewport::AdornPick>,
     gizmo_points: Vec<(crate::viewport::Handle, egui::Pos2)>,
     outline_cache: std::cell::RefCell<crate::viewport::OutlineCache>,
-    selection_info: std::cell::RefCell<crate::app::SelectionInfo>,
+    selection_info: std::cell::RefCell<SelectionInfo>,
     last_selection: Vec<Ref>,
 }
 
@@ -63,7 +141,7 @@ impl ToolView {
         swap(&mut self.last_selection, &mut ed.last_selection);
     }
 
-    fn dragging(&self) -> bool {
+    pub(crate) fn dragging(&self) -> bool {
         self.drag.is_some() || self.part_drag.is_some() || self.marquee.is_some()
     }
 }
@@ -108,6 +186,12 @@ impl Editor {
         if self.game.is_playing() || self.game.is_play_starting() {
             if self.edit_tools.is_none() {
                 self.suspend_edit_tools();
+            }
+            // (a plugin's copy in a running DataModel picked a ribbon tool)
+            if let Some(tool) = crate::plugin_host::api::studio::take_play_tool() {
+                if let Some(tool) = crate::plugin_host::ui_ribbon::tool_for_ribbon(&tool) {
+                    self.tool = tool;
+                }
             }
             let tool = self.tool;
             if let Some(edit) = self.edit_tools.as_mut().filter(|e| e.reported != Some(tool)) {
@@ -181,6 +265,69 @@ impl Editor {
         s.inspected_client.filter(|&idx| idx < s.client_windows.len())
     }
 
+    /// The Client window whose DataModel the ribbon, menus and shortcuts act
+    /// on, None for the main document: the view last used, which Explorer and
+    /// Properties follow. With Explorer pinned to a client it is the view that
+    /// has the focus.
+    fn front_client(&self) -> Option<usize> {
+        let s = self.game.play.as_ref().filter(|s| s.multi_window)?;
+        let front = if self.ui.play_inspect_pinned { s.focused_client } else { s.inspected_client };
+        front.filter(|&idx| idx < s.client_windows.len())
+    }
+
+    /// What the ribbon, menus and shortcuts act on.
+    pub(crate) fn act_view(&self) -> ActView<'_> {
+        let front = if self.in_client.is_some() { None } else { self.front_client() };
+        let in_explorer = self.in_client.is_some() || front == self.inspected_client_window();
+        let window = front.and_then(|idx| self.game.play.as_ref()?.client_windows.get(idx));
+        match window {
+            Some(w) => ActView {
+                doc: &w.doc,
+                scene: &w.scene,
+                info: self.client_tools.iter().find(|(id, _)| *id == w.client_id).map(|(_, v)| &v.selection_info),
+                client: true,
+                in_explorer,
+            },
+            None => ActView {
+                doc: &self.game.doc,
+                scene: &self.game.scene,
+                info: Some(&self.selection_info),
+                client: self.in_client.is_some(),
+                in_explorer,
+            },
+        }
+    }
+
+    /// Runs `f` on what the ribbon, menus and shortcuts act on.
+    pub(crate) fn in_front_view(&mut self, f: impl FnOnce(&mut Self)) {
+        match self.front_client() {
+            Some(idx) => self.in_client_view(idx, f),
+            None => f(self),
+        }
+    }
+
+    /// Runs `f` on the main document, or on `client`'s if it still plays.
+    pub(crate) fn in_view_of(&mut self, client: Option<u64>, f: impl FnOnce(&mut Self)) {
+        let Some(id) = client else { return f(self) };
+        let idx = self.game.play.as_ref().and_then(|s| s.client_windows.iter().position(|w| w.client_id == id));
+        if let Some(idx) = idx {
+            self.in_client_view(idx, f);
+        }
+    }
+
+    /// Material is Roblox's picker plugin; it works on the edit DataModel
+    /// only, so during Play the built-in one stands in.
+    pub(crate) fn roblox_material_picker(&self) -> bool {
+        self.edit_tools.is_none()
+            && self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::MaterialPicker)
+    }
+
+    pub(crate) fn native_material_picker(&self) -> bool {
+        self.native_tool_loaded(crate::plugin_host::builtin_suite::MATERIAL_PICKER_ID)
+            || (self.edit_tools.is_some()
+                && self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::MaterialPicker))
+    }
+
     /// The document Explorer and Properties show.
     pub(crate) fn inspected_doc(&self) -> &Document {
         self.inspected_client_window()
@@ -197,8 +344,12 @@ impl Editor {
     }
 
     /// Runs `f` with Client window `idx`'s document, selection, scene, camera
-    /// and drags in place of the main view's.
+    /// and drags in place of the main view's. Within such a call it runs `f`
+    /// on the view already there.
     pub(crate) fn in_client_view(&mut self, idx: usize, f: impl FnOnce(&mut Self)) {
+        if self.in_client.is_some() {
+            return f(self);
+        }
         let Some(id) = self.game.play.as_ref().and_then(|s| s.client_windows.get(idx)).map(|w| w.client_id) else {
             return;
         };
@@ -206,7 +357,9 @@ impl Editor {
         let mut view = at.map(|at| self.client_tools.swap_remove(at).1).unwrap_or_default();
         self.game.swap_client_window_view(idx);
         view.swap(self);
+        self.in_client = Some(id);
         f(self);
+        self.in_client = None;
         view.swap(self);
         let back = self.game.swap_client_window_view(idx);
         debug_assert!(back, "a Client window closed while it was worked on");
@@ -293,6 +446,15 @@ impl Editor {
                         self.begin_body_drag(rect, p, ctrl || shift);
                     }
                 }
+            }
+        }
+        // A window of its own has its own keys, which the editor's shortcuts
+        // do not see (app.rs `shortcuts`).
+        if usable && ctx.viewport_id() != egui::ViewportId::ROOT && self.game.gui.focus.is_none() && !running(self) {
+            let bindings = self.ui.shortcuts.non_global_bindings().to_vec();
+            let delete = ctx.input_mut(|i| bindings.iter().any(|(k, a)| *a == "delete" && i.consume_shortcut(k)));
+            if delete {
+                self.run_action("delete");
             }
         }
         let held_handle = self.drag.is_some();
@@ -384,12 +546,21 @@ mod tests {
         app: Box<RustudioApp>,
         ctx: egui::Context,
         time: f64,
+        /// What the views look at.
+        look: Vec3,
+        /// The Client windows are windows of their own.
+        popped: bool,
     }
 
     impl Test {
         /// `clients` players in Client windows, an anchored part "Target" in
         /// every DataModel, and no scripts of Roblox's own.
         fn playing(clients: usize) -> Self {
+            Self::playing_with(clients, |_| {})
+        }
+
+        /// `playing`, with the place changed by `setup` first.
+        fn playing_with(clients: usize, setup: impl FnOnce(&mut Editor)) -> Self {
             let ctx = egui::Context::default();
             rustudio_engine::ti::install(&ctx);
             let mut app = Box::new(RustudioApp::new_in(&ctx, None, None, None, Harness::test_empty(), false));
@@ -417,8 +588,9 @@ mod tests {
                         rustudio_core::math::Xform { pos: TARGET, rot: glam::Mat3::IDENTITY }.to_cframe(),
                     ),
             );
+            setup(ed);
             ed.start_play_multi(clients);
-            let mut test = Self { app, ctx, time: 0.0 };
+            let mut test = Self { app, ctx, time: 0.0, look: TARGET, popped: false };
             let joined = "assert(game.Players.LocalPlayer.PlayerGui and workspace.Target)";
             let ready = (0..600).any(|_| {
                 test.tick(1);
@@ -452,7 +624,8 @@ mod tests {
         fn view(&mut self, client: Option<usize>, events: Vec<Event>) -> egui::FullOutput {
             self.time += 1.0 / 60.0;
             let ed = &mut self.app.ed;
-            ed.game.cam.pos = TARGET + Vec3::Z * 30.0;
+            let popped = self.popped && client.is_some();
+            ed.game.cam.pos = self.look + Vec3::Z * 30.0;
             let cam = ed.game.cam.clone();
             let s = ed.game.play.as_mut().expect("playing");
             s.focused_client = client;
@@ -461,7 +634,7 @@ mod tests {
                 w.cam = cam.clone();
             }
             ed.game.frame_no += 1;
-            let raw = egui::RawInput {
+            let mut raw = egui::RawInput {
                 screen_rect: Some(VIEW),
                 time: Some(self.time),
                 predicted_dt: 1.0 / 60.0,
@@ -469,9 +642,20 @@ mod tests {
                 events,
                 ..Default::default()
             };
+            if popped {
+                raw.viewport_id = egui::ViewportId::from_hash_of("client window");
+                raw.viewports.insert(raw.viewport_id, Default::default());
+            }
             let ctx = self.ctx.clone();
             let mut out = ctx.run_ui(raw, |ui| {
                 ed.sync_play_tools();
+                if popped {
+                    let id = ed.game.play.as_ref().unwrap().client_windows[client.unwrap()].client_id;
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ui, |ui| crate::app::draw_popped_client(ed, ui, id));
+                    return;
+                }
                 ed.game.pre_capture_focused_client_input(&ctx);
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| match client {
                     Some(idx) => ed.client_view_ui(ui, idx, true, true),
@@ -509,6 +693,57 @@ mod tests {
         fn target(&self, client: Option<usize>) -> Option<Ref> {
             let doc = self.doc(client);
             doc.find_named(doc.workspace()?, "Target")
+        }
+
+        /// Makes that view the one in front.
+        fn front(&mut self, client: Option<usize>) {
+            let s = self.app.ed.game.play.as_mut().expect("playing");
+            s.focused_client = client;
+            s.inspected_client = client;
+        }
+
+        fn select(&mut self, client: Option<usize>, refs: Vec<Ref>) {
+            let game = &mut self.app.ed.game;
+            match client {
+                Some(idx) => game.play.as_mut().unwrap().client_windows[idx].doc.selection = refs,
+                None => game.doc.selection = refs,
+            }
+        }
+
+        /// A menu or ribbon action, then what it does reaches the game.
+        fn act(&mut self, a: &str) {
+            let ctx = self.ctx.clone();
+            self.app.ed.ui_action(&ctx, a);
+            self.tick(3);
+        }
+
+        /// `code` holds in that DataModel.
+        fn check(&mut self, client: Option<usize>, code: &str) {
+            let code = format!("assert({code}, 'not so')");
+            let err = match client {
+                Some(idx) => self.ed().game.run_luau_client(idx, &code),
+                None => self.ed().game.run_luau(Side::Server, &code),
+            };
+            assert_eq!(err, None, "client {client:?}: {code}");
+        }
+
+        fn server(&mut self, code: &str) {
+            assert_eq!(self.ed().game.run_luau(Side::Server, code), None, "{code}");
+        }
+
+        fn outlined(&mut self, client: Option<usize>) -> Vec<Ref> {
+            let painter = self.ctx.clone().debug_painter();
+            let mut parts = Vec::new();
+            let mut outline = |ed: &mut Editor| {
+                if let Some((refs, ..)) = ed.draw_selection_outline(&painter, VIEW, Some(1.0)) {
+                    parts = refs.to_vec();
+                }
+            };
+            match client {
+                Some(idx) => self.app.ed.in_client_view(idx, outline),
+                None => outline(&mut self.app.ed),
+            }
+            parts
         }
 
         /// Target.Position.X as that DataModel's own scripts see it.
@@ -646,20 +881,9 @@ mod tests {
         assert!(t.view(Some(0), Vec::new()).shapes.len() > bare, "an outline is drawn");
         assert_eq!(t.view(Some(1), Vec::new()).shapes.len(), bare, "not on the other client");
 
-        let ctx = t.ctx.clone();
-        let painter = ctx.debug_painter();
-        let outlined = |t: &mut Test, idx: usize| {
-            let mut parts = Vec::new();
-            t.ed().in_client_view(idx, |ed| {
-                if let Some((refs, ..)) = ed.draw_selection_outline(&painter, VIEW, Some(1.0)) {
-                    parts = refs.to_vec();
-                }
-            });
-            parts
-        };
-        assert_eq!(outlined(&mut t, 0), [part]);
-        assert!(outlined(&mut t, 1).is_empty());
-        assert!(t.ed().draw_selection_outline(&painter, VIEW, Some(1.0)).is_none(), "nor on the Server");
+        assert_eq!(t.outlined(Some(0)), [part]);
+        assert!(t.outlined(Some(1)).is_empty());
+        assert!(t.outlined(None).is_empty(), "nor on the Server");
 
         // Destroyed on the server while a drag of it runs on the client.
         t.ed().tool = Tool::Move;
@@ -674,9 +898,297 @@ mod tests {
         t.view(Some(0), vec![Event::PointerMoved(from + vec2(30.0, 0.0))]);
         assert!(t.doc(Some(0)).selection.is_empty());
         assert!(t.app.ed.client_tools.iter().all(|(_, v)| !v.dragging()));
-        assert!(outlined(&mut t, 0).is_empty());
+        assert!(t.outlined(Some(0)).is_empty());
         t.view(Some(0), vec![button(from, PointerButton::Primary, false)]);
         t.ed().stop_play();
+    }
+
+    #[test]
+    fn actions_work_on_the_view_in_front_only() {
+        let mut t = Test::playing(1);
+        let (server, client) = (t.target(None).unwrap(), t.target(Some(0)).unwrap());
+        t.select(None, vec![server]);
+        t.select(Some(0), vec![client]);
+        t.view(Some(0), Vec::new());
+
+        t.front(Some(0));
+        assert_eq!(t.ed().action_state("anchor"), (true, Some(true)));
+        t.act("anchor");
+        t.check(Some(0), "not workspace.Target.Anchored");
+        t.check(None, "workspace.Target.Anchored");
+        assert_eq!(t.ed().action_state("anchor"), (true, Some(false)), "the client's");
+        t.front(None);
+        assert_eq!(t.ed().action_state("anchor"), (true, Some(true)), "the server's");
+        assert!(!t.ed().action_state("undo").0, "the client's change is not the server's to undo");
+        t.act("undo");
+        t.check(Some(0), "not workspace.Target.Anchored");
+        t.front(Some(0));
+        t.act("undo");
+        t.check(Some(0), "workspace.Target.Anchored");
+
+        t.act("lock");
+        t.act("group");
+        t.check(Some(0), "workspace.Model.Target.Locked");
+        t.check(None, "workspace.Target.Parent == workspace and not workspace.Target.Locked");
+        t.act("ungroup");
+        t.check(Some(0), "workspace.Target.Parent == workspace");
+        let part = t.target(Some(0)).unwrap();
+        t.select(Some(0), vec![part]);
+        t.act("class:Fire");
+        t.check(Some(0), "workspace.Target:FindFirstChildOfClass('Fire')");
+        t.check(None, "#workspace.Target:GetChildren() == 0");
+
+        // Deleted and brought back on the client.
+        let client = t.target(Some(0)).unwrap();
+        t.select(Some(0), vec![client]);
+        t.act("duplicate");
+        t.check(Some(0), "#workspace:QueryDescendants('#Target') == 2");
+        t.act("delete");
+        t.check(Some(0), "#workspace:QueryDescendants('#Target') == 1");
+        t.act("undo");
+        t.check(Some(0), "#workspace:QueryDescendants('#Target') == 2");
+        t.check(None, "#workspace:QueryDescendants('#Target') == 1");
+
+        // The server's reach the client by replication, and only its own undo
+        // takes them back.
+        t.front(None);
+        t.act("lock");
+        t.check(None, "workspace.Target.Locked");
+        t.front(Some(0));
+        t.act("undo");
+        t.check(None, "workspace.Target.Locked");
+        t.front(None);
+        t.act("undo");
+        t.check(None, "not workspace.Target.Locked");
+
+        // What a client cannot do is off there.
+        for a in ["script", "import_model", "import_3d", "character", "focus", "union", "weld"] {
+            t.front(Some(0));
+            assert!(!t.ed().action_state(a).0, "{a}");
+        }
+        t.front(None);
+        assert!(t.ed().action_state("script").0);
+        t.ed().stop_play();
+    }
+
+    #[test]
+    fn the_delete_key_is_the_games_unless_a_tool_is_picked() {
+        let mut t = Test::playing(1);
+        let (server, client) = (t.target(None).unwrap(), t.target(Some(0)).unwrap());
+        t.select(None, vec![server]);
+        t.select(Some(0), vec![client]);
+        t.front(Some(0));
+        let key = |t: &mut Test| {
+            let ctx = t.ctx.clone();
+            let event = Event::Key {
+                key: egui::Key::Delete,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            ctx.begin_pass(egui::RawInput { events: vec![event], focused: true, ..Default::default() });
+            t.ed().sync_play_tools();
+            t.ed().shortcuts(&ctx);
+            ctx.end_pass().textures_delta.clear();
+            t.tick(3);
+        };
+        key(&mut t);
+        t.check(Some(0), "workspace:FindFirstChild('Target')");
+        t.ed().tool = Tool::Select;
+        key(&mut t);
+        t.check(Some(0), "not workspace:FindFirstChild('Target')");
+        t.check(None, "workspace:FindFirstChild('Target')");
+        t.ed().stop_play();
+    }
+
+    #[test]
+    fn a_selected_character_part_goes_with_the_character_that_respawned() {
+        let mut t = Test::playing(1);
+        t.server("game.Players:GetPlayers()[1]:LoadCharacter()");
+        t.tick(30);
+        let head = |t: &Test| {
+            let doc = t.doc(Some(0));
+            let model = doc.find_named(doc.workspace()?, "Player1")?;
+            doc.find_named(model, "Head")
+        };
+        let place = |t: &mut Test, r: Ref| {
+            let Some(Variant::CFrame(cf)) = t.doc(Some(0)).prop(r, "CFrame") else { panic!("Head.CFrame") };
+            t.look = rustudio_core::math::v3(cf.position);
+        };
+        let old = head(&t).expect("the character's Head");
+        t.select(Some(0), vec![old]);
+        t.ed().tool = Tool::Move;
+        place(&mut t, old);
+        t.view(Some(0), Vec::new());
+        assert_eq!(t.outlined(Some(0)), [old]);
+        let (from, _) = t.x_arrow(Some(0));
+        t.view(Some(0), vec![Event::PointerMoved(from)]);
+        t.view(Some(0), vec![button(from, PointerButton::Primary, true)]);
+        t.view(Some(0), vec![Event::PointerMoved(from + vec2(15.0, 0.0))]);
+        assert!(t.app.ed.client_tools.iter().any(|(_, v)| v.drag.is_some()));
+
+        t.server("game.Players:GetPlayers()[1]:LoadCharacter()");
+        t.tick(30);
+        let new = head(&t).expect("the new character's Head");
+        assert_ne!(new, old);
+        t.view(Some(0), vec![Event::PointerMoved(from + vec2(30.0, 0.0))]);
+        assert!(t.doc(Some(0)).selection.is_empty());
+        assert!(t.outlined(Some(0)).is_empty());
+        assert!(t.app.ed.client_tools.iter().all(|(_, v)| !v.dragging()));
+        t.view(Some(0), vec![button(from, PointerButton::Primary, false)]);
+        t.tick(2);
+
+        place(&mut t, new);
+        t.click(Some(0), VIEW.center());
+        let picked = t.doc(Some(0)).selection.clone();
+        assert_eq!(picked, [t.doc(Some(0)).dom.get_by_ref(new).unwrap().parent()], "the new character");
+        assert!(t.outlined(Some(0)).contains(&new));
+        t.ed().stop_play();
+    }
+
+    #[test]
+    fn a_selected_part_that_streams_out_is_deselected_and_can_be_picked_again() {
+        let mut t = Test::playing_with(1, |ed| {
+            let ws = ed.game.doc.workspace().unwrap();
+            for (name, value) in [
+                ("StreamingEnabled", Variant::Bool(true)),
+                ("StreamingMinRadius", Variant::Int32(64)),
+                ("StreamingTargetRadius", Variant::Int32(128)),
+                ("StreamOutBehavior", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(2))),
+            ] {
+                ed.game.doc.set_prop_live(ws, name.into(), value);
+            }
+        });
+        t.server(
+            "local f = Instance.new('Part') f.Name = 'Focus' f.Anchored = true f.Position = Vector3.new(0, 40, 0) \
+             f.Parent = workspace game.Players:GetPlayers()[1].ReplicationFocus = f",
+        );
+        t.tick(60);
+        t.ed().tool = Tool::Move;
+        t.click(Some(0), VIEW.center());
+        let part = t.target(Some(0)).expect("streamed in");
+        assert_eq!(t.outlined(Some(0)), [part]);
+
+        t.server("workspace.Focus.Position = Vector3.new(4096, 40, 0)");
+        t.tick(400);
+        assert_eq!(t.target(Some(0)), None, "streamed out");
+        t.view(Some(0), Vec::new());
+        assert!(t.doc(Some(0)).selection.is_empty());
+        assert!(t.outlined(Some(0)).is_empty());
+        t.click(Some(0), VIEW.center());
+        assert!(t.doc(Some(0)).selection.is_empty(), "nothing is there to pick");
+
+        t.server("workspace.Focus.Position = Vector3.new(0, 40, 0)");
+        t.tick(120);
+        let part = t.target(Some(0)).expect("streamed back in");
+        assert!(t.doc(Some(0)).selection.is_empty());
+        t.click(Some(0), VIEW.center());
+        assert_eq!(t.outlined(Some(0)), [part]);
+        t.ed().stop_play();
+    }
+
+    #[test]
+    fn a_client_in_a_window_of_its_own_has_the_tools_too() {
+        let mut t = Test::playing(2);
+        t.popped = true;
+        t.click(Some(1), VIEW.center());
+        let w = &t.app.ed.game.play.as_ref().unwrap().client_windows[1];
+        assert!(!w.on_root_window && !w.pending_input.ray_clicks.is_empty(), "the game's click");
+        t.tick(1);
+
+        t.ed().tool = Tool::Move;
+        t.click(Some(1), VIEW.center());
+        let part = t.target(Some(1)).unwrap();
+        assert_eq!(t.doc(Some(1)).selection, [part]);
+        assert_eq!(t.outlined(Some(1)), [part]);
+        let w = &t.app.ed.game.play.as_ref().unwrap().client_windows[1];
+        assert!(w.pending_input.ray_clicks.is_empty() && w.pending_input.buttons.is_empty(), "the tool's click");
+        let (from, to) = t.x_arrow(Some(1));
+        t.drag(Some(1), from, to);
+        t.script_x_is_moved(Some(1), true);
+        t.script_x_is_moved(Some(0), false);
+        t.script_x_is_moved(None, false);
+
+        let delete = Event::Key {
+            key: egui::Key::Delete,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        t.view(Some(1), vec![delete]);
+        t.tick(3);
+        t.check(Some(1), "not workspace:FindFirstChild('Target')");
+        t.check(Some(0), "workspace:FindFirstChild('Target')");
+        t.ed().stop_play();
+    }
+
+    #[test]
+    fn plugins_in_play_hear_the_selection_and_the_tool_of_their_datamodel() {
+        crate::plugin_host::tests::temp_data();
+        let source = r#"
+            local Run, Selection = game:GetService("RunService"), game:GetService("Selection")
+            if Run:IsEdit() then return end
+            local side = if Run:IsServer() then "server" else "client"
+            plugin.Deactivation:Connect(function() print(side, "deactivated") end)
+            Selection.SelectionChanged:Connect(function()
+                local picked = Selection:Get()
+                print(side, "selected", #picked, plugin:GetSelectedRibbonTool().Name)
+                if #picked == 2 then
+                    plugin:SelectRibbonTool(Enum.RibbonTool.Rotate, UDim2.new())
+                end
+            end)
+            plugin:Activate(false)
+        "#;
+        let mut t = Test::playing_with(1, |ed| {
+            let mut dom = rbx_dom_weak::WeakDom::new(InstanceBuilder::new("DataModel"));
+            let root = dom.root_ref();
+            dom.insert(root, InstanceBuilder::new("Script").with_property("Source", source.to_string()));
+            ed.plugins
+                .load(crate::plugin_host::PluginSource::Tree {
+                    name: "user_tools.rbxmx".into(),
+                    asset_id: None,
+                    dom: std::sync::Arc::new(dom),
+                })
+                .unwrap();
+            ed.plugins.tick(&mut ed.game.doc, 1.0 / 60.0, true, false);
+        });
+        let heard = |t: &Test, line: &str| t.app.ed.game.log.iter().filter(|l| l.text.contains(line)).count();
+        // Selects `refs` afresh until `done`: the ribbon tool plugins read is
+        // one for the process, and tests running beside this one set it too.
+        let picks = |t: &mut Test, client: Option<usize>, refs: Vec<Ref>, done: &dyn Fn(&Test) -> bool| {
+            (0..30).any(|_| {
+                t.select(client, Vec::new());
+                t.tick(1);
+                t.ed().edit_tools.as_mut().unwrap().reported = None;
+                t.view(client, Vec::new());
+                t.select(client, refs.clone());
+                t.tick(1);
+                t.view(client, Vec::new());
+                done(t)
+            })
+        };
+        let (server, client) = (t.target(None).unwrap(), t.target(Some(0)).unwrap());
+
+        assert!(picks(&mut t, Some(0), vec![client], &|t| heard(t, "client selected 1 None") > 0));
+        assert_eq!(heard(&t, "server selected"), 0);
+
+        t.ed().tool = Tool::Move;
+        t.view(Some(0), Vec::new());
+        t.tick(3);
+        assert_eq!(heard(&t, "server deactivated"), 1);
+        assert_eq!(heard(&t, "client deactivated"), 1);
+        let client_heard = heard(&t, "client selected 1");
+        assert!(picks(&mut t, None, vec![server], &|t| heard(t, "server selected 1 Move") > 0));
+        assert_eq!(heard(&t, "client selected 1"), client_heard);
+
+        // The client's copy picks a ribbon tool itself.
+        let workspace = t.doc(Some(0)).workspace().unwrap();
+        assert!(picks(&mut t, Some(0), vec![client, workspace], &|t| t.app.ed.tool == Tool::Rotate));
+        t.ed().tool = Tool::None;
+        t.ed().stop_play();
+        assert_ne!(t.app.ed.tool, Tool::Rotate, "Edit's tool is back");
     }
 
     #[test]

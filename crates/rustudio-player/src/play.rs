@@ -2428,6 +2428,11 @@ impl Game {
         let Some(showing) = self.play.as_ref().map(|s| s.showing) else {
             return;
         };
+        if self.play.as_ref().is_some_and(|s| s.sent_selection != self.doc.selection) {
+            let selection = self.doc.selection.clone();
+            self.with_play_side(showing, |rt, _, _| apply_doc_edits(rt, vec![EditorEdit::Select(selection)]));
+            self.note_shown_selection();
+        }
         let marks = self.doc.marks_for(rustudio_core::doc::Reader::RenderSnapshot);
         let rustudio_core::doc::Marks::Some(marks) = marks else {
             return;
@@ -2477,6 +2482,14 @@ impl Game {
             rt.dispatch();
         });
         self.shown_front();
+    }
+
+    /// The shown DataModel knows its selection (a plugin in it may just have
+    /// changed it itself).
+    fn note_shown_selection(&mut self) {
+        if let Some(s) = self.play.as_mut().filter(|s| s.sent_selection != self.doc.selection) {
+            s.sent_selection.clone_from(&self.doc.selection);
+        }
     }
 
     /// Applies Client windows' edits (`(client_id, edits)`) to those clients.
@@ -8168,6 +8181,7 @@ impl Game {
             self.update_close_state();
             if self.play.is_some() {
                 let _ = self.doc.marks_for(rustudio_core::doc::Reader::RenderSnapshot);
+                self.note_shown_selection();
                 self.sync_direct_client_windows();
             }
         }

@@ -74,6 +74,8 @@ impl RunType {
 /// The Insert Object popup (Explorer row "+", Window > Insert Object).
 pub struct InsertPopup {
     pub parent: rbx_dom_weak::types::Ref,
+    /// The Play client `parent` is an instance of (None: the main document).
+    pub client: Option<u64>,
     pub at: egui::Pos2,
     pub query: String,
     pub opened_frame: u64,

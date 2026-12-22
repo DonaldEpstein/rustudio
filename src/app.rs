@@ -273,6 +273,9 @@ pub struct Editor {
     pub(crate) edit_tools: Option<crate::play_tools::EditTools>,
     /// Each Play Client window's drag, hover and selection box, by client id.
     pub(crate) client_tools: Vec<(u64, crate::play_tools::ToolView)>,
+    /// The client whose view is in place of the main one right now
+    /// (`Editor::in_client_view`).
+    pub(crate) in_client: Option<u64>,
     /// Native interactive Weld placement mode (matching Roblox Studio's
     /// `ConstraintTool.rbxm`): `None` = inactive, `Some(None)` = waiting for
     /// `Part0`, `Some(Some(part0))` = waiting for `Part1`.
@@ -873,6 +876,7 @@ impl RustudioApp {
             lock_return_dragger: None,
             edit_tools: None,
             client_tools: Vec::new(),
+            in_client: None,
             weld_place: None,
             collisions: mech::COLLISIONS_ON_BY_DEFAULT,
             join_surfaces: mech::JOIN_SURFACES_ON_BY_DEFAULT,
@@ -3483,35 +3487,13 @@ impl Editor {
     /// The selection info, brought up to date with the document, the scene
     /// and the selection first.
     fn selection_info_mut(&self) -> std::cell::RefMut<'_, SelectionInfo> {
-        let doc = &self.game.doc;
-        let scene = (doc.id, self.game.scene.doc_id, self.game.scene.parts.len());
-        let journal = doc.journal_end();
-        let mut info = self.selection_info.borrow_mut();
-        let same_parts = info.scene == Some(scene) && info.selection == doc.selection;
-        if !same_parts || (info.journal != journal && !self.only_camera_motion_since(info.journal)) {
-            *info = SelectionInfo {
-                scene: Some(scene),
-                selection: doc.selection.clone(),
-                parts: std::rc::Rc::new(self.walk_selected_parts()),
-                ..Default::default()
-            };
-        }
-        info.journal = journal;
-        info
+        SelectionInfo::current(&self.selection_info, &self.game.doc, &self.game.scene)
     }
 
     /// View-only edits leave selection membership, ribbon values and outline
     /// geometry intact. An expired journal falls back to re-reading the scene.
     pub(crate) fn only_camera_motion_since(&self, journal: u64) -> bool {
-        let doc = &self.game.doc;
-        doc.marks_since(journal).is_some_and(|marks| {
-            marks.iter().all(|mark| match mark {
-                doc::Mark::Prop(r, name) if matches!(name.as_str(), "CFrame" | "Focus" | "FieldOfView") => {
-                    doc.dom.get_by_ref(*r).is_some_and(|camera| camera.class == "Camera")
-                }
-                _ => false,
-            })
-        })
+        only_camera_motion(&self.game.doc, journal)
     }
 
     /// The selected parts (selected_parts) without copying them: the menu,
@@ -3545,17 +3527,6 @@ impl Editor {
         self.selection_set_shared().contains(&r)
     }
 
-    /// Whether every selected part has `prop` true (Lock / Anchor's checks).
-    pub(crate) fn selected_parts_all(&self, prop: &'static str) -> bool {
-        let mut info = self.selection_info_mut();
-        if let Some(&(_, v)) = info.all_true.iter().find(|(p, _)| *p == prop) {
-            return v;
-        }
-        let v = info.parts.iter().all(|r| matches!(self.game.doc.prop(*r, prop), Some(rbx_dom_weak::types::Variant::Bool(true))));
-        info.all_true.push((prop, v));
-        v
-    }
-
     /// The selection's material when every selected part shares one.
     pub(crate) fn selected_parts_material(&self) -> Option<u32> {
         let mut info = self.selection_info_mut();
@@ -3580,41 +3551,6 @@ impl Editor {
 
     pub fn selected_parts(&self) -> Vec<Ref> {
         (*self.selected_parts_shared()).clone()
-    }
-
-    fn walk_selected_parts(&self) -> Vec<Ref> {
-        let sel = &self.game.doc.selection;
-        if sel.is_empty() {
-            return Vec::new();
-        }
-        if sel.len() == 1 {
-            let r = sel[0];
-            let Some(inst) = self.game.doc.dom.get_by_ref(r) else {
-                return Vec::new();
-            };
-            if inst.children().is_empty() {
-                return if self.game.scene.get(r).is_some() { vec![r] } else { Vec::new() };
-            }
-        }
-        let mut out = Vec::with_capacity(sel.len());
-        let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(sel.len(), Default::default());
-        for &r in sel {
-            let Some(inst) = self.game.doc.dom.get_by_ref(r) else {
-                continue;
-            };
-            if self.game.scene.get(r).is_some() && seen.insert(r) {
-                out.push(r);
-            }
-            if !inst.children().is_empty() {
-                for d in self.game.doc.dom.descendants_of(r) {
-                    let dr = d.referent();
-                    if dr != r && self.game.scene.get(dr).is_some() && seen.insert(dr) {
-                        out.push(dr);
-                    }
-                }
-            }
-        }
-        out
     }
 
     /// Bounding box (min, max) of the selected parts and Attachments (an
@@ -3690,7 +3626,7 @@ impl Editor {
 
 impl Editor {
     /// Returns true when the clip needs first refusal on the default grid key.
-    fn shortcuts(&mut self, ctx: &egui::Context) -> bool {
+    pub(crate) fn shortcuts(&mut self, ctx: &egui::Context) -> bool {
         // Don't fire editor/play shortcuts while the Customize Shortcuts dialog is open.
         if self.plugin_bar.shortcuts.open {
             crate::anim_editor::shortcuts::block(ctx);
@@ -3788,17 +3724,25 @@ impl Editor {
         for a in std::mem::take(&mut self.harness.ui_due) {
             self.ui_action(ctx, &a);
         }
-        // When an in-app multi-client window owns keyboard focus, keep all
-        // non-global shortcuts (1/2/3/4 tools, F focus, Del, etc.) for that
-        // Client rather than firing Studio editor shortcuts on the Server.
-        if self.game.is_multi_window() && self.game.focused_play_client().is_some() {
+        // When an in-app multi-client window owns keyboard focus, its keys are
+        // the game's (1/2/3/4, F, …). Delete and Rename act on what is selected
+        // there while a tool is picked or the Explorer was used last.
+        let client = self.game.focused_play_client().filter(|_| self.game.is_multi_window());
+        let client_keys = client.is_some();
+        let typing = client
+            .and_then(|idx| self.game.play.as_ref()?.client_windows.get(idx))
+            .is_some_and(|w| w.gui.focus.is_some());
+        if client_keys && (typing || !(self.game.studio_tool || self.explorer.focused)) {
             crate::anim_editor::shortcuts::block(ctx);
             return false;
         }
 
         // Unified built-in shortcut pass (menus + viewport/editor/tools), ordered
         // most-modifiers-first so custom multi-modifier bindings always win.
-        let non_global = self.ui.shortcuts.non_global_bindings().to_vec();
+        let mut non_global = self.ui.shortcuts.non_global_bindings().to_vec();
+        if client_keys {
+            non_global.retain(|(_, a)| matches!(*a, "delete" | "rename"));
+        }
         let os_copy = self.ui.shortcuts.uses_os_clipboard_event("copy");
         let os_cut = self.ui.shortcuts.uses_os_clipboard_event("cut");
         let os_paste = self.ui.shortcuts.uses_os_clipboard_event("paste");
@@ -3820,6 +3764,7 @@ impl Editor {
         let viewport_busy = self.drag.is_some()
             || self.pinch_scale.is_some()
             || self.part_drag.is_some()
+            || self.client_tools.iter().any(|(_, v)| v.dragging())
             || ctx.input(|i| i.pointer.secondary_down() || i.pointer.middle_down());
         if viewport_busy || block_delete || self.ui.viewport_menu_pos.is_some() {
             crate::anim_editor::shortcuts::block(ctx);
@@ -3928,7 +3873,7 @@ impl Editor {
         }
 
         // Dispatch shortcuts registered by active programmable addons.
-        if !viewport_busy {
+        if !viewport_busy && !client_keys {
             let addon_cmds = self.ui.addon_host.commands();
             if !addon_cmds.is_empty() {
                 let addon_bindings = self.ui.shortcuts.addon_command_bindings(&addon_cmds);
@@ -4021,7 +3966,19 @@ impl Editor {
         }
     }
 
+    /// Runs an editor action; one about the selection runs on the DataModel in
+    /// front (src/play_tools.rs).
     pub fn run_action(&mut self, a: &str) {
+        if !crate::play_tools::acts_on_selection(a) {
+            return self.run_action_here(a);
+        }
+        if !self.act_view().supports(a) {
+            return self.warn("Not available for a client's instances");
+        }
+        self.in_front_view(|ed| ed.run_action_here(a));
+    }
+
+    fn run_action_here(&mut self, a: &str) {
         // A Terrain Editor Region tool has Copy, Cut, Paste, Duplicate and Delete.
         if self.native_tool_loaded(crate::plugin_host::builtin_suite::TERRAIN_EDITOR_ID)
             && self.terrain_ed.tool.is_some_and(crate::terrain_editor::Tool::is_region)
@@ -4607,6 +4564,13 @@ impl Editor {
             }
         }
     }
+}
+
+/// Draws a client's tab as in a panel window of its own.
+#[cfg(test)]
+pub(crate) fn draw_popped_client(ed: &mut Editor, ui: &mut egui::Ui, client_id: u64) {
+    let mut viewer = Viewer { ed, window: Some("client"), single_leaf: true, windows: &[] };
+    viewer.ui(ui, &mut Tab::PlayClient(client_id));
 }
 
 struct Viewer<'a> {
@@ -7378,8 +7342,10 @@ impl RustudioApp {
         ed.finish_grid_shortcut(&ctx, deferred_grid);
         ed.draw_edit_fly_pad(&ctx);
         ed.ui.space.settings_ui(&ctx);
-        ed.number_sequence_editor_ui(&ctx);
-        ed.color_sequence_editor_ui(&ctx);
+        ed.in_inspected_view(|ed| {
+            ed.number_sequence_editor_ui(&ctx);
+            ed.color_sequence_editor_ui(&ctx);
+        });
         ed.insert_popup_ui(&ctx);
         ed.script_global_find_ui(&ctx);
         ed.about_ui(&ctx);
@@ -8225,6 +8191,94 @@ pub struct SelectionInfo {
     material: Option<Option<u32>>,
     /// Cached world AABB of the selection while not playing.
     bounds: Option<Option<(Vec3, Vec3)>>,
+}
+
+impl SelectionInfo {
+    /// `cell` brought up to date with the document, its scene and its
+    /// selection first.
+    pub(crate) fn current<'a>(
+        cell: &'a std::cell::RefCell<Self>,
+        doc: &Document,
+        scene: &rustudio_render::scene::Scene,
+    ) -> std::cell::RefMut<'a, Self> {
+        let key = (doc.id, scene.doc_id, scene.parts.len());
+        let journal = doc.journal_end();
+        let mut info = cell.borrow_mut();
+        let same_parts = info.scene == Some(key) && info.selection == doc.selection;
+        if !same_parts || (info.journal != journal && !only_camera_motion(doc, info.journal)) {
+            *info = Self {
+                scene: Some(key),
+                selection: doc.selection.clone(),
+                parts: std::rc::Rc::new(walk_selected_parts(doc, scene)),
+                ..Default::default()
+            };
+        }
+        info.journal = journal;
+        info
+    }
+
+    pub(crate) fn parts(&self) -> std::rc::Rc<Vec<Ref>> {
+        self.parts.clone()
+    }
+
+    /// Whether every selected part has `prop` true (Lock / Anchor's checks).
+    pub(crate) fn all(&mut self, doc: &Document, prop: &'static str) -> bool {
+        if let Some(&(_, v)) = self.all_true.iter().find(|(p, _)| *p == prop) {
+            return v;
+        }
+        let v = self
+            .parts
+            .iter()
+            .all(|r| matches!(doc.prop(*r, prop), Some(rbx_dom_weak::types::Variant::Bool(true))));
+        self.all_true.push((prop, v));
+        v
+    }
+}
+
+fn only_camera_motion(doc: &Document, journal: u64) -> bool {
+    doc.marks_since(journal).is_some_and(|marks| {
+        marks.iter().all(|mark| match mark {
+            doc::Mark::Prop(r, name) if matches!(name.as_str(), "CFrame" | "Focus" | "FieldOfView") => {
+                doc.dom.get_by_ref(*r).is_some_and(|camera| camera.class == "Camera")
+            }
+            _ => false,
+        })
+    })
+}
+
+fn walk_selected_parts(doc: &Document, scene: &rustudio_render::scene::Scene) -> Vec<Ref> {
+    let sel = &doc.selection;
+    if sel.is_empty() {
+        return Vec::new();
+    }
+    if sel.len() == 1 {
+        let r = sel[0];
+        let Some(inst) = doc.dom.get_by_ref(r) else {
+            return Vec::new();
+        };
+        if inst.children().is_empty() {
+            return if scene.get(r).is_some() { vec![r] } else { Vec::new() };
+        }
+    }
+    let mut out = Vec::with_capacity(sel.len());
+    let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(sel.len(), Default::default());
+    for &r in sel {
+        let Some(inst) = doc.dom.get_by_ref(r) else {
+            continue;
+        };
+        if scene.get(r).is_some() && seen.insert(r) {
+            out.push(r);
+        }
+        if !inst.children().is_empty() {
+            for d in doc.dom.descendants_of(r) {
+                let dr = d.referent();
+                if dr != r && scene.get(dr).is_some() && seen.insert(dr) {
+                    out.push(dr);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Studio's Insert Object / UI-tab default properties for GUI classes and UI
