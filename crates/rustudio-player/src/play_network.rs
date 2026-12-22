@@ -1052,6 +1052,12 @@ impl Network {
                         return Err("Unable to start Play server".into());
                     }
                 }
+                if listener.take_wrong_version() {
+                    game.warn(
+                        "A player could not join: their Rustudio is a different version from this one. \
+                         Use the same version on both computers.",
+                    );
+                }
                 // Slot numbers shift on disconnect. Resolve by session ID,
                 // never by a user ID or player supplied by a client.
                 if let Some(link) = listener.accept() {

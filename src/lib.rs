@@ -1351,7 +1351,7 @@ pub fn run() -> eframe::Result<()> {
         // What it leaves out: other modes, the editor's UI, plugins and addons.
         const CLASHES: &[&str] = &[
             "--self-test", "--ui-shots", "--bench", "--profile-capture", "--demo", "--play-multi", "--clients",
-            "--team-create", "--open-roblox", "--roblox-picker", "--device", "--overlays", "--plugin",
+            "--team-create", "--open-roblox", "--roblox-picker", "--device", "--action", "--overlays", "--plugin",
             "--installed-plugin", "--plugins-dir", "--addon", "--with-addons",
         ];
         if let Some(flag) = argv.iter().find(|a| CLASHES.contains(&a.as_str())) {

@@ -823,6 +823,210 @@ mod tests {
         assert_eq!(ed.tool, Tool::Rotate);
     }
 
+    /// Leave and a kick go through the server's BindToClose as Stop does; the
+    /// tools stay Play's until it has ended.
+    #[test]
+    fn stop_leave_and_kick_bring_edits_tool_back_when_the_server_has_closed() {
+        for way in ["stop", "leave", "kick"] {
+            let mut t = Test::playing(1);
+            t.ed().set_edit_tool(Tool::Rotate);
+            // (a fixed step ends the session at once)
+            t.ed().game.fixed_dt = None;
+            t.server("game:BindToClose(function() task.wait(0.2) end)");
+            t.ed().tool = Tool::Move;
+            t.click(Some(0), VIEW.center());
+            assert!(!t.doc(Some(0)).selection.is_empty());
+            if way == "kick" {
+                t.server("game.Players:GetPlayers()[1]:Kick('bye')");
+                t.tick(3);
+                t.view(Some(0), Vec::new());
+                assert!(!t.app.ed.game.studio_tool_active(Some(0)), "the notice's Leave can be pressed");
+            }
+            if way == "stop" {
+                t.ed().request_stop();
+            } else {
+                t.ed().game.play.as_mut().unwrap().game.leave_request = true;
+                t.tick(1);
+            }
+            assert!(t.ed().game.is_closing(), "{way}: the server's callback runs");
+            assert_eq!(t.app.ed.tool, Tool::Move, "{way}");
+            // An edit on the client that has left.
+            let part = t.target(Some(0)).expect("still shown");
+            t.select(Some(0), vec![part]);
+            t.act("lock");
+            t.click(Some(0), VIEW.center());
+
+            assert!((0..200).any(|_| {
+                t.tick(1);
+                !t.app.ed.game.is_playing()
+            }));
+            let ed = t.ed();
+            assert_eq!(ed.tool, Tool::Rotate, "{way}: Edit's tool");
+            assert!(ed.client_tools.is_empty() && ed.edit_tools.is_none() && ed.in_client.is_none(), "{way}");
+            assert!(!ed.game.studio_tool, "{way}");
+            let part = t.target(None).expect("the edit document's");
+            assert!(!matches!(t.doc(None).prop(part, "Locked"), Some(Variant::Bool(true))), "{way}");
+        }
+    }
+
+    #[test]
+    fn a_client_that_leaves_takes_its_selection_and_tool_state_along() {
+        let mut t = Test::playing(2);
+        t.ed().tool = Tool::Move;
+        for idx in [0, 1] {
+            t.click(Some(idx), VIEW.center());
+        }
+        let stays = t.app.ed.game.play.as_ref().unwrap().client_windows[1].client_id;
+        assert_eq!(t.app.ed.client_tools.len(), 2);
+        assert!(t.ed().remove_play_client(0));
+        t.view(Some(0), Vec::new());
+        assert_eq!(t.app.ed.client_tools.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [stays]);
+        let part = t.target(Some(0)).unwrap();
+        assert_eq!(t.outlined(Some(0)), [part], "the other client's is its own still");
+        t.ed().stop_play();
+    }
+
+    /// With the game in a single view (no Client windows) the keyboard is the
+    /// game's whether or not a tool is picked: Enter presses the GUI object
+    /// it has selected, Delete deletes nothing.
+    #[test]
+    fn a_single_game_views_keys_are_the_games_with_and_without_a_tool() {
+        let mut t = Test::playing(1);
+        let s = t.ed().game.play.as_mut().unwrap();
+        s.multi_window = false;
+        s.client_windows.clear();
+        (s.focused_client, s.inspected_client) = (None, None);
+        t.ed().show_play_client(0);
+        t.tick(2);
+        let made = t.ed().game.run_luau_client(
+            0,
+            "local gui = Instance.new('ScreenGui') \
+             local b = Instance.new('TextButton') \
+             b.Size = UDim2.fromOffset(120, 80) b.Parent = gui \
+             b.Activated:Connect(function() b.Name = b.Name .. '!' end) b.Name = 'Pressed' \
+             gui.Parent = game.Players.LocalPlayer.PlayerGui \
+             game:GetService('GuiService').SelectedObject = b",
+        );
+        assert_eq!(made, None);
+        t.tick(3);
+        let press = |t: &mut Test, key: egui::Key| {
+            t.time += 1.0 / 60.0;
+            let event = |pressed| Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let raw = egui::RawInput {
+                screen_rect: Some(VIEW),
+                time: Some(t.time),
+                focused: true,
+                events: vec![event(true), event(false)],
+                ..Default::default()
+            };
+            let ctx = t.ctx.clone();
+            let ed = t.ed();
+            ed.game.frame_no += 1;
+            let mut out = ctx.run_ui(raw, |ui| {
+                ed.sync_play_tools();
+                ed.shortcuts(&ctx);
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| ed.viewport_ui(ui));
+            });
+            out.textures_delta.clear();
+            t.tick(3);
+        };
+        for (tool, name) in [(Tool::None, "Pressed!"), (Tool::Move, "Pressed!!")] {
+            t.ed().tool = tool;
+            t.ed().game.cam.set_rotation(glam::Mat3::IDENTITY);
+            t.click(None, VIEW.center());
+            t.tick(1);
+            let part = t.target(None).expect("replicated");
+            let picked: &[Ref] = if tool == Tool::None { &[] } else { &[part] };
+            assert_eq!(t.doc(None).selection, picked, "{tool:?}: the left button");
+            t.select(None, vec![part]);
+            press(&mut t, egui::Key::Enter);
+            t.check(Some(0), &format!("game.Players.LocalPlayer.PlayerGui.ScreenGui['{name}']"));
+            press(&mut t, egui::Key::Delete);
+            t.check(Some(0), "workspace:FindFirstChild('Target')");
+            t.check(None, "workspace:FindFirstChild('Target')");
+        }
+        t.ed().stop_play();
+    }
+
+    /// --playtest-only, whole frames of it: the game alone, whatever is
+    /// selected and whichever tool Edit had.
+    #[test]
+    fn a_playtest_window_has_no_tool_outline_or_editor_keys() {
+        let ctx = egui::Context::default();
+        rustudio_engine::ti::install(&ctx);
+        let mut harness = Harness::test_empty();
+        harness.run.playtest_only = true;
+        let mut app = Box::new(RustudioApp::new_in(&ctx, None, None, None, harness, false));
+        let ed = &mut app.ed;
+        ed.game.fixed_dt = Some(1.0 / 60.0);
+        ed.game.default_player_scripts = false;
+        let root = ed.game.doc.dom.root_ref();
+        let players = ed.game.doc.find_child(root, "Players").expect("Players");
+        ed.game.doc.set_prop_live(players, "CharacterAutoLoads".into(), Variant::Bool(false));
+        let ws = ed.game.doc.workspace().expect("Workspace");
+        let part = InstanceBuilder::new("Part").with_name("Target").with_property("Anchored", true);
+        ed.game.doc.insert(ws, part);
+        ed.tool = Tool::Move;
+        ed.start_play(RunMode::Play);
+
+        let mut time = 0.0;
+        let mut frame = |app: &mut RustudioApp, events: Vec<Event>| {
+            time += 1.0 / 60.0;
+            let raw = egui::RawInput {
+                screen_rect: Some(VIEW),
+                time: Some(time),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            out.shapes.len()
+        };
+        let target = |app: &RustudioApp| {
+            let doc = &app.ed.game.doc;
+            doc.find_named(doc.workspace()?, "Target")
+        };
+        let shown = (0..600).any(|_| {
+            frame(&mut app, Vec::new());
+            app.ed.game.play_game_input() && target(&app).is_some()
+        });
+        assert!(shown, "one view, the client's");
+        for _ in 0..5 {
+            frame(&mut app, Vec::new());
+        }
+        let part = target(&app).unwrap();
+        let bare = frame(&mut app, Vec::new());
+        app.ed.game.doc.selection = vec![part];
+        assert_eq!(frame(&mut app, Vec::new()), bare, "no outline, no handles");
+
+        use egui::{Key, Modifiers};
+        for (key, modifiers) in [
+            (Key::Delete, Modifiers::NONE),
+            (Key::F2, Modifiers::NONE),
+            (Key::Num2, Modifiers::COMMAND),
+            (Key::D, Modifiers::COMMAND),
+            (Key::X, Modifiers::COMMAND),
+            (Key::G, Modifiers::COMMAND),
+        ] {
+            let event = Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers };
+            frame(&mut app, vec![event]);
+            frame(&mut app, Vec::new());
+            assert_eq!(app.ed.tool, Tool::None, "{key:?}");
+            assert!(!app.ed.game.studio_tool, "{key:?}");
+            let kept = "assert(#workspace:QueryDescendants('#Target') == 1 and workspace.Target.Parent == workspace)";
+            assert_eq!(app.ed.game.run_luau(Side::Server, kept), None, "{key:?}");
+            assert_eq!(app.ed.game.run_luau_client(0, kept), None, "{key:?}");
+        }
+        app.ed.stop_play();
+    }
+
     #[test]
     fn a_tool_on_a_client_selects_and_moves_only_that_clients_part() {
         let mut t = Test::playing(2);

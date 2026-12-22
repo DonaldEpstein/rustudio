@@ -4164,7 +4164,11 @@ impl Game {
         let Some(player) = self.play.as_ref().map(|s| s.player).filter(|p| p.is_some()) else {
             return;
         };
-        let model = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model);
+        // (a script's character may have no Humanoid for the session to drive)
+        let model = match self.doc.prop(player, "Character") {
+            Some(Variant::Ref(m)) if self.doc.exists(m) => Some(m),
+            _ => self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model),
+        };
         if let Some(m) = model {
             self.fire_character_removing(m);
         }
@@ -12896,6 +12900,34 @@ mod client_start_order_tests {
             ]
         );
         assert_eq!(client_flags(&mut game), "true false false true Gamepad");
+    }
+
+    /// A character a script made without a Humanoid leaves with its player too.
+    #[test]
+    fn a_character_without_a_humanoid_goes_with_its_player() {
+        let mut game = Game::new(None);
+        game.default_player_scripts = false;
+        game.start_play(RunMode::Play, &mut (), false, None);
+        tick(&mut game, 30);
+        let err = game.run_luau(
+            Side::Server,
+            "local p = game.Players:GetPlayers()[1]
+            local body = Instance.new('Model') body.Name = 'Body' body.Parent = workspace
+            p.Character = body
+            game:BindToClose(function() task.wait(1) end)
+            task.wait()
+            p.CharacterRemoving:Connect(function(m)
+                workspace:SetAttribute('Left', (workspace:GetAttribute('Left') or '') .. m.Name)
+            end)",
+        );
+        assert_eq!(err, None);
+        tick(&mut game, 5);
+        game.request_stop(&mut ());
+        assert!(game.is_closing() && !game.close_finished());
+        let gone = "assert(not workspace:FindFirstChild('Body'), 'still there') \
+             assert(workspace:GetAttribute('Left') == 'Body', 'left: ' .. tostring(workspace:GetAttribute('Left')))";
+        assert_eq!(game.run_luau(Side::Server, gone), None);
+        game.stop_play(&mut ());
     }
 
     /// Closing the panel gives the phone back its own input (measured).

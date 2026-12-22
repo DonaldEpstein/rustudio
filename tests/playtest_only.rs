@@ -111,7 +111,7 @@ fn a_place_it_cannot_play_is_an_error() {
 #[test]
 fn flags_for_another_mode_or_the_editor_are_an_error() {
     let run = Run::new("clash");
-    let cases: [&[&str]; 9] = [
+    let cases: [&[&str]; 10] = [
         &["--self-test", "out.json"],
         &["--bench", "out.json"],
         &["--ui-shots", "out"],
@@ -120,6 +120,7 @@ fn flags_for_another_mode_or_the_editor_are_an_error() {
         &["--clients", "2"],
         &["--team-create", "1", "2"],
         &["--device", "iphone_14"],
+        &["--action", "tool_move@1"],
         &["--plugin", "tool.lua"],
     ];
     for flags in cases {

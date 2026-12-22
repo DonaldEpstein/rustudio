@@ -4318,13 +4318,12 @@ impl ThreadedPlay {
             by_id.entry(cid).or_default().extend(ops);
         }
         // In single-window mode while viewing a Client, main-doc Explorer edits
-        // belong to that client thread, not the server.
+        // belong to that client thread, not the server. (A stopping server has
+        // no client threads left: the view shows a client that is gone.)
         if !multi_window && self.local_showing == Side::Client && !taken.edits.is_empty() {
+            let edits = std::mem::take(&mut taken.edits);
             if let Some(lc) = self.local_clients.get(self.local_viewed) {
-                by_id
-                    .entry(lc.client_id)
-                    .or_default()
-                    .extend(std::mem::take(&mut taken.edits));
+                by_id.entry(lc.client_id).or_default().extend(edits);
             }
         }
         taken.side = Side::Server;
@@ -5171,6 +5170,33 @@ mod server_mailbox_tests {
         play_until(&mut game, "Leave ends Play", |g| !g.is_playing());
         let count = |text: &str| game.log.iter().filter(|l| l.text.contains(text)).count();
         assert_eq!(["character leaves", "player leaves", "server saved"].map(count), [1, 1, 1]);
+    }
+
+    /// The editor's live edits while a stopping server runs its BindToClose
+    /// callback: the server's still arrive, one on the client that has left
+    /// goes nowhere, and neither keeps the session from ending.
+    #[test]
+    fn edits_while_the_server_stops() {
+        for (side, closed) in [(Side::Client, "closed <0>"), (Side::Server, "closed <0.5>")] {
+            let mut game = parallel_solo_play(
+                "local part = Instance.new('Part') part.Name = 'Target' part.Anchored = true part.Parent = workspace
+                game:BindToClose(function() task.wait(0.5) print(`closed <{part.Transparency}>`) end)",
+            );
+            game.show_play_target(side, 0, &mut ());
+            let target = |g: &Game| g.doc.workspace().and_then(|ws| g.doc.find_named(ws, "Target"));
+            play_until(&mut game, "the view shows the part", |g| target(g).is_some());
+            game.request_stop(&mut ());
+            assert!(game.is_closing() && !game.close_finished());
+            let part = target(&game).unwrap();
+            let half = rbx_dom_weak::types::Variant::Float32(0.5);
+            game.doc.set_prop_live(part, rbx_dom_weak::ustr("Transparency"), half);
+            game.doc.selection = vec![part];
+            play_until(&mut game, "the server closes", |g| g.close_finished());
+            game.stop_play(&mut ());
+            assert!(!game.is_playing() && !game.has_play_worker());
+            let log: Vec<_> = game.log.iter().map(|l| &l.text).collect();
+            assert!(log.iter().any(|l| l.contains(closed)), "{side:?}: {log:?}");
+        }
     }
 
     /// A server script's Kick reaches the client on its own thread: its
