@@ -6351,18 +6351,23 @@ impl Gui {
         }
         let (dir, enter, toggle_nav) = ctx.input(|i| {
             use egui::Key::*;
-            let d = if i.key_pressed(ArrowUp) {
+            // (raw: in a single game view the game has taken the frame's key
+            // presses out of `events` by now, Game::game_keys)
+            let pressed = |k: egui::Key| {
+                i.raw.events.iter().any(|e| matches!(e, egui::Event::Key { key, pressed: true, .. } if *key == k))
+            };
+            let d = if pressed(ArrowUp) {
                 Some((0.0, -1.0, "NextSelectionUp"))
-            } else if i.key_pressed(ArrowDown) {
+            } else if pressed(ArrowDown) {
                 Some((0.0, 1.0, "NextSelectionDown"))
-            } else if i.key_pressed(ArrowLeft) {
+            } else if pressed(ArrowLeft) {
                 Some((-1.0, 0.0, "NextSelectionLeft"))
-            } else if i.key_pressed(ArrowRight) {
+            } else if pressed(ArrowRight) {
                 Some((1.0, 0.0, "NextSelectionRight"))
             } else {
                 None
             };
-            (d, i.key_pressed(Enter), i.key_pressed(Backslash))
+            (d, pressed(Enter), pressed(Backslash))
         });
         if dir.is_none() && !enter && !toggle_nav {
             return;
