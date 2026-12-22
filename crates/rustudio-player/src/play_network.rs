@@ -4483,6 +4483,20 @@ mod parallel_solo_parity_tests {
             Self { host, peers, guest_game, guest }
         }
 
+        /// A character that stands still: the place's own empty Animate stands
+        /// in for the default one, whose idle animation loads when it loads
+        /// and is picked at random.
+        fn without_idle() -> Self {
+            Self::new(|doc| {
+                let sp = doc.find_child(doc.dom.root_ref(), "StarterPlayer").unwrap();
+                let animate = InstanceBuilder::new("LocalScript").with_name("Animate");
+                match doc.find_child(sp, "StarterCharacterScripts") {
+                    Some(scripts) => doc.dom.insert(scripts, animate),
+                    None => doc.dom.insert(sp, InstanceBuilder::new("StarterCharacterScripts").with_child(animate)),
+                };
+            })
+        }
+
         fn step(&mut self, kb: &PlayKeyboard) {
             let dt = 1.0 / 60.0;
             receive_local_peers(&mut self.host, &mut self.peers, &mut ());
@@ -5734,7 +5748,7 @@ mod parallel_solo_parity_tests {
 
     #[test]
     fn parallel_solo_client_animation_poses_server_character() {
-        let mut pair = LocalSoloPair::new(|_| {});
+        let mut pair = LocalSoloPair::without_idle();
         pair.wait_character();
         let kb = PlayKeyboard::unfocused();
 
@@ -5800,8 +5814,8 @@ mod parallel_solo_parity_tests {
         );
         let after_stop_limb = limb_local_pos(&mut pair.host, Side::Server, srv_char);
         assert!(
-            (after_stop_limb - rest_limb).length() < 0.25,
-            "server limb Part.CFrame should return near rest pose after Stop (rest={rest_limb:?}, after={after_stop_limb:?})"
+            (after_stop_limb - rest_limb).length() < 0.05,
+            "server limb Part.CFrame should return to its rest pose after Stop (rest={rest_limb:?}, after={after_stop_limb:?})"
         );
     }
 
@@ -5956,7 +5970,7 @@ mod parallel_solo_parity_tests {
 
     #[test]
     fn parallel_solo_server_played_animation_poses_server_and_client() {
-        let mut pair = LocalSoloPair::new(|_| {});
+        let mut pair = LocalSoloPair::without_idle();
         pair.wait_character();
         let kb = PlayKeyboard::unfocused();
 

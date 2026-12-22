@@ -542,6 +542,17 @@ mod tests {
     /// In the middle of the view.
     const TARGET: Vec3 = Vec3::new(0.0, 60.0, 0.0);
 
+    /// The tool a plugin picks in Play is one for the process, and the next
+    /// editor that looks takes it: the test whose plugin picks one holds this
+    /// alone, the others that play share it.
+    static PICKED_TOOL: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    type NoPicks = std::sync::RwLockReadGuard<'static, ()>;
+
+    fn no_picks() -> NoPicks {
+        PICKED_TOOL.read().unwrap_or_else(|e| e.into_inner())
+    }
+
     struct Test {
         app: Box<RustudioApp>,
         ctx: egui::Context,
@@ -550,17 +561,18 @@ mod tests {
         look: Vec3,
         /// The Client windows are windows of their own.
         popped: bool,
+        _no_picks: Option<NoPicks>,
     }
 
     impl Test {
         /// `clients` players in Client windows, an anchored part "Target" in
         /// every DataModel, and no scripts of Roblox's own.
         fn playing(clients: usize) -> Self {
-            Self::playing_with(clients, |_| {})
+            Self::playing_with(clients, Some(no_picks()), |_| {})
         }
 
         /// `playing`, with the place changed by `setup` first.
-        fn playing_with(clients: usize, setup: impl FnOnce(&mut Editor)) -> Self {
+        fn playing_with(clients: usize, no_picks: Option<NoPicks>, setup: impl FnOnce(&mut Editor)) -> Self {
             let ctx = egui::Context::default();
             rustudio_engine::ti::install(&ctx);
             let mut app = Box::new(RustudioApp::new_in(&ctx, None, None, None, Harness::test_empty(), false));
@@ -590,7 +602,7 @@ mod tests {
             );
             setup(ed);
             ed.start_play_multi(clients);
-            let mut test = Self { app, ctx, time: 0.0, look: TARGET, popped: false };
+            let mut test = Self { app, ctx, time: 0.0, look: TARGET, popped: false, _no_picks: no_picks };
             let joined = "assert(game.Players.LocalPlayer.PlayerGui and workspace.Target)";
             let ready = (0..600).any(|_| {
                 test.tick(1);
@@ -784,6 +796,7 @@ mod tests {
 
     #[test]
     fn play_starts_without_a_tool_and_stop_restores_it() {
+        let _no_picks = no_picks();
         let ctx = egui::Context::default();
         let mut app = RustudioApp::new_in(&ctx, None, None, None, Harness::test_empty(), false);
         let ed = &mut app.ed;
@@ -958,6 +971,7 @@ mod tests {
     /// selected and whichever tool Edit had.
     #[test]
     fn a_playtest_window_has_no_tool_outline_or_editor_keys() {
+        let _no_picks = no_picks();
         let ctx = egui::Context::default();
         rustudio_engine::ti::install(&ctx);
         let mut harness = Harness::test_empty();
@@ -1253,7 +1267,7 @@ mod tests {
 
     #[test]
     fn a_selected_part_that_streams_out_is_deselected_and_can_be_picked_again() {
-        let mut t = Test::playing_with(1, |ed| {
+        let mut t = Test::playing_with(1, Some(no_picks()), |ed| {
             let ws = ed.game.doc.workspace().unwrap();
             for (name, value) in [
                 ("StreamingEnabled", Variant::Bool(true)),
@@ -1331,6 +1345,7 @@ mod tests {
     #[test]
     fn plugins_in_play_hear_the_selection_and_the_tool_of_their_datamodel() {
         crate::plugin_host::tests::temp_data();
+        let _alone = PICKED_TOOL.write().unwrap_or_else(|e| e.into_inner());
         let source = r#"
             local Run, Selection = game:GetService("RunService"), game:GetService("Selection")
             if Run:IsEdit() then return end
@@ -1345,7 +1360,7 @@ mod tests {
             end)
             plugin:Activate(false)
         "#;
-        let mut t = Test::playing_with(1, |ed| {
+        let mut t = Test::playing_with(1, None, |ed| {
             let mut dom = rbx_dom_weak::WeakDom::new(InstanceBuilder::new("DataModel"));
             let root = dom.root_ref();
             dom.insert(root, InstanceBuilder::new("Script").with_property("Source", source.to_string()));
