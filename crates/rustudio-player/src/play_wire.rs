@@ -284,6 +284,10 @@ pub(super) struct Update {
     /// Host simulation clock (`PlaySession::time`, seconds) when this update was published.
     #[serde(default)]
     pub host_time: f64,
+    /// The host's last step in its own seconds. The time between two updates
+    /// is no measure of it: a step with nothing to tell sends none.
+    #[serde(default)]
+    pub host_step: f32,
     /// Authoritative character ownership grant / teleport fence for the owning guest.
     #[serde(default)]
     pub char_grant: Option<CharacterGrant>,
@@ -315,6 +319,7 @@ impl Update {
             server_frame: None,
             server_input_depth: None,
             host_time: 0.0,
+            host_step: 0.0,
             char_grant: None,
             char_impulses: Vec::new(),
             kicked: None,
