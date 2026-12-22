@@ -22587,6 +22587,43 @@ mod tests {
         assert!(out.iter().any(|(_, s)| s.starts_with("modifier scope")), "{out:?}");
     }
 
+    /// A read right after a change lays out again with the StyleSheet's own
+    /// padding and list, as the frame is drawn. (The escape menu's player grid
+    /// sizes its cells from such a read: without the padding they went from
+    /// 145 to 150 px and back every few frames.)
+    #[test]
+    fn a_read_after_a_change_keeps_styled_padding_and_list() {
+        let out = run(r#"
+            local gui = Instance.new('ScreenGui', workspace)
+            local view = Instance.new('Frame', gui)
+            view.Size = UDim2.fromOffset(800, 273)
+            local head = Instance.new('Frame', view)
+            head.Size = UDim2.new(1, 0, 0, 64)
+            local grid = Instance.new('Frame', view)
+            grid.Size = UDim2.new(1, 0, 0, 201)
+            grid.LayoutOrder = 1
+            local sheet = Instance.new('StyleSheet', gui)
+            local function rule(selector, props)
+                local r = Instance.new('StyleRule', sheet)
+                r.Selector = selector
+                for k, v in props do r:SetProperty(k, v) end
+            end
+            rule('.view::UIPadding', { PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12) })
+            rule('.view::UIListLayout', { SortOrder = Enum.SortOrder.LayoutOrder })
+            Instance.new('StyleLink', gui).StyleSheet = sheet
+            view:AddTag('view')
+            task.wait()
+            task.wait()
+            for _, height in { 206, 201 } do
+                grid.Size = UDim2.new(1, 0, 0, height)
+                local size, at = grid.AbsoluteSize, grid.AbsolutePosition - view.AbsolutePosition
+                assert(size == Vector2.new(776, height) and at == Vector2.new(12, 64), `{size} at {at}`)
+            end
+            print('read as drawn')
+        "#);
+        assert!(out.iter().any(|(_, s)| s.starts_with("read as drawn")), "{out:?}");
+    }
+
     #[test]
     fn path_styles_apply_without_changing_stored_properties() {
         let out = run(r#"
