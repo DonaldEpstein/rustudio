@@ -81,6 +81,7 @@ pub mod fidelity;
 pub mod engine_tables;
 pub mod icons;
 mod window_chrome;
+mod editor_chrome;
 pub mod bytecode_panel;
 pub mod reshade_panel;
 pub mod drafts_panel;
@@ -98,6 +99,7 @@ pub mod autosave;
 mod panel_cache;
 pub mod panels;
 pub mod part_drag;
+mod play_tools;
 pub mod part_comments;
 pub mod output_panel;
 pub mod os_clipboard;
@@ -202,6 +204,9 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
   --play-connect IP:PORT --play-invite FILE
                        join a trusted Rustudio host with its private invite
   --play-only          --no-ui --play
+  --playtest-only P    open place P straight into Play Solo in one window with
+                       only the game view (no editor UI); the run ends on Leave
+                       or window close and never saves P
   --overlays           with --no-ui in Edit state: keep the editor's overlays
   --headless           no window, no compositor, no display server (no gamescope
                        or Xvfb needed): frames are drawn offscreen at --window
@@ -535,7 +540,7 @@ fn restore_parent_fds() {}
 fn is_test_run(argv: &[String]) -> bool {
     let has = |f: &str| argv.iter().any(|a| a == f);
     ["--screenshot", "--self-test", "--bench", "--profile-capture", "--ui-shots", "--result", "--fail-on-error"].iter().any(|f| has(f))
-        || ((has("--no-ui") || has("--play-only")) && has("--seconds"))
+        || ((has("--no-ui") || has("--play-only") || has("--playtest-only")) && has("--seconds"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -608,7 +613,10 @@ pub fn run() -> eframe::Result<()> {
         // No update check (and so no "Update available" notice in the
         // corner) in headless and harness runs: their captures are compared
         // picture by picture.
-        if (headless || is_test_run(&argv)) && std::env::var_os("RUSTUDIO_NO_UPDATE_CHECK").is_none() {
+        // (nor in --playtest-only: its window shows the game alone)
+        if (headless || is_test_run(&argv) || argv.iter().any(|a| a == "--playtest-only"))
+            && std::env::var_os("RUSTUDIO_NO_UPDATE_CHECK").is_none()
+        {
             std::env::set_var("RUSTUDIO_NO_UPDATE_CHECK", "1");
         }
     }
@@ -849,6 +857,7 @@ pub fn run() -> eframe::Result<()> {
     let mut roblox_settings = false;
     let mut local_copy = false;
     let mut no_ui = false;
+    let mut playtest_only = false;
     let mut overlays = false;
     let mut device: Option<String> = None;
     let mut portrait = false;
@@ -1296,6 +1305,11 @@ pub fn run() -> eframe::Result<()> {
                 no_ui = true;
                 start_play = true;
             }
+            "--playtest-only" => {
+                no_ui = true;
+                start_play = true;
+                playtest_only = true;
+            }
             "--overlays" => overlays = true,
             "--headless" => headless = true,
             "--no-render" => {
@@ -1320,6 +1334,31 @@ pub fn run() -> eframe::Result<()> {
     if headless && !no_ui {
         eprintln!("--headless / --no-render: only with --no-ui (or --play-only); the editor's own UI needs a window");
         std::process::exit(2);
+    }
+    if playtest_only {
+        let Some(place) = open.as_ref() else {
+            eprintln!("--playtest-only <place.rbxl>: no place file given");
+            std::process::exit(2);
+        };
+        if !place.is_file() {
+            eprintln!("--playtest-only: no such place file: {}", place.display());
+            std::process::exit(2);
+        }
+        use rustudio_core::doc::{DocKind, Document};
+        if !matches!(Document::kind_for(place), Some((DocKind::Place, _))) {
+            eprintln!("--playtest-only: not a place file (.rbxl or .rbxlx): {}", place.display());
+            std::process::exit(2);
+        }
+        // What it leaves out: other modes, the editor's UI, plugins and addons.
+        const CLASHES: &[&str] = &[
+            "--self-test", "--ui-shots", "--bench", "--profile-capture", "--demo", "--play-multi", "--clients",
+            "--team-create", "--open-roblox", "--roblox-picker", "--device", "--action", "--overlays", "--plugin",
+            "--installed-plugin", "--plugins-dir", "--addon", "--with-addons",
+        ];
+        if let Some(flag) = argv.iter().find(|a| CLASHES.contains(&a.as_str())) {
+            eprintln!("--playtest-only: one window with one Play session only; not with {flag}");
+            std::process::exit(2);
+        }
     }
     if device_scale.is_some() && !headless {
         eprintln!("--device-scale: only with --headless or --no-render (a window takes its display's scale)");
@@ -1346,6 +1385,8 @@ pub fn run() -> eframe::Result<()> {
     let harness = app::Harness {
         run: run_harness::RunHarness {
             shot_after,
+            playtest_only,
+            playtest_seen: false,
             log_out,
             input: run_harness::HarnessInput { actions, pointer: None, shift: false, mods: egui::Modifiers::NONE },
             started: rustudio_core::sim_clock::now(),
@@ -1395,7 +1436,7 @@ pub fn run() -> eframe::Result<()> {
         plugin_files,
         installed_plugins,
         plugin_dirs,
-        no_plugins,
+        no_plugins: no_plugins || playtest_only,
         plugins_started: false,
         addon_dirs,
         with_addons,
@@ -1416,16 +1457,18 @@ pub fn run() -> eframe::Result<()> {
         None => [1600.0, 900.0],
     };
     // Studio Settings: the user's for plain runs (src/studio_settings.rs).
-    studio_settings::init(layout_store::enabled(&harness));
+    let user_settings = layout_store::enabled(&harness) || harness.person_playtest();
+    studio_settings::init(user_settings);
     // rustudio's own options: likewise only for runs a person drives, never
     // under RUSTUDIO_DETERMINISTIC (crates/rustudio-core/src/rustudio_settings.rs).
-    rustudio_core::rustudio_settings::init(layout_store::enabled(&harness));
+    rustudio_core::rustudio_settings::init(user_settings);
     if layout_store::enabled(&harness) {
         android_bridge::set_orientation(rustudio_core::rustudio_settings::rotation_lock_mode());
     }
     // RusTudio Addons: built-in themes always load; Desktop user addons auto-load
     // only for interactive, non-deterministic runs unless opted in via --addon / --with-addons.
     addons::init(addons::discovery_config_for_harness(&harness, layout_store::enabled(&harness)));
+    editor_chrome::load_style();
     // (a --profile-capture run keeps the settings it chose)
     if harness.run.profile.is_none() {
         rustudio_core::profiler::load_saved_config();
@@ -1437,8 +1480,13 @@ pub fn run() -> eframe::Result<()> {
         width: 64,
         height: 64,
     };
+    // A playtest window is named for its place; everything else is "rustudio".
+    let title = match (&open, playtest_only) {
+        (Some(p), true) => p.file_stem().map_or_else(|| "rustudio".to_string(), |s| s.to_string_lossy().into_owned()),
+        _ => "rustudio".to_string(),
+    };
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("rustudio")
+        .with_title(title)
         .with_app_id("rustudio")
         .with_icon(icon);
     if !harness.run.no_ui && window_chrome::enabled() {

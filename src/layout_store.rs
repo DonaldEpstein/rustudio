@@ -236,6 +236,18 @@ impl Harness {
             && self.run.shots.is_empty()
             && std::env::var_os("RUSTUDIO_NO_LAYOUT").is_none()
     }
+
+    /// `--playtest-only` with a person playing (no scripted input, shots or
+    /// timed end): Play starts and is set up as in a plain run, with the
+    /// user's settings. It is not `plain`: layout, recent files, autosave,
+    /// plugins and addons stay off.
+    pub fn person_playtest(&self) -> bool {
+        self.run.playtest_only
+            && self.keeps_game_settings()
+            && self.run.result.is_none()
+            && !self.run.fail_on_error
+            && self.run.end_after.is_none()
+    }
 }
 
 /// Whether this run keeps its layout (see the module doc).

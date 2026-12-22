@@ -3,7 +3,7 @@
 //! yet is disabled rather than faked.
 
 
-use egui::{Rect, RichText, Sense, Vec2};
+use egui::{Color32, Rect, RichText, Sense, Vec2};
 use rbx_dom_weak::types::{Ref, Variant};
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -25,16 +25,26 @@ pub fn menu_item(ui: &mut egui::Ui, label: &str, shortcut: &str, enabled: bool, 
 }
 
 pub(crate) fn menu_item_at(ui: &mut egui::Ui, label: &str, shortcut: &str, enabled: bool, checked: Option<bool>, col: f32, w: f32) -> egui::Response {
+    command_item(ui, None, label, shortcut, enabled, checked, col, w)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn command_item(ui: &mut egui::Ui, command: Option<&str>, label: &str, shortcut: &str, enabled: bool, checked: Option<bool>, col: f32, w: f32) -> egui::Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), sense);
     let p = ui.painter();
-    if enabled && resp.hovered() {
+    if enabled && resp.hovered() && !crate::editor_chrome::paint(p, r, rustudio_addons::chrome::Role::Hover) {
         p.rect_filled(r, 2.0, theme::hover_bg());
     }
     let c = if enabled { theme::text() } else { theme::text_dim() };
     if checked == Some(true) {
         let cr = Rect::from_center_size(egui::pos2(r.min.x + 11.0, r.center().y), Vec2::splat(14.0));
         rustudio_engine::ti::paint(p, cr, "check", c);
+    }
+    if let (None | Some(false), Some(action)) = (checked, command) {
+        let ir = Rect::from_center_size(egui::pos2(r.left() + 10.0, r.center().y), Vec2::splat(16.0));
+        let tint = if enabled { Color32::WHITE } else { Color32::from_white_alpha(120) };
+        crate::addons::paint_command_icon(p, ir, "menu", action, tint);
     }
     let font = egui::FontId::proportional(13.0);
     p.text(egui::pos2(r.min.x + 24.0, r.center().y), egui::Align2::LEFT_CENTER, label, font.clone(), c);
@@ -67,6 +77,24 @@ fn menu_metrics(
     }
     let col = 24.0 + label + 28.0;
     (col, (col + sc + 16.0).max(150.0))
+}
+
+/// `Editor::gui_target` in `doc`.
+fn gui_target(doc: &rustudio_core::doc::Document) -> Option<Ref> {
+    if doc.selection.is_empty() {
+        let sg = doc.find_child(doc.dom.root_ref(), "StarterGui")?;
+        return doc
+            .dom
+            .get_by_ref(sg)?
+            .children()
+            .iter()
+            .copied()
+            .find(|r| doc.class_of(*r).as_deref() == Some("ScreenGui"));
+    }
+    doc.selection
+        .iter()
+        .copied()
+        .find(|r| doc.class_of(*r).is_some_and(|c| rustudio_core::doc::is_a(&c, "GuiBase2d")))
 }
 
 /// A submenu title, indented like the items beside it (their check column).
@@ -136,7 +164,11 @@ impl Editor {
 
     /// (enabled, checked) of a menu / ribbon action.
     pub fn action_state(&self, a: &str) -> (bool, Option<bool>) {
-        let sel = !self.game.doc.selection.is_empty();
+        let view = self.act_view();
+        if !view.supports(a) {
+            return (false, None);
+        }
+        let sel = !view.doc.selection.is_empty();
         let playing = self.game.play.is_some();
         let edit = !playing;
         let open = |n: &str| Some(self.ui.panels_open.contains(n));
@@ -235,7 +267,7 @@ impl Editor {
                 } else if self.anim_editor_active() {
                     self.anim_editor_history_state().0
                 } else {
-                    self.game.doc.can_undo().is_some()
+                    view.doc.can_undo().is_some()
                 },
                 None,
             ),
@@ -245,7 +277,7 @@ impl Editor {
                 } else if self.anim_editor_active() {
                     self.anim_editor_history_state().1
                 } else {
-                    self.game.doc.can_redo().is_some()
+                    view.doc.can_redo().is_some()
                 },
                 None,
             ),
@@ -261,11 +293,10 @@ impl Editor {
             "paste_into" | "paste_into_original" => (self.has_paste_data() && sel, None),
             "group" | "group_folder" => (sel, None),
             "ungroup" => (
-                self.game
-                    .doc
+                view.doc
                     .selection
                     .iter()
-                    .any(|r| matches!(self.game.doc.class_of(*r).as_deref(), Some("Model" | "Folder"))),
+                    .any(|r| matches!(view.doc.class_of(*r).as_deref(), Some("Model" | "Folder"))),
                 None,
             ),
             "union" | "intersect" => {
@@ -284,9 +315,9 @@ impl Editor {
                 (edit && !s.is_empty() && s.iter().all(|&r| ops::is_part_operation(&self.game.doc, r)), None)
             }
             "lock" | "anchor" => {
-                let any = !self.selected_parts_shared().is_empty();
+                let any = !view.parts().is_empty();
                 let prop = if a == "lock" { "Locked" } else { "Anchored" };
-                (any, Some(any && self.selected_parts_all(prop)))
+                (any, Some(any && view.parts_all(prop)))
             }
             "lock_tool" => (edit, Some(self.tool == Tool::Lock)),
             "unlock_all" | "select_all" => (true, None),
@@ -311,6 +342,8 @@ impl Editor {
             "player_emulator" => self.capability_state("player_emulator"),
             "event_emulator" => self.capability_state("event_emulator"),
             "force_visualization" => self.capability_state("force_visualization"),
+            // (these plugins work on the edit DataModel's selection)
+            "align" | "pivot" | "pivot_reset" if playing => (false, None),
             "align" => self.capability_state("align"),
             "collision_groups" => self.capability_state("collision_groups"),
             "material_manager" => self.capability_state("material_manager"),
@@ -336,7 +369,7 @@ impl Editor {
             "pivot" => self.capability_state("pivot"),
             "pivot_reset" => self.capability_state("pivot_reset"),
             "constraint" => {
-                if self.has_roblox_constraint_tool() {
+                if edit && self.has_roblox_constraint_tool() {
                     let any = crate::plugin_host::builtin_lazy::CONSTRAINT_MENU_ITEMS
                         .iter()
                         .flatten()
@@ -355,7 +388,8 @@ impl Editor {
             "constraint_menu" => (edit, None),
             a if a.starts_with("constraint:") => {
                 let tb = &a["constraint:".len()..];
-                if self.builtin_tools.plugins_enabled
+                if edit
+                    && self.builtin_tools.plugins_enabled
                     && self
                         .builtin_plugin_button("ConstraintTool", Some(tb), Some("Place"))
                         .is_some()
@@ -452,7 +486,7 @@ impl Editor {
             // Ribbon-only actions.
             "transform" => (true, None),
             "tool_select" | "tool_move" | "tool_scale" | "tool_rotate" => {
-                if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers) {
+                if self.roblox_draggers() {
                     let stem = match a {
                         "tool_select" => "SelectDragger",
                         "tool_move" => "MoveDragger",
@@ -461,34 +495,32 @@ impl Editor {
                     };
                     self.promoted_button_state(stem)
                 } else {
-                    (self.native_tool_loaded(crate::plugin_host::builtin_suite::DRAGGERS_ID), None)
+                    (self.native_draggers(), None)
                 }
             }
             "part" | "part_block" | "part_sphere" | "part_wedge" | "part_corner" | "part_cylinder" => (true, None),
             "gui" | "script" => (true, None),
-            "effect" | "color" => (self.has_selected_parts(), None),
+            "effect" | "color" => (!view.parts().is_empty(), None),
             "material" => {
-                if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::MaterialPicker) {
+                if self.roblox_material_picker() {
                     self.promoted_button_state("MaterialPicker")
                 } else {
-                    (
-                        self.native_tool_loaded(crate::plugin_host::builtin_suite::MATERIAL_PICKER_ID)
-                            && self.has_selected_parts(),
-                        None,
-                    )
+                    (self.native_material_picker() && !view.parts().is_empty(), None)
                 }
             }
             "attachment" => {
-                if self.builtin_tools.plugins_enabled
+                if edit
+                    && self.builtin_tools.plugins_enabled
                     && self.builtin_plugin_button("ConstraintTool", Some("Attachment"), Some("Place")).is_some()
                 {
                     self.builtin_button_state("ConstraintTool", Some("Attachment"), Some("Place"))
                 } else {
-                    (self.has_selected_parts(), None)
+                    (!view.parts().is_empty(), None)
                 }
             }
             "weld" => {
-                if self.builtin_tools.plugins_enabled
+                if edit
+                    && self.builtin_tools.plugins_enabled
                     && self.builtin_plugin_button("ConstraintTool", Some("WeldConstraint"), Some("Place")).is_some()
                 {
                     self.builtin_button_state("ConstraintTool", Some("WeldConstraint"), Some("Place"))
@@ -498,7 +530,7 @@ impl Editor {
                 }
             }
             "ui_frame" | "ui_label" | "ui_input" | "ui_appearance" | "ui_layout" | "ui_constraint" => {
-                (self.gui_target().is_some(), None)
+                (gui_target(view.doc).is_some(), None)
             }
             _ => (false, None),
         }
@@ -518,25 +550,7 @@ impl Editor {
     /// `StarterGui`'s first `ScreenGui` child (Studio's
     /// `InsertObjectUtils::setGuiObjectParent`).
     pub fn gui_target(&self) -> Option<Ref> {
-        if self.game.doc.selection.is_empty() {
-            let root = self.game.doc.dom.root_ref();
-            let sg = self.game.doc.find_child(root, "StarterGui")?;
-            return self
-                .game
-                .doc
-                .dom
-                .get_by_ref(sg)?
-                .children()
-                .iter()
-                .copied()
-                .find(|r| self.game.doc.class_of(*r).as_deref() == Some("ScreenGui"));
-        }
-        self.game.doc.selection.iter().copied().find(|r| {
-            self.game
-                .doc
-                .class_of(*r)
-                .is_some_and(|c| rustudio_core::doc::is_a(&c, "GuiBase2d"))
-        })
+        gui_target(&self.game.doc)
     }
 
     /// Inserts go into the first selected object, else Workspace .
@@ -559,10 +573,20 @@ impl Editor {
     }
 
     /// Runs a menu or ribbon action (disabled ones do nothing).
+    /// One about the selection runs on the DataModel in front
+    /// (src/play_tools.rs).
     pub fn ui_action(&mut self, ctx: &egui::Context, a: &str) {
         if !a.starts_with("class:") && !self.action_state(a).0 {
             return;
         }
+        if crate::play_tools::acts_on_selection(a) {
+            self.in_front_view(|ed| ed.ui_action_here(ctx, a));
+        } else {
+            self.ui_action_here(ctx, a);
+        }
+    }
+
+    fn ui_action_here(&mut self, ctx: &egui::Context, a: &str) {
         match a {
             "live_collaborators" | "invite_collaborators" => self.cloud.live_collaborators_open=true,
             "new" => self.request(PendingAction::New),
@@ -1288,6 +1312,7 @@ impl Editor {
             }
             "attachment" => {
                 if self.builtin_tools.plugins_enabled
+                    && !self.game.is_playing()
                     && self.trigger_builtin_plugin_button("ConstraintTool", Some("Attachment"), Some("Place"))
                 {
                 } else {
@@ -1578,8 +1603,10 @@ impl Editor {
             } else {
                 // Studio's desktop title bar is 32 px including the frame margins.
                 ui.spacing_mut().button_padding.x = 7.0;
-                let (badge, _) = ui.allocate_exact_size(egui::vec2(20.0, 28.0), Sense::hover());
-                crate::icons::paint_menu_logo(ui.painter(), badge);
+                if !crate::editor_chrome::native_frame() {
+                    let (badge, _) = ui.allocate_exact_size(egui::vec2(20.0, 28.0), Sense::hover());
+                    crate::icons::paint_menu_logo(ui.painter(), badge);
+                }
             }
             for (title, items) in MENUS {
                 let expected_popup_id = ui.next_auto_id().with("popup");
@@ -1610,7 +1637,7 @@ impl Editor {
             if close {
                 chosen = Some("exit".into());
             }
-            if title_rect.width() > 0.0 {
+            if title_rect.width() > 0.0 && (!crate::editor_chrome::native_frame() || self.game.doc.cloud.is_some()) {
                 #[cfg(not(target_arch = "wasm32"))]
                 let cloud = match &self.game.doc.cloud {
                     Some(o) => {
@@ -1655,6 +1682,9 @@ impl Editor {
     pub(crate) fn menu_items(&mut self, ui: &mut egui::Ui, items: &'static [M], chosen: &mut Option<String>) {
         let (col, w) = menu_metrics(ui, items, &mut self.ui.shortcuts);
         ui.set_width(w);
+        let gutter = crate::editor_chrome::has(rustudio_addons::chrome::Role::Gutter).then(|| {
+            (ui.painter().add(egui::Shape::Noop), ui.cursor().min)
+        });
         for m in items {
             match m {
                 M::S => {
@@ -1669,7 +1699,7 @@ impl Editor {
                     };
                     let (en, ck) = self.action_state(a);
                     let eff_sc = self.ui.shortcuts.menu_display_shortcut(a, sc);
-                    if menu_item_at(ui, label, &eff_sc, en, ck, col, w).clicked() {
+                    if command_item(ui, Some(a), label, &eff_sc, en, ck, col, w).clicked() {
                         *chosen = Some(a.to_string());
                         ui.close();
                     }
@@ -1705,6 +1735,10 @@ impl Editor {
                     });
                 }
             }
+        }
+        if let Some((idx, start)) = gutter {
+            let rect = Rect::from_min_max(start, egui::pos2(start.x + 21.0, ui.cursor().top()));
+            ui.painter().set(idx, crate::editor_chrome::gutter(rect));
         }
     }
 
@@ -1889,6 +1923,24 @@ impl Editor {
     /// drains logs to Output, and opens `default_open` panels.
     pub fn addons_host_tick(&mut self, ctx: &egui::Context) {
         let _prof = rustudio_core::bench::scope("addons_host_tick");
+        let signed_in = self.game.account.signed_in();
+        let user_id = self.game.account.user_id();
+        let (username, display_name) = self
+            .game
+            .account
+            .profile()
+            .map(|p| (p.name.as_str(), p.display_name.as_str()))
+            .unwrap_or(("", ""));
+        #[cfg(not(target_arch = "wasm32"))]
+        let shared_client = self.game.account.shared_client();
+        self.ui.addon_host.sync_roblox_auth(
+            signed_in,
+            user_id,
+            Some(username),
+            Some(display_name),
+            #[cfg(not(target_arch = "wasm32"))]
+            shared_client,
+        );
         self.ui.addon_host.sync_if_needed();
         if self.game.play.is_none() && !self.game.is_play_starting() {
             self.ui.addon_host.sync_document_lazy(&self.game.doc);

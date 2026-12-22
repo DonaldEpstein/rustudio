@@ -80,12 +80,58 @@ public final class RustudioAppDelegate: NSObject, UIApplicationDelegate {
     }
 
     public func application(
+        _ application: UIApplication,
+        configurationForConnecting connectingSceneSession: UISceneSession,
+        options: UIScene.ConnectionOptions
+    ) -> UISceneConfiguration {
+        let config = UISceneConfiguration(
+            name: "Default Configuration",
+            sessionRole: connectingSceneSession.role
+        )
+        config.delegateClass = RustudioSceneDelegate.self
+        return config
+    }
+
+    public func application(
         _ app: UIApplication,
         open url: URL,
         options: [UIApplication.OpenURLOptionsKey: Any] = [:]
     ) -> Bool {
         RustudioIosBridge.shared.clearLaunchURL()
         return RustudioIosBridge.shared.handleIncomingOpenURL(url)
+    }
+}
+
+/// Single-scene `UIWindowSceneDelegate` required by iOS/iPadOS 27+ when linked
+/// against SDK 27+ (otherwise UIKit aborts in
+/// `_UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption`).
+/// Vendored `winit` attaches its `WinitUIWindow` to the connected `UIWindowScene`
+/// and assigns `self.window`.
+@objc(RustudioSceneDelegate)
+public final class RustudioSceneDelegate: UIResponder, UIWindowSceneDelegate {
+    @objc public var window: UIWindow?
+
+    public func scene(
+        _ scene: UIScene,
+        willConnectTo session: UISceneSession,
+        options connectionOptions: UIScene.ConnectionOptions
+    ) {
+        guard let windowScene = scene as? UIWindowScene else { return }
+        RustudioIosBridge.shared.attachWindowScene(windowScene, delegate: self)
+        for ctx in connectionOptions.urlContexts {
+            RustudioIosBridge.shared.noteLaunchURL(ctx.url)
+        }
+    }
+
+    public func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
+        for ctx in URLContexts {
+            RustudioIosBridge.shared.clearLaunchURL()
+            _ = RustudioIosBridge.shared.handleIncomingOpenURL(ctx.url)
+        }
+    }
+
+    public func sceneDidBecomeActive(_ scene: UIScene) {
+        RustudioIosBridge.shared.onSceneDidBecomeActive()
     }
 }
 
@@ -1323,6 +1369,7 @@ private final class RustudioIosBridge: NSObject {
     private var heldKeyUsages = Set<Int>()
     private var pendingInputEvents: [String] = []
     private var inputWakeCb: (@convention(c) () -> Void)?
+    private var thermalCb: (@convention(c) (Int32, Bool) -> Void)?
     private var lastMemoryWarning: Date?
     private var pendingMemoryWarningTrim: Bool = false
     private var pendingOpenPaths: [String] = []
@@ -1336,9 +1383,10 @@ private final class RustudioIosBridge: NSObject {
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
 
     func install() {
-        // Keep `RustudioAppDelegate` linked and registered with the ObjC runtime
-        // before `winit` calls `UIApplicationMain`.
+        // Keep `RustudioAppDelegate` and `RustudioSceneDelegate` linked and
+        // registered with the ObjC runtime before `winit` calls `UIApplicationMain`.
         _ = RustudioAppDelegate.self
+        _ = RustudioSceneDelegate.self
         installUncaughtExceptionHandlerIfNeeded()
         // Create `Documents/` and `Documents/Logs/` immediately before touching
         // UIKit, Audio, or GameController so Files.app and early crash reports
@@ -1579,10 +1627,23 @@ private final class RustudioIosBridge: NSObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.configureTextInputTraitsIfNeeded()
-            self?.installInputHooksIfNeeded()
-            self?.flushPendingLaunchURLIfNeeded()
-            self?.scanInbox()
+            self?.onSceneDidBecomeActive()
+        }
+
+        nc.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.notifyThermalState()
+        }
+
+        nc.addObserver(
+            forName: Notification.Name.NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.notifyThermalState()
         }
 
         nc.addObserver(
@@ -1751,6 +1812,32 @@ private final class RustudioIosBridge: NSObject {
         let cb = inputWakeCb
         lock.unlock()
         cb?()
+    }
+
+    func setThermalCallback(_ cb: (@convention(c) (Int32, Bool) -> Void)?) {
+        lock.lock()
+        thermalCb = cb
+        lock.unlock()
+        if cb != nil {
+            notifyThermalState()
+        }
+    }
+
+    private func notifyThermalState() {
+        lock.lock()
+        let cb = thermalCb
+        lock.unlock()
+        guard let cb else { return }
+        let info = ProcessInfo.processInfo
+        cb(Int32(info.thermalState.rawValue), info.isLowPowerModeEnabled)
+    }
+
+    func currentThermalState() -> Int32 {
+        Int32(ProcessInfo.processInfo.thermalState.rawValue)
+    }
+
+    func isLowPowerModeEnabled() -> Bool {
+        ProcessInfo.processInfo.isLowPowerModeEnabled
     }
 
     func hasHardwareKeyboard() -> Bool {
@@ -2568,6 +2655,24 @@ private final class RustudioIosBridge: NSObject {
                 pendingOpenPaths.append(dest.path)
                 lock.unlock()
             }
+        }
+    }
+
+    func onSceneDidBecomeActive() {
+        configureTextInputTraitsIfNeeded()
+        installInputHooksIfNeeded()
+        flushPendingLaunchURLIfNeeded()
+        scanInbox()
+        notifyThermalState()
+    }
+
+    func attachWindowScene(_ windowScene: UIWindowScene, delegate: RustudioSceneDelegate) {
+        // If winit already created a window before `willConnectTo`, bind it to
+        // the newly connected scene so it renders instead of staying invisible.
+        if delegate.window == nil,
+           let existing = windowScene.windows.first(where: { NSStringFromClass(type(of: $0)) == "WinitUIWindow" }) {
+            delegate.window = existing
+            existing.makeKeyAndVisible()
         }
     }
 
@@ -3518,4 +3623,19 @@ public func rustudio_ios_set_objc_exception_cb(
     _ cb: (@convention(c) (UnsafePointer<CChar>, UnsafePointer<CChar>, UnsafePointer<CChar>) -> Void)?
 ) {
     RustudioIosBridge.shared.setObjcExceptionCallback(cb)
+}
+
+@_cdecl("rustudio_ios_set_thermal_cb")
+public func rustudio_ios_set_thermal_cb(_ cb: (@convention(c) (Int32, Bool) -> Void)?) {
+    RustudioIosBridge.shared.setThermalCallback(cb)
+}
+
+@_cdecl("rustudio_ios_thermal_state")
+public func rustudio_ios_thermal_state() -> Int32 {
+    RustudioIosBridge.shared.currentThermalState()
+}
+
+@_cdecl("rustudio_ios_low_power_mode")
+public func rustudio_ios_low_power_mode() -> Bool {
+    RustudioIosBridge.shared.isLowPowerModeEnabled()
 }

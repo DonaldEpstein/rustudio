@@ -79,6 +79,14 @@ rustudio place.rbxl --play-only --window 1914x718 --device iphone_14 --portrait 
 # heights and TextBounds follow the device px as Roblox's do.
 rustudio place.rbxl --headless --play-only --window 1200x900 --device-scale 1.5 \
   --screenshot hidpi.png --shot-after 2
+# One window straight into Play Solo, with only the game (no editor UI, plugins or
+# addons) and your own settings, account and sound. Studio's shortcuts go to the
+# game. The place file is read, never saved. Leave in the in-game menu or closing
+# the window stops Play (BindToClose runs; closing again ends it at once) and exits
+# 0; a place that can't be played exits 2, Play that doesn't start 1. The capture
+# and input options above work with it; other modes, --device, --action and
+# --plugin don't.
+rustudio --playtest-only place.rbxl
 rustudio --write-corpus tools/fidelity/corpus # regenerate the demo / control places
 cargo test --workspace # unit tests (undo/redo, files, Luau runtime, physics, meshes, FBX, GUI, PKCE)
 ```
@@ -193,12 +201,14 @@ Use `cargo check --workspace --all-targets` and `cargo test --workspace` to chec
 | `crates/rustudio-render/src/render.rs`, `crates/rustudio-render/src/shader.wgsl` | wgpu renderer (offscreen MSAA texture shown in egui) |
 | `crates/rustudio-render/src/scene.rs` | turns parts and Lighting into draw data |
 | `src/viewport.rs` | camera input, picking, selection boxes, gizmos |
+| `src/play_tools.rs` | the editing tools during Play: put away at Play, back at Stop, one set of drags and selection per client view |
 | `src/explorer.rs`, `src/properties.rs` | the Explorer and Properties panels |
 | `src/app.rs` | menus, toolbar, shortcuts, docking, screenshot harness |
 | `src/account_ui.rs` | the account window (background threads) |
 | `src/selftest.rs` | `--self-test` scripted input driver |
 | `crates/rustudio-engine/src/runtime.rs`, `crates/rustudio-engine/src/ltypes.rs` | Luau runtime: Instance API, signals, scheduler; Roblox datatypes |
 | `crates/rustudio-player/src/play.rs`, `crates/rustudio-physics/src/physics.rs` | Play / Run / Stop, character, physics; `physics::move_humanoid` is the Humanoid controller (floor rays, hip spring, body box) |
+| `crates/rustudio-player/src/editor_edits.rs` | the editor's changes to a Play view's copy of a DataModel, applied to the live one |
 | `src/script_editor.rs` | script tabs: highlighting, line numbers, syntax check |
 | `crates/rustudio-engine/src/replicate.rs` | server → client copy and per-frame replication |
 | `crates/rustudio-engine/src/rig.rs`, `crates/rustudio-engine/src/avatar.rs` | R15 / R6 rigs, posing from Motor6D.Transform, states; avatar loading and dressing |

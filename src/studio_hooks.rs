@@ -136,17 +136,25 @@ impl Editor {
         }
         let live_ids = self.live_team_create_ids();
         self.game.keep_game_settings = self.harness.keeps_game_settings();
-        self.game.allow_multi_window = !self.harness.run.no_ui;
+        // Mobile UI only ever renders a single full-bleed viewport (`mobile_ui.rs`),
+        // so enabling multi-window Play there only duplicates Server + Client
+        // DataModels, 3D scenes, extra GPU targets, per-frame hidden Server
+        // `scene.sync`, and `render_thread::wait()` viewport swaps.
+        self.game.allow_multi_window = allow_multi_window_for(
+            self.harness.run.no_ui,
+            rustudio_core::rustudio_settings::mobile_ui(),
+        );
         // Deterministic editor self-tests inspect intermediate VM state.
         let threaded = self.game.use_gameplay_worker() && self.harness.selftest.is_none();
-        let async_start = threaded && self.harness.plain() && self.game.fixed_dt.is_none();
+        let person = self.harness.plain() || self.harness.person_playtest();
+        let async_start = threaded && person && self.game.fixed_dt.is_none();
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             self.game.textures.evict_all_loose();
             self.game.assets.trim_memory();
         }
         self.flush_pending_asset_retries_for_play();
-        if mode == RunMode::Play && self.harness.plain() {
+        if mode == RunMode::Play && person {
             self.game
                 .account
                 .refresh_avatar_if_stale(std::time::Duration::from_secs(15));
@@ -156,6 +164,7 @@ impl Editor {
             }
         }
         self.weld_place = None;
+        self.suspend_edit_tools();
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         self.with_game_host(|game, host| {
@@ -167,6 +176,7 @@ impl Editor {
                 game.start_play(mode, host, clear_output, live_ids);
             }
         });
+        self.sync_play_tools();
     }
 
     pub fn start_play_multi(&mut self, client_count: usize) {
@@ -180,7 +190,14 @@ impl Editor {
             && rustudio_core::rustudio_settings::studio_flag("Studio", "Clear Output On Start", true);
         let live_ids = self.live_team_create_ids();
         self.game.keep_game_settings = self.harness.keeps_game_settings();
-        self.game.allow_multi_window = !self.harness.run.no_ui;
+        // Mobile UI only ever renders a single full-bleed viewport (`mobile_ui.rs`),
+        // so enabling multi-window Play there only duplicates Server + Client
+        // DataModels, 3D scenes, extra GPU targets, per-frame hidden Server
+        // `scene.sync`, and `render_thread::wait()` viewport swaps.
+        self.game.allow_multi_window = allow_multi_window_for(
+            self.harness.run.no_ui,
+            rustudio_core::rustudio_settings::mobile_ui(),
+        );
         let threaded = self.game.use_gameplay_worker() && self.harness.selftest.is_none();
         let async_start = threaded && self.harness.plain() && self.game.fixed_dt.is_none();
         #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -195,6 +212,7 @@ impl Editor {
                 .refresh_avatar_if_stale(std::time::Duration::from_secs(15));
         }
         self.weld_place = None;
+        self.suspend_edit_tools();
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         let count = client_count.min(8);
@@ -218,6 +236,7 @@ impl Editor {
                 }
             }
         });
+        self.sync_play_tools();
     }
 
     pub fn add_play_client(&mut self) -> Option<usize> {
@@ -273,6 +292,7 @@ impl Editor {
 
     pub fn stop_play(&mut self) {
         self.with_game_host(|game, host| game.stop_play(host));
+        self.sync_play_tools();
         self.flush_pending_asset_retries_for_play();
         self.weld_place = None;
         self.release_anim_editor_for_play();
@@ -326,6 +346,7 @@ impl Editor {
         self.with_game_host(|game, host| game.play_tick(ctx, dt, host, no_ui, shift));
         self.finish_close();
         self.teleport_tick();
+        self.sync_play_tools();
         self.finish_stopped_plugin_playtest();
     }
 
@@ -336,6 +357,7 @@ impl Editor {
         self.with_game_host(|game, host| game.play_tick_hidden(dt, host, no_ui));
         self.finish_close();
         self.teleport_tick();
+        self.sync_play_tools();
         self.finish_stopped_plugin_playtest();
     }
 
@@ -355,10 +377,45 @@ impl Editor {
         }
     }
 
+    /// `--playtest-only`: closing the window stops Play as Stop does (closing
+    /// it again ends Play at once); the window closes when Play has ended
+    /// (RunHarness::tick_before_shot).
+    pub(crate) fn playtest_close(&mut self, ctx: &egui::Context) {
+        if self.harness.run.playtest_only
+            && !self.harness.run.finished
+            && self.game.is_playing()
+            && ctx.current_pass_index() == 0
+            && ctx.input(|i| i.viewport().close_requested())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.request_stop();
+        }
+    }
+
     /// A close that finished ends the session.
     fn finish_close(&mut self) {
         if self.game.close_finished() {
             self.stop_play();
         }
+    }
+}
+
+/// Multi-window Play (separate Server and Client viewport tabs/scenes) is only
+/// used in Desktop UI; headless `--no-ui` and Mobile UI always render a single
+/// full-bleed viewport.
+pub(crate) fn allow_multi_window_for(no_ui: bool, mobile_ui: bool) -> bool {
+    !no_ui && !mobile_ui
+}
+
+#[cfg(test)]
+mod multi_window_policy_tests {
+    use super::allow_multi_window_for;
+
+    #[test]
+    fn disables_multi_window_on_mobile_ui_and_no_ui() {
+        assert!(allow_multi_window_for(false, false));
+        assert!(!allow_multi_window_for(false, true));
+        assert!(!allow_multi_window_for(true, false));
+        assert!(!allow_multi_window_for(true, true));
     }
 }
