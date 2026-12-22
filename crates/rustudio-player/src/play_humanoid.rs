@@ -57,9 +57,53 @@ pub(super) fn has_disabled_rig_joint_in_doc(doc: &Document, model: Ref, root: Re
     })
 }
 
+/// Whether `Humanoid.EvaluateStateMachine` is off in `doc`. The Humanoid keeps
+/// the state it had and nothing holds the body up, so a limb whose joint is
+/// disabled hangs loose whatever that state is (Studio, an R6 character with
+/// ball sockets: `GetState()` reads FallingDown while the body topples).
+pub(super) fn state_machine_off(doc: &Document, humanoid: Ref) -> bool {
+    matches!(doc.prop(humanoid, "EvaluateStateMachine"), Some(Variant::Bool(false)))
+}
+
+/// Splits a character's limbs into bodies of their own, or puts them back into
+/// one, as its state and rig joints ask. Returns whether they are loose.
+pub(super) fn sync_loose_limbs(
+    doc: &mut Document,
+    physics: &mut rustudio_physics::physics::Physics,
+    model: Ref,
+    root: Ref,
+    state: State,
+    evaluating: bool,
+) -> bool {
+    let disabled_rig_joint = (!evaluating || matches!(state, State::Ragdoll | State::PlatformStanding))
+        && has_disabled_rig_joint_in_doc(doc, model, root);
+    let loose = matches!(state, State::Ragdoll | State::Physics) || disabled_rig_joint;
+    if loose {
+        let ragdoll_synth = state == State::Ragdoll && !disabled_rig_joint;
+        let _ = physics.set_humanoid_articulated(doc, model, root, true, ragdoll_synth);
+    } else if physics.is_humanoid_articulated(model) {
+        if let Some((rxf, v_avg)) = physics.set_humanoid_articulated(doc, model, root, false, false) {
+            let parts: Vec<(Ref, Xform)> = doc
+                .dom
+                .descendants_of(model)
+                .filter(|i| doc::is_a(&i.class, "BasePart"))
+                .filter_map(|i| {
+                    let r = i.referent();
+                    rustudio_render::scene::xform_of(doc, r).map(|x| (r, x))
+                })
+                .collect();
+            physics.add_humanoid(doc, model, root, &parts);
+            physics.teleport_humanoid(model, &rxf);
+            physics.set_velocity(root, v_avg);
+        }
+    }
+    loose
+}
+
 /// Collects character models in `cd` whose limbs are articulated by physics
-/// (`Ragdoll`, `Physics`, or `PlatformStanding` with a disabled non-root rig joint)
-/// so `ClientJoints` does not overwrite their replicated limb CFrames.
+/// (`Ragdoll`, `Physics`, or a disabled non-root rig joint in
+/// `PlatformStanding` or with the state machine off) so `ClientJoints` does not
+/// overwrite their replicated limb CFrames.
 pub(super) fn collect_articulated_rigs(
     cd: &Document,
     humanoid_states: &HashMap<Ref, &'static str>,
@@ -71,7 +115,7 @@ pub(super) fn collect_articulated_rigs(
         };
         if matches!(st, "Ragdoll" | "Physics") {
             out.insert(model);
-        } else if st == "PlatformStanding" {
+        } else if st == "PlatformStanding" || (st != "Dead" && state_machine_off(cd, h)) {
             let root = cd.find_named(model, "HumanoidRootPart").or_else(|| match cd.prop(model, "PrimaryPart") {
                 Some(Variant::Ref(r)) if r.is_some() && cd.exists(r) => Some(r),
                 _ => None,
@@ -1545,7 +1589,11 @@ impl Game {
                 s.physics.humanoid_air_friction(model, &air_parts, false);
             }
             self.sync_client_controller_manager(model);
-            if out.limbs_off {
+            let loose = self
+                .play
+                .as_mut()
+                .is_some_and(|s| sync_loose_limbs(&mut self.doc, &mut s.physics, model, root, state_after, false));
+            if out.limbs_off && !loose {
                 self.hum_state_collide(model, state_after);
             }
             self.hum_sync_collide(model);
@@ -1669,38 +1717,12 @@ impl Game {
         // Live Ragdoll / Physics limb articulation (and PlatformStanding when a
         // ragdoll script has disabled non-root rig joints): split the character
         // into articulated dynamic limb bodies and re-couple on exit.
-        let disabled_rig_joint = matches!(state_after, State::Ragdoll | State::PlatformStanding)
-            && self.has_disabled_rig_joint(model, root);
-        let want_art = matches!(state_after, State::Ragdoll | State::Physics)
-            || (state_after == State::PlatformStanding && disabled_rig_joint);
-        if out.limbs_off && !want_art {
+        let loose = self
+            .play
+            .as_mut()
+            .is_some_and(|s| sync_loose_limbs(&mut self.doc, &mut s.physics, model, root, state_after, true));
+        if out.limbs_off && !loose {
             self.hum_state_collide(model, state_after);
-        }
-        let is_art = self.play.as_ref().is_some_and(|s| s.physics.is_humanoid_articulated(model));
-        if want_art {
-            let ragdoll_synth = state_after == State::Ragdoll && !disabled_rig_joint;
-            if let Some(s) = self.play.as_mut() {
-                let _ = s.physics.set_humanoid_articulated(&mut self.doc, model, root, true, ragdoll_synth);
-            }
-        } else if is_art {
-            if let Some(s) = self.play.as_mut() {
-                let recoupled = s.physics.set_humanoid_articulated(&mut self.doc, model, root, false, false);
-                if let Some((rxf, v_avg)) = recoupled {
-                    let parts: Vec<(Ref, Xform)> = self
-                        .doc
-                        .dom
-                        .descendants_of(model)
-                        .filter(|i| doc::is_a(&i.class, "BasePart"))
-                        .filter_map(|i| {
-                            let r = i.referent();
-                            rustudio_render::scene::xform_of(&self.doc, r).map(|x| (r, x))
-                        })
-                        .collect();
-                    s.physics.add_humanoid(&self.doc, model, root, &parts);
-                    s.physics.teleport_humanoid(model, &rxf);
-                    s.physics.set_velocity(root, v_avg);
-                }
-            }
         }
         self.hum_sync_collide(model);
         out
@@ -2004,13 +2026,6 @@ impl Game {
     /// Whether `Humanoid.EvaluateStateMachine` is enabled (true by default).
     fn evaluate_state_machine(&self, humanoid: Ref) -> bool {
         !matches!(self.owned_humanoid_prop(humanoid, "EvaluateStateMachine"), Some(Variant::Bool(false)))
-    }
-
-    /// Whether a non-root `Motor6D`, `Motor`, or `AnimationConstraint` in `model`
-    /// is explicitly disabled (`Enabled == false`), indicating a script-driven
-    /// ragdoll or joint-broken rig.
-    pub(super) fn has_disabled_rig_joint(&self, model: Ref, root: Ref) -> bool {
-        has_disabled_rig_joint_in_doc(&self.doc, model, root)
     }
 
     /// Updates `ControllerPartSensor` instances attached to the character's

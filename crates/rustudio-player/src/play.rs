@@ -11394,7 +11394,7 @@ impl Game {
             let client_hum_part = |r: Ref| {
                 s.client_sim
                     .physics()
-                    .is_some_and(|p| p.hums.of_part.contains_key(&r))
+                    .is_some_and(|p| p.in_humanoid(r))
             };
             let own: HashSet<Ref> =
                 s.physics.skip.iter().filter_map(|r| s.map.s2c.get(r).copied()).collect();
