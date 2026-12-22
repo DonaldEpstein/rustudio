@@ -414,6 +414,7 @@ mod tests {
             bodies: vec![],
             char_grant: None,
             char_impulses: Vec::new(),
+            kicked: None,
             welcome: Some(("test".into(), player)),
             rtt: None,
             persistent_loaded: false,

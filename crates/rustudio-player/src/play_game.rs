@@ -1072,7 +1072,10 @@ impl Game {
                 }
                 self.game_grab = None;
                 let kicked_player = self.play.as_ref().map(|s| s.player).unwrap_or(player);
-                self.error(format!("Server Kick Message: {msg}; Metadata:"));
+                // (a guest's own end says it: its host only passes the kick on)
+                if !self.play.as_ref().is_some_and(super::PlaySession::network_proxy) {
+                    self.error(format!("Server Kick Message: {msg}; Metadata:"));
+                }
                 // Update client GuiService error state and fire ErrorMessageChanged.
                 let msg_for_lua = msg.clone();
                 self.with_side(Side::Client, |rt, _, _| {
