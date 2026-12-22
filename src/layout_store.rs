@@ -134,7 +134,7 @@ pub struct Layout {
     pub popped: Vec<SavedPopped>,
     /// Where each panel sat last in the main window.
     pub homes: HashMap<String, Home>,
-    /// Per-panel remembered docked size fractions (width for Left/Right, height for Top/Bottom).
+    /// Shared dock edge fractions; older layouts may contain individual panel keys.
     #[serde(default)]
     pub panel_sizes: HashMap<String, crate::panels::PanelSize>,
     pub zoom: Option<f32>,
@@ -816,9 +816,8 @@ mod tests {
 
         let dock = default_dock();
         let mut panels = Panels::default();
-        panels.set_size(Tab::AssetManager, crate::panels::Spot::Right, 0.48);
-        panels.set_size(Tab::Properties, crate::panels::Spot::Right, 0.26);
-        panels.set_size(Tab::Output, crate::panels::Spot::Bottom, 0.32);
+        panels.set_size(crate::panels::Spot::Right, 0.48);
+        panels.set_size(crate::panels::Spot::Bottom, 0.32);
 
         let layout = Layout {
             version: VERSION,
@@ -835,7 +834,7 @@ mod tests {
         );
         assert_eq!(
             restored.saved_size(Tab::Properties, crate::panels::Spot::Right),
-            Some(0.26)
+            Some(0.48)
         );
         assert_eq!(
             restored.saved_size(Tab::Output, crate::panels::Spot::Bottom),

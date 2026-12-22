@@ -236,13 +236,7 @@ impl RustudioApp {
     /// (e.g. Toolbox ↔ Terrain Editor on Left, Output ↔ Assets on Bottom) in
     /// place instead of showing both side-by-side or competing for tab space.
     /// Returns `true` if `tab` was placed/activated in place.
-    pub(super) fn switch_touch_side_panel(
-        &mut self,
-        tab: Tab,
-        sep_w: f32,
-        extra: f32,
-        pixels_per_point: f32,
-    ) -> bool {
+    pub(super) fn switch_touch_side_panel(&mut self, tab: Tab) -> bool {
         let p = crate::panels::placement(tab.key());
         if p.floats || !matches!(p.spot, Spot::Left | Spot::Right | Spot::Bottom) {
             return false;
@@ -285,11 +279,6 @@ impl RustudioApp {
         if competitors.is_empty() {
             return false;
         }
-        for &other in &competitors {
-            if let Some((spot, frac)) = crate::panels::measure_panel_edge_size(&self.dock, other) {
-                self.panels.seed_size(other, spot, frac);
-            }
-        }
         let already = self.dock.find_main_surface_tab(&tab);
         if already.is_none() {
             if let Some(n) = host {
@@ -312,15 +301,6 @@ impl RustudioApp {
                 node: at.0,
                 tab: at.1,
             });
-            let desired = self.panels.desired_size(tab, side);
-            crate::panels::apply_panel_edge_size(
-                &mut self.dock,
-                tab,
-                desired,
-                sep_w,
-                extra,
-                pixels_per_point,
-            );
             return true;
         }
         false
@@ -521,11 +501,11 @@ mod tests {
             crate::panels::place(&mut app.dock, Tab::Toolbox, &app.panels.homes);
         }
         assert!(app.dock.find_main_surface_tab(&Tab::Toolbox).is_some());
-        assert!(app.switch_touch_side_panel(Tab::TerrainEditor, 4.0, 175.0, 1.0));
+        assert!(app.switch_touch_side_panel(Tab::TerrainEditor));
         assert!(app.dock.find_main_surface_tab(&Tab::TerrainEditor).is_some());
         assert!(app.dock.find_main_surface_tab(&Tab::Toolbox).is_none());
         // Switching back to Toolbox replaces Terrain Editor in place.
-        assert!(app.switch_touch_side_panel(Tab::Toolbox, 4.0, 175.0, 1.0));
+        assert!(app.switch_touch_side_panel(Tab::Toolbox));
         assert!(app.dock.find_main_surface_tab(&Tab::Toolbox).is_some());
         assert!(app.dock.find_main_surface_tab(&Tab::TerrainEditor).is_none());
         // Explorer and Properties are a vertical pair on Right and stay open together.
@@ -537,7 +517,7 @@ mod tests {
         }
         assert!(app.dock.find_main_surface_tab(&Tab::Explorer).is_some());
         assert!(app.dock.find_main_surface_tab(&Tab::Properties).is_some());
-        assert!(!app.switch_touch_side_panel(Tab::Properties, 4.0, 175.0, 1.0));
+        assert!(!app.switch_touch_side_panel(Tab::Properties));
         assert!(app.dock.find_main_surface_tab(&Tab::Explorer).is_some());
         assert!(app.dock.find_main_surface_tab(&Tab::Properties).is_some());
         // Healing a saved broken layout with Terrain + Toolbox open simultaneously
@@ -603,7 +583,7 @@ mod tests {
     }
 
     #[test]
-    fn touch_side_panel_switch_retains_each_panels_own_size() {
+    fn touch_side_panel_switch_keeps_the_shared_edge_size() {
         let _mode =
             rustudio_core::rustudio_settings::override_ui_mode_for_thread(Some(false), Some(true));
         let ctx = egui::Context::default();
@@ -627,41 +607,28 @@ mod tests {
         ];
         app.dock_size_tracker.refresh(&app.dock);
         // Simulate first-frame seeding / user resizing AssetManager to 0.48 width.
-        app.panels.set_size(Tab::AssetManager, Spot::Right, 0.48);
+        app.panels.set_size(Spot::Right, 0.48);
 
-        // Switch Right panel from AssetManager to Properties: Properties must use its
-        // own default size (0.24), NOT AssetManager's 0.48.
-        assert!(app.switch_touch_side_panel(Tab::Properties, 4.0, 175.0, 1.0));
+        assert!(app.switch_touch_side_panel(Tab::Properties));
         let (spot, props_frac) =
             crate::panels::measure_panel_edge_size(&app.dock, Tab::Properties).unwrap();
         assert_eq!(spot, Spot::Right);
-        assert!(
-            (props_frac - 0.24).abs() < 1e-3,
-            "Properties should open at its own default size (0.24), got {props_frac}"
-        );
+        assert!((props_frac - 0.48).abs() < 1e-3);
         app.dock_size_tracker.refresh(&app.dock);
 
         // Simulate user resizing Properties to 0.31 width.
         if let Node::Horizontal(s) = &mut app.dock.main_surface_mut()[NodeIndex::root()] {
             s.fraction = 1.0 - 0.31;
         }
-        let (_, changed) =
-            app.dock_size_tracker
-                .sync_after_dock_ui(&mut app.dock, &mut app.panels, 4.0, 175.0, 1.0, true);
-        assert!(changed);
+        assert!(app.dock_size_tracker.sync_after_dock_ui(&app.dock, &mut app.panels, true));
         assert_eq!(app.panels.saved_size(Tab::Properties, Spot::Right), Some(0.31));
 
-        // Switch back to AssetManager: must restore 0.48.
-        assert!(app.switch_touch_side_panel(Tab::AssetManager, 4.0, 175.0, 1.0));
+        assert!(app.switch_touch_side_panel(Tab::AssetManager));
         let (_, am_frac) =
             crate::panels::measure_panel_edge_size(&app.dock, Tab::AssetManager).unwrap();
-        assert!(
-            (am_frac - 0.48).abs() < 1e-3,
-            "AssetManager should restore 0.48, got {am_frac}"
-        );
+        assert!((am_frac - 0.31).abs() < 1e-3);
 
-        // Switch back to Properties: must restore 0.31.
-        assert!(app.switch_touch_side_panel(Tab::Properties, 4.0, 175.0, 1.0));
+        assert!(app.switch_touch_side_panel(Tab::Properties));
         let (_, props_frac2) =
             crate::panels::measure_panel_edge_size(&app.dock, Tab::Properties).unwrap();
         assert!(

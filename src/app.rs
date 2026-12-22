@@ -7145,21 +7145,12 @@ impl RustudioApp {
                 }
             });
         drop(_dock_scope);
-        {
-            let (dock_resized, sizes_changed) = self.dock_size_tracker.sync_after_dock_ui(
-                &mut self.dock,
-                &mut self.panels,
-                dock_sep_w,
-                dock_sep_extra,
-                ctx.pixels_per_point(),
-                egui_dock::is_dragging_separator(&ctx),
-            );
-            if dock_resized {
-                ctx.request_repaint();
-            }
-            if sizes_changed {
-                self.ed.ui.layout_dirty = true;
-            }
+        if self.dock_size_tracker.sync_after_dock_ui(
+            &self.dock,
+            &mut self.panels,
+            egui_dock::is_dragging_separator(&ctx),
+        ) {
+            self.ed.ui.layout_dirty = true;
         }
         self.reset_document_tabs();
         if self.ed.viewport_fullscreen.take_reopen_panels() {
@@ -7196,7 +7187,7 @@ impl RustudioApp {
                     node = parent;
                 }
                 if let Some((spot, frac)) = crate::panels::measure_panel_edge_size(&self.dock, Tab::Toolbox) {
-                    self.panels.set_size(Tab::Toolbox, spot, frac);
+                    self.panels.set_size(spot, frac);
                 }
             }
         }
@@ -7215,49 +7206,15 @@ impl RustudioApp {
             match (found, open) {
                 (Some(_), false) => {
                     if let Some((spot, frac)) = crate::panels::measure_panel_edge_size(&self.dock, tab) {
-                        self.panels.seed_size(tab, spot, frac);
+                        self.panels.seed_size(spot, frac);
                     }
                     self.panels.take(&mut self.dock, &tab);
                 }
                 (Some(Location::Main(at)), true) => {
-                    if touch_desktop
-                        && self.switch_touch_side_panel(
-                            tab,
-                            dock_sep_w,
-                            dock_sep_extra,
-                            ctx.pixels_per_point(),
-                        )
-                    {
+                    if touch_desktop && self.switch_touch_side_panel(tab) {
                         ctx.request_repaint();
                     } else {
-                        let prev_active = self.dock.main_surface()[at.node]
-                            .get_leaf()
-                            .and_then(|l| l.tabs().get(l.active.0).copied());
-                        if let Some(prev) = prev_active.filter(|&p| p != tab) {
-                            if let Some((spot, frac)) =
-                                crate::panels::measure_panel_edge_size(&self.dock, prev)
-                            {
-                                self.panels.seed_size(prev, spot, frac);
-                            }
-                        }
                         let _ = self.dock.set_active_tab(at);
-                        if prev_active.is_some_and(|p| p != tab) {
-                            if let Some((spot, _)) =
-                                crate::panels::measure_panel_edge_size(&self.dock, tab)
-                            {
-                                let desired = self.panels.desired_size(tab, spot);
-                                if crate::panels::apply_panel_edge_size(
-                                    &mut self.dock,
-                                    tab,
-                                    desired,
-                                    dock_sep_w,
-                                    dock_sep_extra,
-                                    ctx.pixels_per_point(),
-                                ) {
-                                    ctx.request_repaint();
-                                }
-                            }
-                        }
                     }
                 }
                 (Some(Location::Popped(i, at)), true) => {
@@ -7305,14 +7262,7 @@ impl RustudioApp {
                         } else {
                             self.panels.pop_out(tab, [420.0, 520.0], None);
                         }
-                    } else if touch_desktop
-                        && self.switch_touch_side_panel(
-                            tab,
-                            dock_sep_w,
-                            dock_sep_extra,
-                            ctx.pixels_per_point(),
-                        )
-                    {
+                    } else if touch_desktop && self.switch_touch_side_panel(tab) {
                         ctx.request_repaint();
                     } else {
                         let before_edges = crate::panels::occupied_edges(&self.dock);
@@ -7331,6 +7281,8 @@ impl RustudioApp {
                                         node,
                                         tab: tab_idx,
                                     });
+                                }
+                                if was_empty {
                                     let desired = self.panels.desired_size(tab, spot);
                                     if crate::panels::apply_panel_edge_size(
                                         &mut self.dock,
