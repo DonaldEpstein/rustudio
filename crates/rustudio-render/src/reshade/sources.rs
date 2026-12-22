@@ -146,7 +146,7 @@ fn date() -> [f64; 4] {
     if rustudio_core::deterministic() {
         return [2026.0, 1.0, 1.0, 43_200.0];
     }
-    let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let seconds = rustudio_core::time::SystemTime::now().duration_since(rustudio_core::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let [year, month, day] = civil(seconds / 86_400);
     [year as f64, month as f64, day as f64, (seconds % 86_400) as f64]
 }

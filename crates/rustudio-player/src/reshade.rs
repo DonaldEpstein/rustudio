@@ -20,10 +20,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use eframe::egui_wgpu;
 use rustudio_core::rustudio_settings;
+use rustudio_core::time::{Duration, Instant};
 use rustudio_render::render::Renderer;
 use rustudio_render::reshade::{self, fx, Config, Status};
 use serde::{Deserialize, Serialize};

@@ -159,12 +159,13 @@ culling stages off (`occlusion`, `frustum`, `lod`, `distance` or `all`),
 and `RUSTUDIO_CULL_OFF_FILE=PATH` reads the same list from PATH every
 frame while it exists, to compare one view with and without a stage.
 `RUSTUDIO_RESHADE_PATH=FOLDERS` and `RUSTUDIO_RESHADE_PRESET=FILE.ini` run
-ReShade effects on the 3D view for one run: the folders hold `.fx` and `.fxh`
-files and textures (several are separated as in `PATH`), and the preset is
-ReShade's own format, e.g. `Techniques=Invert@Invert.fx`. Both are needed,
-and a place never turns effects on. What an effect does wrong is in the
-diagnostic log. Vulkan, DirectX 12 and Metal only
-(crates/rustudio-render/src/reshade).
+ReShade effects on the 3D view for one run, instead of the ones chosen in
+Window > 3D > ReShade Effects, and save nothing: the folders hold `.fx` and
+`.fxh` files and textures (several are separated as in `PATH`), and the
+preset is ReShade's own format, e.g. `Techniques=Invert@Invert.fx`. Both are
+needed, and a place never turns effects on. What an effect does wrong is in
+the panel and in the diagnostic log. Vulkan, DirectX 12 and Metal only
+(crates/rustudio-render/src/reshade, crates/rustudio-player/src/reshade.rs).
 
 On macOS there is no gamescope: `--screenshot`, `--self-test` and `--bench`
 open a normal window (keep it in front; macOS slows down hidden windows).

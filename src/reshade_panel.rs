@@ -6,7 +6,7 @@
 //! (crates/rustudio-player/src/reshade.rs); closing the panel leaves the
 //! effects on.
 
-use egui::{Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, RichText, Sense, Stroke, Vec2};
+use egui::{RichText, Sense, Vec2};
 use rustudio_engine::{theme, ti};
 
 use crate::app::Editor;
@@ -60,6 +60,7 @@ mod desktop {
     use std::path::PathBuf;
     use std::sync::Arc;
 
+    use egui::{Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, Stroke};
     use rustudio_player::reshade::{EffectInfo, Effects, Row};
     use rustudio_render::reshade::fx::{self, Annotations, Preset, Severity, Uniform};
     use rustudio_render::reshade::{is_fixed_definition, Status};
@@ -248,7 +249,8 @@ mod desktop {
             });
         }
         if !effects.blamed.is_empty() {
-            let names = effects.blamed.join(", ");
+            let names: Vec<&str> = effects.blamed.iter().map(|n| n.split('@').next().unwrap_or(n)).collect();
+            let names = names.join(", ");
             let text = format!(
                 "Effects are off: rustudio ended while these were starting: {names}. If the screen froze, \
                  one of them is too much for this GPU."
