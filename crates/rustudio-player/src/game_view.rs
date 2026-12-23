@@ -10342,6 +10342,12 @@ mod decal_tests {
             Variant::Bool(false),
         );
         let ws = doc.workspace().expect("Workspace");
+        // The new place's own parts are Plastic, whose pack a worker thread
+        // loads: they would wait for it for as long as the worker is busy.
+        for name in ["Baseplate", "SpawnLocation"] {
+            let r = doc.find_named(ws, name).expect(name);
+            doc.dom.destroy(r);
+        }
         // Three distinct baseplate/part materials, more than MATERIAL_LAYERS_PER_FRAME.
         let materials = [848u32, 528u32, 816u32]; // Brick, WoodPlanks, Concrete
         let mut parts = Vec::new();
