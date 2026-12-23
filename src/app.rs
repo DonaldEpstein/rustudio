@@ -6292,10 +6292,7 @@ impl RustudioApp {
         self.ed.sim_rate_counter.reset();
         self.ed.mcp.on_resumed();
         self.ed.on_app_resumed(suspended_for);
-        self.ed
-            .game
-            .account
-            .refresh_avatar_if_stale(std::time::Duration::from_secs(15));
+        self.ed.game.account.window_shown();
         #[cfg(target_os = "android")]
         {
             // Android's `suspended()` evicts loose textures to avoid LMK kills;
@@ -6509,6 +6506,9 @@ impl RustudioApp {
             ctx.request_repaint();
         }
         self.watchdog.begin(ctx.input(|i| !i.viewport().minimized.unwrap_or(false)) && (self.ed.game.play.is_some() || self.ed.harness.run.screenshot.is_some()));
+        if self.ed.harness.plain() && ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
+            self.ed.game.account.window_shown();
+        }
         let ed = &mut self.ed;
         // Files opened from Finder (double-click, Open With, the Dock icon).
         #[cfg(target_os = "macos")]
