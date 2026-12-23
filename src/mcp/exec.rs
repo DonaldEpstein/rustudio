@@ -841,10 +841,16 @@ impl Editor {
             self.mcp_sync_buffer(r, src);
             self.mcp_flush_live_edits();
         }
-        if let Some(name) = &rename {
+        let renamed = rename.as_ref().map(|name| {
             self.game.doc.rename(r, name);
-        }
-        Ok(ToolResult::text(format!("Set {n} value(s){} on {}", if rename.is_some() { " and renamed it" } else { "" }, tree::path(&self.game.doc, r))))
+            self.game.doc.dom.get_by_ref(r).is_some_and(|i| &i.name == name)
+        });
+        let note = match renamed {
+            Some(true) => " and renamed it",
+            Some(false) => " (its name is fixed)",
+            None => "",
+        };
+        Ok(ToolResult::text(format!("Set {n} value(s){note} on {}", tree::path(&self.game.doc, r))))
     }
 
     /// An open script tab shows the new Source.

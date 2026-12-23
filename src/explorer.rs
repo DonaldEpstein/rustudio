@@ -267,8 +267,14 @@ impl ExplorerState {
 
     /// Starts an inline rename of `r`, expanding its ancestors, scrolling it
     /// into view, and marking the rename field to focus + select all text.
+    /// A singleton (Terrain) keeps its name, so it opens no field.
     pub fn start_rename(&mut self, doc: &Document, r: Ref) -> bool {
-        let Some(name) = doc.dom.get_by_ref(r).map(|i| i.name.clone()) else {
+        let Some(name) = doc
+            .dom
+            .get_by_ref(r)
+            .filter(|i| !rustudio_core::doc::is_singleton(&i.class))
+            .map(|i| i.name.clone())
+        else {
             return false;
         };
         self.expand_ancestors(doc, r);
@@ -1731,7 +1737,7 @@ impl Editor {
                 actions.push(RowAction::Action("delete"));
                 ui.close();
             }
-            if item(ui, "Rename", true) {
+            if item(ui, "Rename", !rustudio_core::doc::is_singleton(&class)) {
                 actions.push(RowAction::StartRename(r));
                 ui.close();
             }
@@ -2294,6 +2300,16 @@ mod tests {
         st.filter = "SearchCountTest".into();
         let (_, _, matches) = flatten(&doc, &st);
         assert_eq!(matches, HashSet::from([hit]));
+    }
+
+    #[test]
+    fn terrain_opens_no_rename_field() {
+        let doc = Document::new_place();
+        let ws = doc.default_parent();
+        let terrain = doc.find_child(ws, "Terrain").unwrap();
+        let mut st = ExplorerState::default();
+        assert!(!st.start_rename(&doc, terrain));
+        assert!(st.renaming.is_none());
     }
 
     #[test]
