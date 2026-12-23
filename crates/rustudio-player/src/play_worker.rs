@@ -5291,8 +5291,11 @@ mod server_mailbox_tests {
                 _ => None,
             }
         };
-        play_until(&mut game, "the client hears the server", |g| beat(g).is_some_and(|b| b > 15));
         let identity = rustudio_engine::runtime::security::COMMAND;
+        // (the view shows the server until the client's first frame is there)
+        play_until(&mut game, "the client is shown", |g| {
+            g.play_thread.as_ref().is_some_and(|t| t.main_showing_local_client) && beat(g).is_some_and(|b| b > 15)
+        });
         assert_eq!(game.threaded_luau_client(0, "assert(workspace:GetAttribute('Beat') > 15)", identity), None);
         for stall in [0.2, 2.0] {
             let wait = format!("local t = os.clock() while os.clock() - t < {stall} do end");

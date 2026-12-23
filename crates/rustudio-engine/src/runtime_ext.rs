@@ -14947,6 +14947,7 @@ mod tests {
             fire_layout_changes(lua).unwrap();
             rt.dispatch();
         };
+        let _faces = crate::gui::hold_text_faces();
         let worked_out = || ABS_WORKED_OUT.with(|n| n.replace(0));
         exec(r#"
             screen = Instance.new("ScreenGui", game:GetService("Players"):FindFirstChildOfClass("Player").PlayerGui)
@@ -15123,6 +15124,7 @@ mod tests {
             fire_layout_changes(lua).unwrap();
             rt.dispatch();
         };
+        let _faces = crate::gui::hold_text_faces();
         let worked_out = || ABS_WORKED_OUT.with(|n| n.replace(0));
         exec(r#"
             local screen = Instance.new("ScreenGui", workspace)
@@ -17771,6 +17773,7 @@ print("READY")
         w.input.gui_layout_gen = 1;
         rt.enter(w);
 
+        let _faces = crate::gui::hold_text_faces();
         let worked_out = || ABS_WORKED_OUT.with(|n| n.replace(0));
         let _ = worked_out();
 
