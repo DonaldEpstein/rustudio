@@ -4257,7 +4257,10 @@ impl Editor {
                     self.show_start_page();
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                std::process::exit(0)
+                {
+                    crate::drain_render_thread();
+                    std::process::exit(0)
+                }
             }
             PendingAction::Restart => self.restart(),
             PendingAction::RecoverAutoSave(entry) => self.recover_autosave(*entry),
@@ -4300,7 +4303,10 @@ impl Editor {
             let exe = crate::update::launch_exe()
                 .unwrap_or_else(|_| PathBuf::from("rustudio"));
             match std::process::Command::new(&exe).args(&args).spawn() {
-                Ok(_) => std::process::exit(0),
+                Ok(_) => {
+                    crate::drain_render_thread();
+                    std::process::exit(0)
+                }
                 Err(e) => self.error(format!("Restart failed: couldn't start {}: {e}", exe.display())),
             }
         }
