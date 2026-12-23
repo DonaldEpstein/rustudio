@@ -262,7 +262,7 @@ impl Workers {
     }
 
     fn enter(&'static self) -> Option<GpuWork> {
-        #[cfg(test)]
+        #[cfg(not(target_arch = "wasm32"))]
         quiesce_at_exit();
         let mut w = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if w.1 {
@@ -311,9 +311,10 @@ pub fn is_exiting() -> bool {
     WORKERS.state.lock().unwrap_or_else(|e| e.into_inner()).1
 }
 
-/// The test harness returns from `main` without [`quiesce`]. (Again for each
-/// worker: a driver loaded since would otherwise be taken down first.)
-#[cfg(test)]
+/// The test harness and `std::process::exit` paths return without [`quiesce`].
+/// Register once per worker entry (LIFO `atexit`) so driver teardown waits for
+/// any live background GPU worker (e.g. `lightgrid-build`).
+#[cfg(not(target_arch = "wasm32"))]
 fn quiesce_at_exit() {
     unsafe extern "C" {
         fn atexit(f: extern "C" fn()) -> std::ffi::c_int;
