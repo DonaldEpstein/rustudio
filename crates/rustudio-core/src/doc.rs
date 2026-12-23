@@ -6902,12 +6902,13 @@ fn property_aliases(
             }
         }
     }
-    // Content -> Legacy ContentId twin (skip object-backed EditableImage/EditableMesh Content).
+    // Content -> Legacy ContentId twin (object-backed EditableImage/EditableMesh clears the legacy URI).
     if name.ends_with("Content")
         && class_has_prop_type(class, name, rbx_dom_weak::types::VariantType::Content)
     {
         let uri = match value {
-            Variant::Content(c) if c.as_object().is_none() => Some(c.as_uri().unwrap_or("").to_string()),
+            Variant::Content(c) if c.as_object().is_some() => Some(String::new()),
+            Variant::Content(c) => Some(c.as_uri().unwrap_or("").to_string()),
             Variant::String(s) => Some(s.clone()),
             _ => None,
         };

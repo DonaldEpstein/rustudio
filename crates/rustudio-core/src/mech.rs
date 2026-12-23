@@ -267,6 +267,9 @@ pub fn setter_clamp(class: &str, prop: &str, v: f32) -> Option<f32> {
         // Humanoid.MaxHealth: below 0 or NaN stores 0 (Studio 0.750, measured:
         // -1 and 0/0 both read back 0).
         ("Humanoid", "MaxHealth") => v.max(0.0),
+        ("SurfaceAppearance", "EmissiveStrength") => {
+            if v.is_nan() { 0.0 } else { v.max(0.0) }
+        }
         ("Fire" | "Smoke" | "Sparkles" | "Explosion" | "ParticleEmitter" | "Beam" | "Trail", "LocalTransparencyModifier") => {
             v.clamp(0.0, 1.0)
         }
@@ -313,6 +316,10 @@ pub const ENV_SPEC_ROUGHNESS: f32 = ENV_ROUGH_BASE + ENV_ROUGH_SCALE * 0.6; // P
 pub const ENV_SPEC_LOD_SPAN: f32 = 5.0; // the sky reflection reads the skybox at mip (coarsest − this × (1 − roughness)); Studio's part FS reads its prefiltered cube at roughness × 5 (ShadowMap part FS)
 pub const ENV_DIFFUSE_GAIN: f32 = 1.0; // EnvironmentDiffuseScale × skybox irradiance × this (calibrated against Studio)
 pub const TEXTURE_ANISOTROPY: u16 = 8; // part textures: mipmapped, trilinear, 8× anisotropic, no mip bias. Studio binds material maps with filter 2 and anisotropy 0 = the device default, which a running offline Studio holds at 8; Vulkan's sampler has mipLodBias 0
+/// SurfaceAppearance ResampleMode=Pixelated anti-aliased texel-edge filter width (in screen pixels).
+pub const SURFACE_PIXELATED_FILTER_WIDTH: f32 = 0.6;
+/// Upper clamp applied to SurfaceAppearance.EmissiveStrength during shading.
+pub const SURFACE_EMISSIVE_STRENGTH_MAX: f32 = 255.0;
 pub const LIGHT_TEST_TOLERANCE: u8 = 8; // self-test: lit colours within this many levels (0-255) of Studio's
 // Light grid skylight (lightgrid.rs; Studio measurements "Light grid
 // (skylight)"): read from Studio and a running Studio.

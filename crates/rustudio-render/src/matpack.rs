@@ -355,6 +355,8 @@ pub struct Pixels {
     pub height: Vec<u8>,
     /// Linear RG8 mip chain (emissive mask, terrain tint mask).
     pub emission_tint: Vec<u8>,
+    /// Optional SurfaceAppearance emissive mask decoded from a TexturePack XML `<emissive>` entry.
+    pub emissive: Option<rustudio_core::texture::Rgba>,
     _held: Held,
 }
 
@@ -909,6 +911,7 @@ pub fn seed_ready_pack_for_test(pack: u64, color: u32) {
         surface: vec![128u8; texels * 4],
         height: vec![128u8; texels],
         emission_tint: vec![0u8; texels * 2],
+        emissive: None,
         _held: Held::new(),
     };
     let maps = Arc::new(Maps::new(pack, [true, true, true, false, false], color, pixels));
@@ -996,6 +999,7 @@ fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String>
                 surface,
                 height: vec![128u8; n],
                 emission_tint: vec![0u8; n * 2],
+                emissive: None,
                 _held: Held::new(),
             },
         ));
@@ -1077,6 +1081,7 @@ fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String>
         surface,
         height: height_level0,
         emission_tint,
+        emissive: None,
         _held: Held::new(),
     }))
 }
@@ -1711,7 +1716,7 @@ fn build_acr(pack: u64) -> Result<([bool; 5], Pixels), String> {
         }
     }
     let has_metal = surface.chunks_exact(4).any(|pixel| pixel[3] != 0);
-    Ok(([true, true, true, has_metal, true], Pixels { size: LAYER_SIZE, size_y: LAYER_SIZE, source_maps: None, albedo, surface, height, emission_tint, _held: Held::new() }))
+    Ok(([true, true, true, has_metal, true], Pixels { size: LAYER_SIZE, size_y: LAYER_SIZE, source_maps: None, albedo, surface, height, emission_tint, emissive: None, _held: Held::new() }))
 }
 
 fn resized_2d(img: rustudio_core::texture::Rgba, w: u32, h: u32) -> rustudio_core::texture::Rgba {
@@ -1766,19 +1771,20 @@ fn build_surface_appearance_loose(source: &rustudio_core::texture_pack::Pack) ->
     let normal = fetch(source.normal);
     let rough = fetch(source.roughness);
     let metal = fetch(source.metalness);
+    let emissive = fetch(source.emissive);
     // If the pack explicitly declares a ColorMap and it failed to download or
     // decode (e.g. still moderating right after mesh upload), fail the pack so
     // it isn't permanently cached as Ready with an all-zero transparent albedo.
     if source.color.is_some() && color.is_none() {
         return Err("SurfaceAppearance pack color map unavailable".into());
     }
-    if color.is_none() && normal.is_none() && rough.is_none() && metal.is_none() {
+    if color.is_none() && normal.is_none() && rough.is_none() && metal.is_none() && emissive.is_none() {
         return Err("SurfaceAppearance pack has no decodable loose maps".into());
     }
     let (mut w, mut h) = if let Some(c) = &color {
         (c.width.max(1), c.height.max(1))
     } else {
-        [&normal, &rough, &metal]
+        [&normal, &rough, &metal, &emissive]
             .into_iter()
             .flatten()
             .fold((1u32, 1u32), |(mw, mh), im| (mw.max(im.width), mh.max(im.height)))
@@ -1813,7 +1819,7 @@ fn build_surface_appearance_loose(source: &rustudio_core::texture_pack::Pack) ->
         surface_top[i * 4 + 2] = px(&rough, 0, 255);
         surface_top[i * 4 + 3] = px(&metal, 0, 0);
     }
-    let found = [color.is_some(), normal.is_some(), rough.is_some(), metal.is_some(), false];
+    let found = [color.is_some(), normal.is_some(), rough.is_some(), metal.is_some(), emissive.is_some()];
     // Level 0 only: `add_texture_surface` generates both mip chains on the GPU.
     Ok((
         found,
@@ -1825,6 +1831,7 @@ fn build_surface_appearance_loose(source: &rustudio_core::texture_pack::Pack) ->
             surface: surface_top,
             height: Vec::new(),
             emission_tint: Vec::new(),
+            emissive,
             _held: Held::new(),
         },
     ))
@@ -1869,8 +1876,12 @@ fn build_surface_appearance_acr(pack: u64) -> Result<([bool; 5], Pixels), String
             }
         }
         let has_metal = surface.chunks_exact(4).any(|pixel| pixel[3] != 0);
+        let emissive = source.emissive.and_then(|id| {
+            let bytes = rustudio_core::assets::public_cached(id).ok()?;
+            rustudio_core::texture::decode(&bytes).ok()
+        });
         Ok((
-            [true, true, true, has_metal, false],
+            [true, true, true, has_metal, emissive.is_some()],
             Pixels {
                 size: max_w,
                 size_y: max_h,
@@ -1879,6 +1890,7 @@ fn build_surface_appearance_acr(pack: u64) -> Result<([bool; 5], Pixels), String
                 surface,
                 height: Vec::new(),
                 emission_tint: Vec::new(),
+                emissive,
                 _held: Held::new(),
             },
         ))

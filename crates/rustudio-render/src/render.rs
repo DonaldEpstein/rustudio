@@ -858,9 +858,11 @@ pub struct PartDraw {
     /// Material texture array layer (-1: none, draw flat).
     pub mat_layer: i32,
     /// Drawn with a SurfaceAppearance: its Color (sRGB, clamped 0..1), which
-    /// multiplies the ColorMap texel before squaring (Studio's
-    /// SurfaceAppearanceFS); None for every other part.
+    /// multiplies the ColorMap texel before squaring; None for every other part.
     pub surface_tint: Option<[f32; 3]>,
+    /// SurfaceAppearance ResampleMode == Pixelated: crisp texel-grid sampling
+    /// across all surface texture maps without extra texture copies or samplers.
+    pub tex_pixelated: bool,
     /// BasePart.CastShadow: false keeps it out of the sun's shadow map.
     pub cast_shadow: bool,
 }
@@ -3519,6 +3521,291 @@ mod cull_tests {
             }
         }
     }
+
+    fn make_sa_quad(r: &mut Renderer, device: &wgpu::Device) -> u32 {
+        let pos = [
+            Vec3::new(-0.5, -0.5, 0.0), Vec3::new(0.5, -0.5, 0.0), Vec3::new(0.5, 0.5, 0.0),
+            Vec3::new(-0.5, -0.5, 0.0), Vec3::new(0.5, 0.5, 0.0), Vec3::new(-0.5, 0.5, 0.0),
+        ];
+        let uv = [
+            glam::Vec2::new(0.0, 1.0), glam::Vec2::new(1.0, 1.0), glam::Vec2::new(1.0, 0.0),
+            glam::Vec2::new(0.0, 1.0), glam::Vec2::new(1.0, 0.0), glam::Vec2::new(0.0, 0.0),
+        ];
+        r.add_mesh(device, &pos, &[Vec3::Z; 6], &uv)
+    }
+
+    fn draw_sa_scene(
+        r: &mut Renderer,
+        rs: &egui_wgpu::RenderState,
+        size: [u32; 2],
+        ambient: [f32; 3],
+        sun: [f32; 3],
+    ) -> Vec<u8> {
+        let cam = Vec3::new(0.0, 0.0, 8.0);
+        let dir = -Vec3::Z;
+        let view = Mat4::look_to_rh(cam, dir, Vec3::Y);
+        let view_rel = Mat4::look_to_rh(Vec3::ZERO, dir, Vec3::Y);
+        let aspect = size[0] as f32 / size[1] as f32;
+        let proj = Mat4::perspective_rh(1.0, aspect, 0.1, 100.0);
+        let proj_rev = Mat4::perspective_infinite_reverse_rh(1.0, aspect, 0.1);
+        let mut globals: Globals = bytemuck::Zeroable::zeroed();
+        globals.view_proj = (proj_rev * view_rel).to_cols_array_2d();
+        globals.cam_pos = [cam.x, cam.y, cam.z, 0.0];
+        globals.ambient = [ambient[0], ambient[1], ambient[2], 0.0];
+        globals.sun_dir = [0.0, 0.0, 1.0, 1.0];
+        globals.sun_color = [sun[0], sun[1], sun[2], 0.0];
+        globals.outdoor = [0.0, 0.0, 0.0, 1.0];
+        globals.params = [0.0, 1.0, 0.0, 0.0];
+        let cascades = crate::sun_shadow::cascades(cam, dir, [0.5 * aspect, 0.5], Vec3::Y, 0.2);
+        let frame = Frame {
+            globals,
+            postfx: Default::default(),
+            quality: None,
+            cull_view_proj: proj * view,
+            fov_y: 1.0,
+            lights: &[],
+            shadows: false,
+            immediate_shadows: false,
+            sun_cascades: cascades,
+            lines: &[],
+            sky: false,
+            water: Default::default(),
+            clouds: None,
+            probe: None,
+            wireframe: false,
+            adorn: &[],
+        };
+        r.render(rs, size, &frame);
+        r.finish_frame(rs);
+        crate::render_thread::wait();
+        r.read_frame(rs).expect("read_frame").2
+    }
+
+    /// Enlarged 2x2 ColorMap + different-size 4x4 EmissiveMask rendered side by
+    /// side in one frame sharing one texture slot: Pixelated produces hard edges
+    /// snapped to the ColorMap grid on both maps, while Default blends smoothly.
+    #[test]
+    fn surface_appearance_resample_mode_pixelated_vs_default_side_by_side() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else { return };
+        let quad = make_sa_quad(&mut r, &rs.device);
+
+        // 2x2 ColorMap: top row = red | blue; bottom row = uniform mid-grey | mid-grey.
+        let cmap: [u8; 2 * 2 * 4] = [
+            255, 20, 20, 255,   20, 20, 255, 255,
+            180, 180, 180, 255, 180, 180, 180, 255,
+        ];
+        // 4x4 EmissiveMask (different size from 2x2 ColorMap):
+        // top 2 rows = 0 (unlit ColorMap comparison);
+        // bottom 2 rows = [0, 0, 255, 0] across the 4 columns so:
+        //  - snapped to 2x2 ColorMap grid: left half (u=0.25) is 0, right half (u=0.75) is uniform ~128 across u=0.60 and u=0.90;
+        //  - default bilinear: u=0.625 is bright (~255) and u=0.875 is dark (~0).
+        let mut emask = [0u8; 4 * 4 * 4];
+        for row in 2..4 {
+            let idx = (row * 4 + 2) * 4;
+            emask[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+        let tex = r.add_texture_emissive(&rs.device, &rs.queue, 2, 2, &cmap, Some((4, 4, &emask)));
+        r.flush_pending_mips(&rs.device, &rs.queue);
+
+        let make_quad = |x: f32, pixelated: bool| PartDraw {
+            custom_mesh: Some(quad),
+            texture: Some(tex),
+            tex_mode: TexMode::Over,
+            surface_tint: Some([1.0, 1.0, 1.0]),
+            tex_pixelated: pixelated,
+            emissive: [2.5, 2.5, 2.5],
+            color: [1.0, 1.0, 1.0],
+            alpha: 1.0,
+            ..part(block, MeshKind::Block, Vec3::new(x, 0.0, 0.0), Vec3::new(6.0, 6.0, 0.1))
+        };
+        // Both quads share the exact same texture slot in one frame.
+        r.set_item(Ref::new(), vec![make_quad(-4.0, true)]);
+        r.set_item(Ref::new(), vec![make_quad(4.0, false)]);
+
+        let (w, h) = (256usize, 128usize);
+        let img = draw_sa_scene(&mut r, &rs, [w as u32, h as u32], [0.55, 0.55, 0.55], [0.0, 0.0, 0.0]);
+        let px = |x: usize, y: usize| -> [u8; 3] {
+            let i = (y * w + x) * 4;
+            [img[i], img[i + 1], img[i + 2]]
+        };
+        // Helper: map quad-local (u, v) in [0, 1] for quad at world center `cx` (width 6, height 6, z=0).
+        let half_h = 8.0 * 0.5f32.tan();
+        let half_w = half_h * (w as f32 / h as f32);
+        let at_uv = |cx: f32, u: f32, v: f32| -> [u8; 3] {
+            let wx = cx + (u - 0.5) * 6.0;
+            let wy = (0.5 - v) * 6.0;
+            let sx = (((wx / half_w) * 0.5 + 0.5) * w as f32).round() as usize;
+            let sy = (((0.5 - (wy / half_h) * 0.5)) * h as f32).round() as usize;
+            px(sx.min(w - 1), sy.min(h - 1))
+        };
+
+        // 1. ColorMap (top half, v = 0.25): hard red/blue edge on Pixelated vs blend on Default.
+        let pix_l = at_uv(-4.0, 0.40, 0.25);
+        let pix_r = at_uv(-4.0, 0.60, 0.25);
+        let def_l = at_uv(4.0, 0.40, 0.25);
+        let def_r = at_uv(4.0, 0.60, 0.25);
+        assert!(pix_l[0] > pix_l[2].saturating_add(100), "Pixelated left should be pure red: {pix_l:?}");
+        assert!(pix_r[2] > pix_r[0].saturating_add(100), "Pixelated right should be pure blue: {pix_r:?}");
+        assert!(
+            def_l[2] > pix_l[2].saturating_add(25) && def_r[0] > pix_r[0].saturating_add(25),
+            "Default should bilinearly blend across midpoint: pix=({pix_l:?},{pix_r:?}) def=({def_l:?},{def_r:?})",
+        );
+
+        // 2. 4x4 EmissiveMask (bottom half, v = 0.75) with 2x2 ColorMap:
+        //    Pixelated snaps the 4x4 mask to the 2x2 ColorMap grid (u=0.40 dark, u=0.60 and u=0.90 equal & bright).
+        let pix_em_l = at_uv(-4.0, 0.40, 0.75)[0];
+        let pix_em_r1 = at_uv(-4.0, 0.60, 0.75)[0];
+        let pix_em_r2 = at_uv(-4.0, 0.90, 0.75)[0];
+        let def_em_peak = at_uv(4.0, 0.625, 0.75)[0];
+        let def_em_trough = at_uv(4.0, 0.875, 0.75)[0];
+        assert!(
+            pix_em_r1 > pix_em_l.saturating_add(30),
+            "Pixelated emissive should jump across ColorMap midpoint: l={pix_em_l} r1={pix_em_r1}",
+        );
+        assert!(
+            pix_em_r1.abs_diff(pix_em_r2) <= 8,
+            "Pixelated 4x4 emissive should snap to 2x2 ColorMap grid: r1={pix_em_r1} r2={pix_em_r2}",
+        );
+        assert!(
+            def_em_peak > def_em_trough.saturating_add(40),
+            "Default 4x4 emissive should vary across 4x4 sub-texels: peak={def_em_peak} trough={def_em_trough}",
+        );
+    }
+
+    /// Emissive adds to lighting and multiplies final linear albedo (`base`),
+    /// respecting SurfaceAppearance.Color and Part.Color (Overlay) even in pitch dark.
+    #[test]
+    fn surface_appearance_emissive_multiplies_final_albedo() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else { return };
+        let quad = make_sa_quad(&mut r, &rs.device);
+
+        let white = [255u8; 4 * 4];
+        let transp = [0u8; 4 * 4];
+        let mask = [255u8; 4 * 4];
+        let tex_white = r.add_texture_emissive(&rs.device, &rs.queue, 2, 2, &white, Some((2, 2, &mask)));
+        let tex_transp = r.add_texture_emissive(&rs.device, &rs.queue, 2, 2, &transp, Some((2, 2, &mask)));
+        r.flush_pending_mips(&rs.device, &rs.queue);
+
+        // Left: white ColorMap tinted red by SurfaceAppearance.Color -> red emission.
+        r.set_item(Ref::new(), vec![PartDraw {
+            custom_mesh: Some(quad),
+            texture: Some(tex_white),
+            tex_mode: TexMode::Over,
+            surface_tint: Some([1.0, 0.0, 0.0]),
+            emissive: [2.0, 2.0, 2.0],
+            color: [1.0, 1.0, 1.0],
+            alpha: 1.0,
+            ..part(block, MeshKind::Block, Vec3::new(-4.0, 0.0, 0.0), Vec3::new(5.0, 5.0, 0.1))
+        }]);
+        // Right: transparent ColorMap in Overlay over green Part.Color -> green emission.
+        r.set_item(Ref::new(), vec![PartDraw {
+            custom_mesh: Some(quad),
+            texture: Some(tex_transp),
+            tex_mode: TexMode::Over,
+            surface_tint: Some([1.0, 1.0, 1.0]),
+            emissive: [2.0, 2.0, 2.0],
+            color: [0.0, 1.0, 0.0],
+            alpha: 1.0,
+            ..part(block, MeshKind::Block, Vec3::new(4.0, 0.0, 0.0), Vec3::new(5.0, 5.0, 0.1))
+        }]);
+
+        let (w, h) = (160usize, 80usize);
+        let img = draw_sa_scene(&mut r, &rs, [w as u32, h as u32], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
+        let half_h = 8.0 * 0.5f32.tan();
+        let half_w = half_h * (w as f32 / h as f32);
+        let sample_x = |wx: f32| -> [u8; 3] {
+            let sx = (((wx / half_w) * 0.5 + 0.5) * w as f32).round() as usize;
+            let sy = h / 2;
+            let i = (sy * w + sx) * 4;
+            [img[i], img[i + 1], img[i + 2]]
+        };
+        let left = sample_x(-4.0);
+        let right = sample_x(4.0);
+        assert!(left[0] > 140 && left[1] < 15 && left[2] < 15, "tinted SA emissive must glow red: {left:?}");
+        assert!(right[1] > 140 && right[0] < 15 && right[2] < 15, "overlay-part SA emissive must glow green: {right:?}");
+    }
+
+    /// All four AlphaModes (Overlay, Transparency at alpha=1 and alpha=0.5,
+    /// TintMask, Opaque) produce distinct expected results on half-transparent ColorMap.
+    #[test]
+    fn surface_appearance_alpha_modes() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else { return };
+        let quad = make_sa_quad(&mut r, &rs.device);
+
+        // 2x2 ColorMap: left half alpha=0 (transparent white), right half alpha=255 (opaque white).
+        let cmap: [u8; 2 * 2 * 4] = [
+            255, 255, 255, 0,   255, 255, 255, 255,
+            255, 255, 255, 0,   255, 255, 255, 255,
+        ];
+        let tex = r.add_texture(&rs.device, &rs.queue, 2, 2, &cmap);
+        r.flush_pending_mips(&rs.device, &rs.queue);
+
+        // Bright blue backdrop behind all quads.
+        r.set_item(Ref::new(), vec![PartDraw {
+            color: [0.0, 0.0, 1.0],
+            alpha: 1.0,
+            ..part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -4.0), Vec3::new(40.0, 20.0, 0.2))
+        }]);
+
+        let cases = [
+            (-6.0f32, TexMode::Over, 1.0f32),     // Overlay
+            (-3.0, TexMode::Cutout, 1.0),          // Transparency @ Transparency=0
+            (0.0, TexMode::Cutout, 0.5),           // Transparency @ Transparency=0.5
+            (3.0, TexMode::TintMask, 1.0),         // TintMask
+            (6.0, TexMode::Opaque, 1.0),           // Opaque (ignores texel alpha)
+        ];
+        for (x, mode, alpha) in cases {
+            r.set_item(Ref::new(), vec![PartDraw {
+                custom_mesh: Some(quad),
+                texture: Some(tex),
+                tex_mode: mode,
+                surface_tint: Some([0.0, 1.0, 0.0]),
+                tex_pixelated: true,
+                color: [1.0, 0.0, 0.0],
+                alpha,
+                ..part(block, MeshKind::Block, Vec3::new(x, 0.0, 0.0), Vec3::new(2.2, 4.0, 0.1))
+            }]);
+        }
+
+        let (w, h) = (320usize, 128usize);
+        let img = draw_sa_scene(&mut r, &rs, [w as u32, h as u32], [0.85, 0.85, 0.85], [0.0, 0.0, 0.0]);
+        let half_h = 8.0 * 0.5f32.tan();
+        let half_w = half_h * (w as f32 / h as f32);
+        let at = |cx: f32, dx: f32| -> [u8; 3] {
+            let sx = ((((cx + dx) / half_w) * 0.5 + 0.5) * w as f32).round() as usize;
+            let sy = h / 2;
+            let i = (sy * w + sx) * 4;
+            [img[i], img[i + 1], img[i + 2]]
+        };
+
+        // 0. Overlay: left=red part color, right=green SA tint.
+        let (ov_l, ov_r) = (at(-6.0, -0.55), at(-6.0, 0.55));
+        assert!(ov_l[0] > 140 && ov_l[1] < 30 && ov_l[2] < 30, "Overlay left should show red part: {ov_l:?}");
+        assert!(ov_r[1] > 140 && ov_r[0] < 30 && ov_r[2] < 30, "Overlay right should show green SA: {ov_r:?}");
+
+        // 1. Transparency @ alpha=1: left=blue backdrop, right=opaque green.
+        let (tr0_l, tr0_r) = (at(-3.0, -0.55), at(-3.0, 0.55));
+        assert!(tr0_l[2] > 140 && tr0_l[1] < 30, "Transparency(0) left should cut out to blue: {tr0_l:?}");
+        assert!(tr0_r[1] > 140 && tr0_r[2] < 30, "Transparency(0) right should stay opaque green: {tr0_r:?}");
+
+        // 2. Transparency @ alpha=0.5: left=blue backdrop, right=blended green+blue.
+        let (tr5_l, tr5_r) = (at(0.0, -0.55), at(0.0, 0.55));
+        assert!(tr5_l[2] > 140 && tr5_l[1] < 30, "Transparency(0.5) left should show blue: {tr5_l:?}");
+        assert!(tr5_r[1] > 60 && tr5_r[2] > 60, "Transparency(0.5) right should blend green over blue: {tr5_r:?}");
+
+        // 3. TintMask: left=white untinted ColorMap, right=green tinted.
+        let (tm_l, tm_r) = (at(3.0, -0.55), at(3.0, 0.55));
+        assert!(tm_l[0] > 140 && tm_l[1] > 140 && tm_l[2] > 140, "TintMask left should be white: {tm_l:?}");
+        assert!(tm_r[1] > 140 && tm_r[0] < 30 && tm_r[2] < 30, "TintMask right should be green: {tm_r:?}");
+
+        // 4. Opaque: both left (texel alpha=0) and right (texel alpha=1) are green.
+        let (op_l, op_r) = (at(6.0, -0.55), at(6.0, 0.55));
+        assert!(op_l[1] > 140 && op_l[0] < 30 && op_l[2] < 30, "Opaque left must ignore alpha=0 and stay green: {op_l:?}");
+        assert!(op_r[1] > 140 && op_r[0] < 30 && op_r[2] < 30, "Opaque right must be green: {op_r:?}");
+    }
 }
 
 #[cfg(test)]
@@ -3619,6 +3906,7 @@ mod caster_tests {
             material_id: 1568,
             mat_layer: -1,
             surface_tint: None,
+            tex_pixelated: false,
             cast_shadow: true,
         };
         assert!(shows(&p));
@@ -3827,7 +4115,7 @@ fn casts_same(a: &InstanceRaw, b: &InstanceRaw) -> bool {
         && a.r1 == b.r1
         && a.r2 == b.r2
         && a.size[..3] == b.size[..3]
-        && (a.extra[1] as u32 & NO_SHADOW_BIT) == (b.extra[1] as u32 & NO_SHADOW_BIT)
+        && (a.extra[1] as u32 & (NO_SHADOW_BIT | PIXELATED_BIT)) == (b.extra[1] as u32 & (NO_SHADOW_BIT | PIXELATED_BIT))
 }
 
 /// A stable sort of `v` by `cmp` that moves only indices while comparing,
@@ -17936,6 +18224,7 @@ fn update_item_slots(
 
 /// InstanceRaw.extra.y bit for CastShadow false (vs_shadow drops the part).
 const NO_SHADOW_BIT: u32 = 1 << 19;
+const PIXELATED_BIT: u32 = 1 << 20;
 
 // selects PlasticReflection only for 256/272; tiled
 // materials (including Metal) keep their texture-driven metalness/roughness.
@@ -17963,15 +18252,18 @@ fn to_raw(p: &PartDraw) -> InstanceRaw {
                 p.alpha
             },
         ],
-        // y: placeholder (bit 0), the six surfaces (3 bits each above it)
-        // and NO_SHADOW_BIT (CastShadow false).
+        // y: placeholder (bit 0), the six surfaces (3 bits each above it),
+        // NO_SHADOW_BIT (bit 19, CastShadow false), PIXELATED_BIT (bit 20).
         // x: the shading kind (0..7), 8 = map materials by the mesh UVs,
         // 16 × (material layer + 1).
         extra: [
             (if p.material_id == 1584 { 6.0 } else { p.material })
                 + if p.custom_mesh.is_some() { 8.0 } else { 0.0 }
                 + 16.0 * (p.mat_layer + 1) as f32,
-            (p.placeholder as u32 | p.surfaces << 1 | if p.cast_shadow { 0 } else { NO_SHADOW_BIT })
+            (p.placeholder as u32
+                | p.surfaces << 1
+                | if p.cast_shadow { 0 } else { NO_SHADOW_BIT }
+                | if p.tex_pixelated { PIXELATED_BIT } else { 0 })
                 as f32,
             // z: Reflectance.
             material_reflectance(p.material_id, p.reflectance),
@@ -18143,9 +18435,13 @@ fn shader_source_all() -> String {
     )
 }
 
-/// Sun-shadow caster constants injected into `shader.wgsl`.
+/// Sun-shadow caster and surface sampling constants injected into `shader.wgsl`.
 fn shadow_consts() -> String {
-    format!("const SHADOW_CASTER_MIN_ALPHA: f32 = {:?};\n", rustudio_core::mech::SHADOW_CASTER_MIN_ALPHA)
+    format!(
+        "const SHADOW_CASTER_MIN_ALPHA: f32 = {:?};\nconst SURFACE_PIXELATED_FILTER_WIDTH: f32 = {:?};\n",
+        rustudio_core::mech::SHADOW_CASTER_MIN_ALPHA,
+        rustudio_core::mech::SURFACE_PIXELATED_FILTER_WIDTH,
+    )
 }
 
 fn mip_levels(w: u32, h: u32) -> u32 {
