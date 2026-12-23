@@ -7,7 +7,7 @@ use crate::time::{Duration, Instant};
 
 use glam::Vec3;
 use rbx_dom_weak::types::{CFrame, Color3uint8, Enum, Ref, Variant, Vector3};
-use rbx_dom_weak::{ustr, InstanceBuilder, Ustr, WeakDom};
+use rbx_dom_weak::{ustr, InstanceBuilder, TreeOrder, Ustr, WeakDom};
 use rbx_reflection::ClassTag;
 
 use crate::mech;
@@ -2035,19 +2035,31 @@ pub fn new_part(
 }
 
 impl Document {
-    fn from_dom(mut dom: WeakDom, kind: DocKind, path: Option<PathBuf>, title: String) -> Self {
+    fn from_dom(dom: WeakDom, kind: DocKind, path: Option<PathBuf>, title: String) -> Self {
+        let is_place = dom.len() >= 10_000;
+        let doc = Self::from_copy(dom, kind, path, title);
+        if is_place && cfg!(not(any(target_os = "ios", target_os = "android"))) {
+            // (a place's worth: the full-size maps / decode scratch buffers
+            // are free now, and go back to the system)
+            crate::heap::trim();
+        }
+        doc
+    }
+
+    /// `from_dom` for a DataModel copied from one in memory, which leaves
+    /// little to hand back to the system: with a big place open that took
+    /// longer than the copy, and Play makes several. (A phone wants even that.)
+    fn from_copy(mut dom: WeakDom, kind: DocKind, path: Option<PathBuf>, title: String) -> Self {
         // Instances of a class share their common property values from here
         // on (rbx_dom_weak's PropMap): ~1 GB less on a 180 000 instance place.
         // RUSTUDIO_NO_SHARE_PROPS=1 leaves every instance with its own
         // values, to rule the sharing in or out of a property bug.
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*OFF.get_or_init(|| std::env::var_os("RUSTUDIO_NO_SHARE_PROPS").is_some()) {
-            // (a place's worth: the full-size maps / decode scratch buffers
-            // are free now, and go back to the system)
-            let shared = dom.share_properties();
-            if shared >= 10_000 || dom.len() >= 10_000 {
-                crate::heap::trim();
-            }
+            dom.share_properties();
+        }
+        if cfg!(any(target_os = "ios", target_os = "android")) && dom.len() >= 10_000 {
+            crate::heap::trim();
         }
         Document {
             dom,
@@ -2834,7 +2846,7 @@ impl Document {
     /// A throwaway document (used while the real one is lent to Lua).
     /// Wraps a DOM built for a play session (the client's copy).
     pub fn from_play_dom(dom: WeakDom, title: String) -> Self {
-        Self::from_dom(dom, DocKind::Place, None, title)
+        Self::from_copy(dom, DocKind::Place, None, title)
     }
 
     /// A placeholder while the real document is lent to a script world: its two
@@ -2883,7 +2895,7 @@ impl Document {
         let mut map = rustc_hash::FxHashMap::with_capacity_and_hasher(raw_map.len() + 1, Default::default());
         map.insert(root.referent(), new_root);
         map.extend(raw_map);
-        let mut doc = Self::from_dom(dom, DocKind::Place, self.path.clone(), title);
+        let mut doc = Self::from_copy(dom, DocKind::Place, self.path.clone(), title);
         doc.cloud = self.cloud.clone();
         (doc, map)
     }
@@ -2909,7 +2921,7 @@ impl Document {
         }
         let path = self.path.take();
         let cloud = self.cloud.take();
-        let mut doc = Self::from_dom(self.dom, DocKind::Place, path, title);
+        let mut doc = Self::from_copy(self.dom, DocKind::Place, path, title);
         doc.cloud = cloud;
         doc
     }
@@ -7088,12 +7100,7 @@ impl ClassIndex {
         let marks = match marks {
             Marks::Some(m) if self.doc_id == d.id => m,
             _ => {
-                let list: Vec<Ref> = d
-                    .dom
-                    .descendants()
-                    .filter(|i| want(i.class.as_str()))
-                    .map(|i| i.referent())
-                    .collect();
+                let list = d.dom.find_classes(d.dom.root_ref(), TreeOrder::ByLevel, &[], &want);
                 let changed = list != self.list || self.doc_id != d.id;
                 self.doc_id = d.id;
                 self.destroy_rev = cur_destroy;
