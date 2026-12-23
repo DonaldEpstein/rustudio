@@ -257,7 +257,10 @@ impl PlayWorker {
             }
             host.local_peers.clear();
             host.wake_tx = None;
-            game.stop_play(&mut host);
+            // (a stopped one is over: by now the next may run)
+            if game.is_playing() {
+                game.stop_play(&mut host);
+            }
         })?;
         Ok(Self { jobs: Some(jobs), shutdown, thread: Some(thread) })
     }
@@ -273,6 +276,16 @@ impl PlayWorker {
             let _ = done.send(run(game, host));
         })?;
         Ok(reply)
+    }
+
+    /// Lets the thread end alone, freeing its stopped session's DataModels
+    /// and VMs.
+    fn detach(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(tx) = self.jobs.take() {
+            let _ = tx.send(Box::new(|_, _| {}));
+        }
+        self.thread = None;
     }
 
     /// The thread is gone though nobody ended it: it crashed.
@@ -703,6 +716,30 @@ mod tests {
         assert!(game.is_play_starting());
         game.cancel_play_start();
         assert!(!game.is_play_starting());
+        assert!(!game.is_playing());
+    }
+
+    #[test]
+    fn repeated_play_presses_and_cancel_mid_solo_boot_recover() {
+        let mut game = Game::new(None);
+        game.default_player_scripts = false;
+        game.keep_game_settings = false;
+        game.start_play_threaded_async(RunMode::Play, &mut (), false, None);
+        // Pressing Play again while booting must be a no-op.
+        game.start_play_threaded_async(RunMode::Play, &mut (), false, None);
+        assert!(game.is_play_starting());
+        game.cancel_play_start();
+        assert!(!game.is_play_starting() && !game.is_playing());
+        // Starting again right after cancel succeeds and ignores extra Play presses.
+        game.start_play_threaded_async(RunMode::Play, &mut (), false, None);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while game.poll_play_start(&mut ()) {
+            assert!(std::time::Instant::now() < deadline, "second solo start timed out");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(game.is_playing());
+        game.start_play_threaded_async(RunMode::Play, &mut (), false, None);
+        game.stop_play(&mut ());
         assert!(!game.is_playing());
     }
 
@@ -1935,16 +1972,22 @@ enum PendingPlayStartInner {
         max: std::time::Duration,
         default_hq: bool,
     },
-    WaitWorker {
-        mode: RunMode,
-        clear: bool,
-        default_hq: bool,
-        worker: PlayWorker,
-        startup_rx: Receiver<(Publication, SnapshotSources)>,
-        parallel_clients: bool,
-        local_clients: Vec<LocalClientWorker>,
-        local_showing: Side,
-    },
+    WaitWorker { mode: RunMode, clear: bool, default_hq: bool, booting: BootingPlay },
+}
+
+/// A session's threads while its server loads the place.
+struct BootingPlay {
+    worker: PlayWorker,
+    /// The server's first frame, and what its later ones continue from when
+    /// it doesn't step on its own.
+    startup_rx: Receiver<(Publication, Option<SnapshotSources>)>,
+    parallel_clients: bool,
+    local_clients: Vec<LocalClientWorker>,
+    local_showing: Side,
+    /// Where a server that steps on its own leaves its frames: from the
+    /// moment its scripts have started, whenever the first one is shown.
+    server_mailbox: Option<Arc<Mutex<ServerMailbox>>>,
+    skip_main_snapshot: Arc<AtomicBool>,
 }
 
 struct WorkerHost {
@@ -2941,12 +2984,8 @@ impl Game {
     /// Cancels an in-flight non-blocking Play startup without blocking the UI thread.
     pub fn cancel_play_start(&mut self) {
         if let Some(PendingPlayStart(pending)) = self.play_starting.take() {
-            if let PendingPlayStartInner::WaitWorker {
-                worker,
-                mut local_clients,
-                ..
-            } = pending
-            {
+            if let PendingPlayStartInner::WaitWorker { booting, .. } = pending {
+                let BootingPlay { worker, mut local_clients, .. } = booting;
                 // Join/drop the booting workers off the UI thread so cancelling
                 // mid-startup never stalls input handling.
                 let _ = thread::Builder::new()
@@ -3076,46 +3115,18 @@ impl Game {
                 self.spawn_play_worker_async(mode, multi_clients, host, clear, live_ids, default_hq);
                 self.play_starting.is_some()
             }
-            PendingPlayStartInner::WaitWorker {
-                mode,
-                clear,
-                default_hq,
-                worker,
-                startup_rx,
-                parallel_clients,
-                local_clients,
-                local_showing,
-            } => match startup_rx.try_recv() {
+            PendingPlayStartInner::WaitWorker { mode, clear, default_hq, booting } => match booting.startup_rx.try_recv() {
                 Ok((startup, source)) => {
-                    self.finish_play_worker_startup(
-                        mode,
-                        clear,
-                        default_hq,
-                        worker,
-                        startup,
-                        source,
-                        parallel_clients,
-                        local_clients,
-                        local_showing,
-                        host,
-                    );
+                    self.finish_play_worker_startup(mode, clear, default_hq, booting, startup, source, host);
                     false
                 }
                 Err(mpsc::TryRecvError::Empty) => {
-                    self.play_starting = Some(PendingPlayStart(PendingPlayStartInner::WaitWorker {
-                        mode,
-                        clear,
-                        default_hq,
-                        worker,
-                        startup_rx,
-                        parallel_clients,
-                        local_clients,
-                        local_showing,
-                    }));
+                    self.play_starting =
+                        Some(PendingPlayStart(PendingPlayStartInner::WaitWorker { mode, clear, default_hq, booting }));
                     true
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    drop(local_clients);
+                    drop(booting.local_clients);
                     self.error("Play worker stopped during startup");
                     false
                 }
@@ -3130,16 +3141,7 @@ impl Game {
         host: &mut dyn GameHost,
         live_ids: Option<(u64, u64)>,
         default_hq: bool,
-    ) -> Result<
-        (
-            PlayWorker,
-            Receiver<(Publication, SnapshotSources)>,
-            bool,
-            Vec<LocalClientWorker>,
-            Side,
-        ),
-        String,
-    > {
+    ) -> Result<BootingPlay, String> {
         rustudio_core::load_trace::mark("session: account ready");
         // Share immutable property maps via COW before cloning so the edit
         // document, worker DataModels, and mirror do not duplicate payloads.
@@ -3192,6 +3194,15 @@ impl Game {
         if parallel_clients {
             let is_solo = multi_clients.is_none();
             let n = multi_clients.unwrap_or(1);
+            // (a teleport's client reads what the server sets up for it)
+            let starts_early = teleport.is_none() && crate::play::runs_core_scripts() && !rustudio_core::deterministic();
+            if is_solo {
+                if let Some(uid) = self.account.user_id() {
+                    rustudio_engine::runtime::domains::players_chat::prefetch_account_identity(uid as i64);
+                }
+            }
+            rustudio_engine::runtime::domains::services::set_keep_game_settings(keep_game_settings);
+            crate::play::reset_gui_share();
             let solo_avatar = is_solo.then(|| account.avatar().cloned()).flatten();
             for i in 0..n {
                 let (peer_link, guest_link) = crate::play::network::local_pair();
@@ -3215,6 +3226,7 @@ impl Game {
                     is_focused,
                     audible: is_solo || is_focused,
                     avatar: if is_solo { solo_avatar.clone() } else { None },
+                    early: starts_early.then(|| self.early_place(i, is_solo, live_ids)).flatten(),
                     account: self.account.play_copy(),
                     place_path: self.doc.path.clone(),
                 };
@@ -3307,17 +3319,32 @@ impl Game {
             rustudio_core::load_trace::mark("session: server ready");
         })
         .map_err(|err| err.to_string())?;
+        let skip_main_snapshot = Arc::new(AtomicBool::new(false));
+        let server_mailbox = (parallel_clients && fixed_dt.is_none()).then(Arc::<Mutex<ServerMailbox>>::default);
+        let auto = server_mailbox.clone().map(|mailbox| (mailbox, Arc::clone(&skip_main_snapshot)));
         let startup_rx = worker
             .submit(move |game, host| {
                 let mut source = SnapshotSources::default();
                 let ui = host.hooks.capture_play_ui(game);
                 let first = Publication::capture_opts(game, &mut source, None, true, ui, false, parallel_clients);
                 rustudio_core::load_trace::mark("session: first server frame captured");
-                (first, source)
+                let Some((mailbox, skip_main_snapshot)) = auto else { return (first, Some(source)) };
+                let now = rustudio_core::time::Instant::now();
+                host.auto_step =
+                    Some(AutoStep { source, mailbox, skip_main_snapshot, next_step_at: now, last_step: now });
+                (first, None)
             })
             .map_err(|_| "Play worker stopped during startup".to_string())?;
         rustudio_core::load_trace::mark("session: threads started");
-        Ok((worker, startup_rx, parallel_clients, local_clients, local_showing))
+        Ok(BootingPlay {
+            worker,
+            startup_rx,
+            parallel_clients,
+            local_clients,
+            local_showing,
+            server_mailbox,
+            skip_main_snapshot,
+        })
     }
 
     fn spawn_play_worker_async(
@@ -3330,17 +3357,9 @@ impl Game {
         default_hq: bool,
     ) {
         match self.spawn_play_worker_common(mode, multi_clients, host, live_ids, default_hq) {
-            Ok((worker, startup_rx, parallel_clients, local_clients, local_showing)) => {
-                self.play_starting = Some(PendingPlayStart(PendingPlayStartInner::WaitWorker {
-                    mode,
-                    clear,
-                    default_hq,
-                    worker,
-                    startup_rx,
-                    parallel_clients,
-                    local_clients,
-                    local_showing,
-                }));
+            Ok(booting) => {
+                self.play_starting =
+                    Some(PendingPlayStart(PendingPlayStartInner::WaitWorker { mode, clear, default_hq, booting }));
             }
             Err(err) => {
                 self.warn(format!("Play worker could not start ({err})"));
@@ -3359,14 +3378,20 @@ impl Game {
         mode: RunMode,
         clear: bool,
         default_hq: bool,
-        worker: PlayWorker,
+        booting: BootingPlay,
         startup: Publication,
-        source: SnapshotSources,
-        parallel_clients: bool,
-        local_clients: Vec<LocalClientWorker>,
-        local_showing: Side,
+        source: Option<SnapshotSources>,
         host: &mut dyn GameHost,
     ) {
+        let BootingPlay {
+            worker,
+            startup_rx: _,
+            parallel_clients,
+            local_clients,
+            local_showing,
+            server_mailbox,
+            skip_main_snapshot,
+        } = booting;
         if clear {
             self.log.clear();
             self.log_cleared = true;
@@ -3463,30 +3488,10 @@ impl Game {
                 }
             }
         }
-        let self_paced = parallel_clients && self.fixed_dt.is_none();
-        let skip_main_snapshot = Arc::new(AtomicBool::new(false));
-        let (server_mailbox, stored_source) = if self_paced {
-            let mailbox = Arc::new(Mutex::new(ServerMailbox::default()));
-            let auto_mb = Arc::clone(&mailbox);
-            let auto_skip = Arc::clone(&skip_main_snapshot);
-            let _ = worker.post(move |_, host| {
-                let now = rustudio_core::time::Instant::now();
-                host.auto_step = Some(AutoStep {
-                    source,
-                    mailbox: auto_mb,
-                    skip_main_snapshot: auto_skip,
-                    next_step_at: now,
-                    last_step: now,
-                });
-            });
-            (Some(mailbox), None)
-        } else {
-            (None, Some(source))
-        };
         self.play_thread = Some(ThreadedPlay {
             worker,
             pending: None,
-            source: stored_source,
+            source,
             receiver,
             follow_local_input: false,
             worker_overrunning: false,
@@ -3536,35 +3541,23 @@ impl Game {
                 self.push_log(level, text);
             }
         }
-        let (worker, startup_rx, parallel_clients, local_clients, local_showing) =
-            match self.spawn_play_worker_common(mode, multi_clients, host, live_ids, false) {
-                Ok(tuple) => tuple,
-                Err(err) => {
-                    self.warn(format!("Play worker could not start ({err})"));
-                    return if let Some(n) = multi_clients {
-                        self.start_play_multi(n, host, clear, live_ids)
-                    } else {
-                        self.start_play(mode, host, clear, live_ids)
-                    };
-                }
-            };
-        let Ok((startup, source)) = startup_rx.recv() else {
-            drop(local_clients);
+        let booting = match self.spawn_play_worker_common(mode, multi_clients, host, live_ids, false) {
+            Ok(booting) => booting,
+            Err(err) => {
+                self.warn(format!("Play worker could not start ({err})"));
+                return if let Some(n) = multi_clients {
+                    self.start_play_multi(n, host, clear, live_ids)
+                } else {
+                    self.start_play(mode, host, clear, live_ids)
+                };
+            }
+        };
+        let Ok((startup, source)) = booting.startup_rx.recv() else {
+            drop(booting.local_clients);
             self.error("Play worker stopped during startup");
             return;
         };
-        self.finish_play_worker_startup(
-            mode,
-            clear,
-            false,
-            worker,
-            startup,
-            source,
-            parallel_clients,
-            local_clients,
-            local_showing,
-            host,
-        );
+        self.finish_play_worker_startup(mode, clear, false, booting, startup, source, host);
     }
 
     /// Drains published frames from in-process parallel `LocalClientWorker`
@@ -4669,6 +4662,7 @@ impl Game {
                 is_focused: multi_window,
                 audible: multi_window,
                 avatar: None,
+                early: None,
                 account: self.account.play_copy(),
                 place_path: self.doc.path.clone(),
             };
@@ -4961,6 +4955,7 @@ impl Game {
             std::mem::take(&mut game.log)
         }).map(|reply| reply.recv()) {
             self.append_play_output(logs);
+            worker.worker.detach();
         }
     }
 }
@@ -5583,5 +5578,84 @@ mod server_mailbox_tests {
             "saved_cam must be restored when leaving parallel Play (got {:?})",
             game.cam.pos
         );
+    }
+
+    #[test]
+    fn edit_right_before_play_is_seen_and_undone_on_stop() {
+        let mut game = Game::new(None);
+        game.default_player_scripts = false;
+        game.keep_game_settings = false;
+        let ws = game.doc.workspace().unwrap();
+        let part = game.doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part").with_name("FreshBeforePlay"));
+        let sss = game.doc.find_child(game.doc.dom.root_ref(), "ServerScriptService").unwrap();
+        game.doc.dom.insert(
+            sss,
+            rbx_dom_weak::InstanceBuilder::new("Script").with_property(
+                "Source",
+                "assert(workspace:FindFirstChild('FreshBeforePlay') ~= nil, 'missing edit')\n\
+                 workspace.FreshBeforePlay.Name = 'MutatedInPlay'\n\
+                 print('SAW_FRESH_EDIT')",
+            ),
+        );
+        game.start_play_threaded(RunMode::Play, &mut (), false, None);
+        play_until(&mut game, "server saw edit", |g| g.log.iter().any(|l| l.text.contains("SAW_FRESH_EDIT")));
+        game.stop_play(&mut ());
+        assert_eq!(game.doc.dom.get_by_ref(part).map(|i| i.name.as_str()), Some("FreshBeforePlay"));
+
+        // Immediate second Play sees a new edit made right after Stop.
+        game.doc.dom.get_by_ref_mut(part).unwrap().name = "SecondEdit".to_string();
+        game.doc.dom.insert(
+            sss,
+            rbx_dom_weak::InstanceBuilder::new("Script").with_property(
+                "Source",
+                "if workspace:FindFirstChild('SecondEdit') then print('SAW_SECOND_EDIT') end",
+            ),
+        );
+        game.start_play_threaded(RunMode::Play, &mut (), false, None);
+        play_until(&mut game, "server saw second edit", |g| {
+            g.log.iter().any(|l| l.text.contains("SAW_SECOND_EDIT"))
+        });
+        game.stop_play(&mut ());
+        assert_eq!(game.doc.dom.get_by_ref(part).map(|i| i.name.as_str()), Some("SecondEdit"));
+    }
+
+    #[test]
+    fn broken_server_and_client_scripts_do_not_block_play_or_stop() {
+        let mut game = Game::new(None);
+        game.default_player_scripts = false;
+        game.keep_game_settings = false;
+        let root = game.doc.dom.root_ref();
+        let sss = game.doc.find_child(root, "ServerScriptService").unwrap();
+        game.doc.dom.insert(
+            sss,
+            rbx_dom_weak::InstanceBuilder::new("Script")
+                .with_name("BrokenSyntax")
+                .with_property("Source", "local = @@@"),
+        );
+        game.doc.dom.insert(
+            sss,
+            rbx_dom_weak::InstanceBuilder::new("Script")
+                .with_name("BrokenRuntime")
+                .with_property("Source", "error('boom server')"),
+        );
+        let rf = game.doc.find_child(root, "ReplicatedFirst").unwrap();
+        game.doc.dom.insert(
+            rf,
+            rbx_dom_weak::InstanceBuilder::new("LocalScript")
+                .with_name("BrokenClient")
+                .with_property("Source", "error('boom client')"),
+        );
+        game.doc.dom.insert(
+            rf,
+            rbx_dom_weak::InstanceBuilder::new("LocalScript")
+                .with_name("HealthyClient")
+                .with_property("Source", "print('HEALTHY_CLIENT_RAN')"),
+        );
+        game.start_play_threaded(RunMode::Play, &mut (), false, None);
+        play_until(&mut game, "healthy client script ran", |g| {
+            g.parallel_client_joined() && g.log.iter().any(|l| l.text.contains("HEALTHY_CLIENT_RAN"))
+        });
+        game.stop_play(&mut ());
+        assert!(!game.is_playing());
     }
 }

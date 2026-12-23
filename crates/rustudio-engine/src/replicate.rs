@@ -19,6 +19,10 @@ use crate::replicate_streaming::{self, Streaming};
 mod peer;
 pub use peer::Departure;
 
+#[path = "replicate_arrival.rs"]
+mod arrival;
+pub use arrival::{place_arrives, services_of};
+
 pub use crate::replicate_streaming::{
     enabled as streaming_enabled, pauses_at_join, sample_stream_pressure, SharedStreamingIndex,
     StreamRequest, StreamingIndex,

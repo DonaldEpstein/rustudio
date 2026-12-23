@@ -15,6 +15,9 @@ use std::sync::{
 mod bodies;
 #[path = "play_client_char.rs"]
 mod client_char;
+#[path = "play_network_early.rs"]
+mod early;
+pub(crate) use early::EarlyPlace;
 #[path = "play_network_input.rs"]
 pub(super) mod input;
 #[path = "play_network_prediction.rs"]
@@ -514,11 +517,16 @@ impl CoreStart {
         Self { since: now, calm_frames: 0, persistent_loaded: false }
     }
 
-    /// A frame ended at `now` that took `frame`; whether the start is over.
-    fn is_over(&mut self, now: Instant, frame: Duration, is_waiting: bool) -> bool {
+    /// A frame ended that took `frame`; whether the CoreScripts have started.
+    fn is_calm(&mut self, frame: Duration, is_waiting: bool) -> bool {
         let is_calm = !is_waiting && frame <= Self::CALM_FRAME;
         self.calm_frames = if is_calm { self.calm_frames + 1 } else { 0 };
-        self.calm_frames >= Self::CALM_FRAMES || now.saturating_duration_since(self.since) >= Self::LONGEST
+        self.calm_frames >= Self::CALM_FRAMES
+    }
+
+    /// `is_calm` at `now`, or the place has waited long enough.
+    fn is_over(&mut self, now: Instant, frame: Duration, is_waiting: bool) -> bool {
+        self.is_calm(frame, is_waiting) || now.saturating_duration_since(self.since) >= Self::LONGEST
     }
 }
 
@@ -906,6 +914,10 @@ pub(crate) struct Guest {
     low_memory: bool,
     client_tag: Option<String>,
     core_start: Option<CoreStart>,
+    /// The client runs and its place is still to come (early.rs).
+    early: Option<early::Early>,
+    /// Its CoreScripts had started before its place came.
+    is_core_done: bool,
     /// A chunked join snapshot arriving (the joining player and the DOM so far).
     bootstrap: Option<(Ref, wire::BootstrapAcc)>,
     /// The mirror's collider world was built. The guest neither simulates
@@ -1002,6 +1014,8 @@ impl Guest {
             streams: streams::Requests::default(),
             client_tag,
             core_start: None,
+            early: None,
+            is_core_done: false,
             bootstrap: None,
             physics_ready: false,
             last_char_state: None,
@@ -2168,7 +2182,7 @@ impl Guest {
                 player,
                 mut update,
             } => {
-                if game.play.is_some() {
+                if game.play.is_some() && !self.is_early() {
                     return Err("Duplicate Play join".into());
                 }
                 for id in &update.streamed {
@@ -2177,7 +2191,7 @@ impl Guest {
                 wire::materialize_local_terrain(&mut doc, &mut self.terrain);
                 let local_host = self.link.is_local().then_some(host);
                 let avatar = self.link.is_local().then(|| self.local_avatar.clone()).flatten();
-                Self::join(game, doc, player, local_host, avatar)?;
+                self.place_reaches(game, doc, player, local_host, avatar)?;
                 if let (Some(tag), Some(s)) = (self.client_tag.as_ref(), game.play.as_mut()) {
                     s.client_tag.clone_from(tag);
                 }
@@ -2245,7 +2259,7 @@ impl Guest {
             }
             wire::Delta::default()
         } else {
-            if game.play.is_none() {
+            if game.play.is_none() || self.is_early() {
                 return Ok(());
             } // early unreliable datagram
             wire::apply(&mut game.doc, std::mem::take(&mut frame.changes), &mut self.terrain)?
@@ -2547,7 +2561,7 @@ impl Guest {
                 }
             }
             if joining {
-                if rt.world_mut().is_some_and(|w| w.core_starting) {
+                if !self.is_core_done && rt.world_mut().is_some_and(|w| w.core_starting) {
                     self.core_start = Some(CoreStart::new(Instant::now()));
                 } else {
                     rt.finish_client_loading();
@@ -2617,7 +2631,7 @@ impl Guest {
     pub(crate) fn is_playable(&self, game: &Game) -> bool {
         self.core_start.is_none()
             && game.play.as_ref().is_some_and(|s| {
-                let client = s.other_doc.as_ref();
+                let client = if s.showing == Side::Client { Some(&game.doc) } else { s.other_doc.as_ref() };
                 client.is_some_and(|d| Self::local_character_root(d, &s.map.s2c, s.player).is_some())
             })
     }
@@ -2840,6 +2854,10 @@ impl Guest {
         }
         self.last_recv_drain_ms = recv_start.elapsed().as_secs_f64() * 1000.0;
         self.last_host_msgs_drained = host_msgs_drained;
+        if self.is_early() {
+            self.tick_early(game, host, dt);
+            return Ok(false);
+        }
         if game.play.is_none() {
             return Ok(false);
         }
@@ -4578,6 +4596,16 @@ mod parallel_solo_parity_tests {
             Self { host, peers, guest_game, guest }
         }
 
+        /// Its client starts now, as Play does while the server loads:
+        /// before the host's welcome is read. `place`: what was open then.
+        fn start_early(&mut self, place: &Document) {
+            let account = self.host.player_user_id();
+            let player = InstanceBuilder::new("Player").with_name("Early").with_property("UserId", account);
+            let early = EarlyPlace::new(place, None, player).expect("a place has Players");
+            self.guest.start_early(&mut self.guest_game, &mut (), early);
+            assert!(self.guest.is_early());
+        }
+
         /// A character that stands still: the place's own empty Animate stands
         /// in for the default one, whose idle animation loads when it loads
         /// and is picked at random.
@@ -4661,6 +4689,108 @@ mod parallel_solo_parity_tests {
             assert_eq!(v.len(), 3, "client vector {expr}: {out}");
             Vec3::new(v[0], v[1], v[2])
         }
+    }
+
+    /// A place whose client scripts say when they run and what is there.
+    fn talking_place(doc: &mut Document) {
+        let root = doc.dom.root_ref();
+        let mut add = |service: &str, b: InstanceBuilder| {
+            let parent = doc.find_child(root, service).unwrap();
+            doc.dom.insert(parent, b)
+        };
+        let say = |name: &str, what: &str| {
+            InstanceBuilder::new("LocalScript").with_name(name).with_property(
+                "Source",
+                format!("print('{name}', game:IsLoaded(), workspace:FindFirstChild('Baseplate') ~= nil, {what})"),
+            )
+        };
+        add("ReplicatedFirst", say("First", "#game.Players:GetPlayers()"));
+        add("ReplicatedFirst", InstanceBuilder::new("LocalScript").with_name("Waits").with_property(
+            "Source",
+            "game.Loaded:Wait() print('Loaded', game.Players.LocalPlayer.Name, #game.ReplicatedStorage:GetChildren())",
+        ));
+        add("ReplicatedStorage", InstanceBuilder::new("Folder").with_name("Shared"));
+        add("StarterGui", say("Gui", "script.Parent.ClassName"));
+        add("ServerStorage", InstanceBuilder::new("Folder").with_name("Secret"));
+        add("ServerScriptService", InstanceBuilder::new("Script").with_property(
+            "Source",
+            "workspace.Gravity = 50 Instance.new('Folder', game.ReplicatedStorage).Name = 'Made'",
+        ));
+    }
+
+    /// The client's DataModel by path and class (excluding CoreGui/CorePackages
+    /// whose generated style folders carry random GUIDs), and what its scripts said.
+    fn client_has(pair: &LocalSoloPair) -> (Vec<String>, Vec<String>) {
+        let doc = &pair.guest_game.doc;
+        let mut tree: Vec<String> = doc
+            .dom
+            .descendants()
+            .map(|i| format!("{} {}", doc.dom.full_path_of(i.referent(), "."), i.class))
+            .filter(|p| !p.starts_with("CoreGui.") && !p.starts_with("CorePackages."))
+            .collect();
+        tree.sort();
+        let logs = pair
+            .guest_game
+            .log
+            .iter()
+            .filter(|l| l.text.starts_with("[Client]"))
+            .map(|l| l.text.clone())
+            .collect();
+        (tree, logs)
+    }
+
+    /// A client that ran before its place came has the same DataModel, and
+    /// runs the same scripts in the same order, as one that waited for it.
+    #[test]
+    fn an_early_client_joins_like_one_that_waited() {
+        let mut waited = LocalSoloPair::new(talking_place);
+        let mut early = LocalSoloPair::new(talking_place);
+        let mut place = Document::new_place();
+        place.ensure_services();
+        early.start_early(&place);
+        assert_eq!(LocalSoloPair::eval(&mut early.guest_game, Side::Client, "#game.ReplicatedStorage:GetChildren()"), "0");
+        early.guest_game.run_luau(Side::Client, "_G.space = workspace _G.me = game.Players.LocalPlayer");
+        for pair in [&mut waited, &mut early] {
+            pair.wait_character();
+        }
+        assert!(!early.guest.is_early());
+        assert_eq!(client_has(&early), client_has(&waited));
+        assert!(early.guest_game.log.iter().any(|l| l.text.contains("First false true 1")), "{:?}", client_has(&early).1);
+        let same = "_G.space == workspace and _G.me == game.Players.LocalPlayer and _G.me.Parent == game.Players";
+        assert_eq!(LocalSoloPair::eval(&mut early.guest_game, Side::Client, same), "true");
+        for expr in ["workspace.Gravity", "workspace.CurrentCamera.CameraSubject.ClassName", "game.Players.LocalPlayer.UserId"] {
+            let [a, b] = [&mut waited, &mut early].map(|p| LocalSoloPair::eval(&mut p.guest_game, Side::Client, expr));
+            assert_eq!(a, b, "{expr}");
+        }
+    }
+
+    /// The place says how signals fire and who simulates: a client made for
+    /// another is made again.
+    #[test]
+    fn an_early_client_the_place_does_not_fit_starts_over() {
+        let mut pair = LocalSoloPair::new(talking_place);
+        let mut place = Document::new_place();
+        place.ensure_services();
+        let ws = place.workspace().unwrap();
+        let deferred = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(2));
+        place.dom.get_by_ref_mut(ws).unwrap().properties.insert(ustr("SignalBehavior"), deferred);
+        assert_ne!(SignalMode::of(&place), SignalMode::of(&pair.host.doc));
+        pair.start_early(&place);
+        pair.guest_game.run_luau(Side::Client, "_G.old = true");
+        pair.wait_character();
+        assert_eq!(LocalSoloPair::eval(&mut pair.guest_game, Side::Client, "_G.old"), "nil");
+        assert!(client_has(&pair).0.iter().any(|path| path.contains("ReplicatedStorage.Made")));
+    }
+
+    /// Stopping before the place comes leaves nothing running.
+    #[test]
+    fn an_early_client_stops_before_its_place() {
+        let mut pair = LocalSoloPair::new(talking_place);
+        let mut place = Document::new_place();
+        place.ensure_services();
+        pair.start_early(&place);
+        pair.guest_game.stop_play_now(&mut ());
+        assert!(!pair.guest_game.is_playing());
     }
 
     #[test]

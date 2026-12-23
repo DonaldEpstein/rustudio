@@ -137,6 +137,9 @@ pub(super) struct ClientInitCfg {
     pub audible: bool,
     pub avatar: Option<rustudio_engine::avatar::AvatarLook>,
     pub account: crate::account::Account,
+    /// What the client starts on while its server loads the place (none: it
+    /// waits for the place).
+    pub early: Option<crate::play::network::EarlyPlace>,
     pub place_path: Option<std::path::PathBuf>,
 }
 
@@ -286,6 +289,8 @@ pub(super) struct ClientMailbox {
     pub terrain_lod: Vec<rustudio_core::terrain::LodMesh>,
     pub joined: bool,
     pub disconnected: Option<String>,
+    /// The session is over and its last log lines are in `log`.
+    has_ended: bool,
     /// How the client ended when nobody asked it to ("crashed (…)"), until
     /// `take_failure`.
     failure: Option<String>,
@@ -500,6 +505,9 @@ struct PendingClientInput {
     /// Preserves a Leave request arriving before the client finishes joining
     /// so `apply_frame` never drops it while `game.play` is still `None`.
     pending_leave: bool,
+    /// The place is there: until then there is nothing to edit, run on,
+    /// show or leave, though an early client's session runs.
+    is_joined: bool,
 }
 
 impl PendingClientInput {
@@ -519,6 +527,7 @@ impl PendingClientInput {
             multi_window: cfg.multi_window,
             queued_edits: Vec::new(),
             pending_leave: false,
+            is_joined: false,
         }
     }
 
@@ -746,6 +755,7 @@ impl LocalClientWorker {
                 let mut mb = end.lock().unwrap_or_else(|e| e.into_inner());
                 mb.failure = Some(format!("crashed ({what}; the report is in {})", reports.display()));
                 mb.disconnected = Some("crashed".into());
+                mb.has_ended = true;
                 ended.notify_all();
             })?;
         Ok(Self {
@@ -830,16 +840,18 @@ impl LocalClientWorker {
         }
     }
 
-    /// Joins the client thread and drains any final logs.
+    /// Waits until the client has ended its session and takes its final logs.
+    /// The thread goes on alone to free its DataModel and VM, which takes
+    /// longer than all the rest and nobody waits for.
     pub(super) fn join(mut self) -> Vec<LogLine> {
         self.signal_shutdown();
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        let Some(thread) = self.thread.take() else { return Vec::new() };
+        let mut mailbox = self.mailbox.lock().unwrap_or_else(|e| e.into_inner());
+        while !mailbox.has_ended && !thread.is_finished() {
+            let wait = self.mailbox_ready.wait_timeout(mailbox, rustudio_core::mech::CLIENT_END_CHECK);
+            mailbox = wait.unwrap_or_else(|e| e.into_inner()).0;
         }
-        self.mailbox
-            .lock()
-            .map(|mut mb| std::mem::take(&mut mb.log))
-            .unwrap_or_default()
+        std::mem::take(&mut mailbox.log)
     }
 }
 
@@ -888,6 +900,9 @@ fn run_client_thread(
     game.account = cfg.account;
     game.assets.set_client(game.account.shared_client());
     let mut joined = false;
+    if let Some(place) = cfg.early {
+        guest.start_early(&mut game, &mut host, place);
+    }
     let mut last_step = Instant::now();
     let mut next_step_at = last_step;
     let mut last_display_at: Option<Instant> = None;
@@ -905,7 +920,7 @@ fn run_client_thread(
         let last_display = game.frame_no;
         let mut urgent = false;
         let mut dirty_live = false;
-        let join_deadline = Instant::now() + JOIN_POLL;
+        let join_deadline = if guest.is_starting_early() { last_step + rustudio_core::mech::EARLY_CLIENT_STEP } else { Instant::now() + JOIN_POLL };
         loop {
             let now = Instant::now();
             let active_presenting = joined
@@ -1057,6 +1072,7 @@ fn run_client_thread(
                 if is_joined && !joined {
                     rustudio_core::load_trace::mark("session: client joined");
                     joined = true;
+                    pending.is_joined = true;
                     pending.sync_audio(&mut game);
                     game.sync_view_size();
                 }
@@ -1196,6 +1212,7 @@ fn run_client_thread(
         .into_iter()
         .filter(|line| !line.text.starts_with("■ Stopped after "));
     if let Ok(mut mb) = mailbox.lock() {
+        mb.has_ended = true;
         mb.log.extend(pre_stop_logs);
         mb.log.extend(teardown_logs);
         if mb.disconnected.is_none() {
@@ -1250,7 +1267,12 @@ fn handle_cmd(
 ) -> bool {
     match cmd {
         ClientCmd::Input(frame) => {
+            // (what is pressed before the place is there reaches no script)
+            let early = if pending.is_joined { None } else { game.play.take() };
             pending.apply_frame(game, *frame);
+            if early.is_some() {
+                game.play = early;
+            }
         }
         ClientCmd::SetMode {
             frame_no,
@@ -1278,14 +1300,14 @@ fn handle_cmd(
         #[cfg(test)]
         ClientCmd::Panic => panic!("a test's panic"),
         ClientCmd::Edits(edits) => {
-            if game.play.is_some() {
+            if pending.is_joined && game.play.is_some() {
                 game.with_play_side(Side::Client, |rt, _, _| apply_doc_edits(rt, edits));
             } else {
                 pending.queued_edits.extend(edits);
             }
         }
         ClientCmd::EvalLuau { code, identity, reply } => {
-            let res = if game.play.is_some() {
+            let res = if pending.is_joined && game.play.is_some() {
                 game.run_luau_as(Side::Client, &code, identity)
             } else {
                 Some("Client has not joined yet".into())
@@ -1297,7 +1319,7 @@ fn handle_cmd(
                 mb.frames.clear();
             }
             *source = SnapshotSource::default();
-            let frame = if game.play.is_some() {
+            let frame = if pending.is_joined && game.play.is_some() {
                 capture_client_frame(game, source, client_id, name, true)
             } else {
                 None
@@ -1333,6 +1355,7 @@ mod tests {
             is_focused: true,
             audible: false,
             avatar: None,
+            early: None,
             account: crate::account::Account::new(),
             place_path: None,
         }
