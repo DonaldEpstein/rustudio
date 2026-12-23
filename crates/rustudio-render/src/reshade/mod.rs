@@ -54,12 +54,7 @@ pub struct Config {
 impl Config {
     /// The effect files with a technique the preset turns on.
     fn files(&self) -> Vec<FileId> {
-        let on = self.preset.get("", "Techniques").unwrap_or_default();
-        let named = |id: &FileId| {
-            let name = self.library.file_name(*id);
-            // (older presets name the technique alone: it could be in any)
-            on.iter().any(|t| t.split_once('@').map_or(!t.is_empty(), |(_, file)| file == name))
-        };
+        let named = |id: &FileId| self.preset.uses_file(self.library.file_name(*id));
         let mut seen = std::collections::HashSet::new();
         self.library.effects().filter(named).filter(|id| seen.insert(self.library.file_name(*id).to_owned())).collect()
     }

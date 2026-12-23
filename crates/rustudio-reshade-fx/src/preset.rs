@@ -82,6 +82,12 @@ impl Preset {
         }
     }
 
+    /// Older presets only name a technique, so any file may provide it.
+    pub fn uses_file(&self, file: &str) -> bool {
+        self.get("", "Techniques").unwrap_or_default().iter()
+            .any(|t| t.split_once('@').map_or(!t.is_empty(), |(_, f)| f == file))
+    }
+
     /// Whether a technique is on, by `Name@File.fx` or (older presets) its
     /// name alone.
     pub fn is_enabled(&self, technique: &str, file: &str) -> bool {

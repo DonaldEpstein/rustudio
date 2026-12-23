@@ -165,3 +165,30 @@ fn the_worker_notices_a_saved_file_and_ends_when_dropped() {
     }
     assert_eq!(news.strong_count(), 0);
 }
+
+#[test]
+fn a_missing_effect_appearing_or_disappearing_rebuilds_the_renderer() {
+    for preset in ["Techniques=A@A.fx", "Techniques=A"] {
+        let f = Folder::new("reload");
+        let mut l = lister(&f, preset);
+        let mut e = Effects::default();
+        e.preset = l.preset.clone();
+        l.rescan();
+        e.update_catalog(l.catalog.clone());
+        assert!(!e.rebuild);
+
+        f.write("A.fx", &effect("A", "1"));
+        l.rescan();
+        e.update_catalog(l.catalog.clone());
+        assert!(e.rows()[0].on && e.rebuild);
+        e.running = e.active_files();
+        e.rebuild = false;
+        l.rescan();
+        e.update_catalog(l.catalog.clone());
+        assert!(!e.rebuild, "unchanged files");
+        std::fs::remove_file(f.0.join("A.fx")).unwrap();
+        l.rescan();
+        e.update_catalog(l.catalog.clone());
+        assert!(e.rebuild, "the effect disappeared");
+    }
+}

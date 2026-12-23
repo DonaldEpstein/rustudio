@@ -401,15 +401,7 @@ impl Effects {
                 w.list_all();
             }
             if let Some(new) = w.news() {
-                self.catalog = new;
-                // A file of a running effect was edited.
-                let is_whole = self.catalog.loading.is_none();
-                let changed = |(file, content): (&String, &u64)| match self.catalog.effect(file) {
-                    Some(e) => e.content != *content,
-                    None => is_whole,
-                };
-                self.rebuild |= self.running.iter().any(changed);
-                self.note_running();
+                self.update_catalog(new);
             }
         }
         if !is_wanted {
@@ -443,8 +435,7 @@ impl Effects {
             None => renderer.set_reshade(rs, Some(config)),
         }
         self.is_pushed = renderer.reshade().is_some();
-        self.running.clear();
-        self.note_running();
+        self.running = self.active_files();
     }
 
     /// Techniques the preset turns on, as it names them.
@@ -453,16 +444,25 @@ impl Effects {
         on.iter().filter(|t| !t.is_empty()).cloned().collect()
     }
 
-    /// Remembers the content of the running files, to see them change.
-    fn note_running(&mut self) {
-        let mut running = std::mem::take(&mut self.running);
-        for name in self.running_names() {
-            let file = name.split_once('@').map_or("", |n| n.1);
-            if let Some(e) = self.catalog.effect(file) {
-                running.entry(e.file.clone()).or_insert(e.content);
+    /// Match the renderer's file selection, including older presets that
+    /// only name a technique. A missing file can appear on a later scan.
+    fn active_files(&self) -> HashMap<String, u64> {
+        let mut files = HashMap::new();
+        for e in &self.catalog.effects {
+            if self.preset.uses_file(&e.file) {
+                files.entry(e.file.clone()).or_insert(e.content);
             }
         }
-        self.running = running;
+        files
+    }
+
+    fn update_catalog(&mut self, catalog: Catalog) {
+        self.catalog = catalog;
+        // A partial scan has yet to report some of the running files. The
+        // renderer keeps its previous configuration until the scan completes.
+        if self.catalog.loading.is_none() {
+            self.rebuild |= self.active_files() != self.running;
+        }
     }
 
     fn stop(&mut self, renderer: &mut Renderer, rs: &egui_wgpu::RenderState) {
@@ -776,10 +776,7 @@ impl Lister {
         let old = std::mem::take(&mut self.catalog.effects);
         let old_library = self.catalog.library.replace(library.clone());
         let mut old: HashMap<PathBuf, Arc<EffectInfo>> = old.into_iter().map(|e| (e.path.clone(), e)).collect();
-        let runs = |file: &str| {
-            let on = self.preset.get("", "Techniques").unwrap_or_default();
-            on.iter().any(|t| t.split_once('@').map_or(!t.is_empty(), |(_, f)| f == file))
-        };
+        let runs = |file: &str| self.preset.uses_file(file);
         // Those that run come first: a preset shows sooner.
         let mut todo: Vec<fx::FileId> = library.effects().collect();
         todo.sort_by_key(|id| !runs(library.file_name(*id)));
