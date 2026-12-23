@@ -5147,6 +5147,9 @@ impl Document {
         let Some(inst) = self.dom.get_by_ref_mut(r) else {
             return;
         };
+        if inst.class == "Terrain" {
+            return;
+        }
         if inst.name == name {
             return;
         }
@@ -5707,6 +5710,17 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terrain_name_cannot_be_changed() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let terrain = d.insert(ws, InstanceBuilder::new("Terrain").with_name("Terrain"));
+
+        d.rename(terrain, "RenamedTerrain");
+
+        assert_eq!(d.dom.get_by_ref(terrain).unwrap().name, "Terrain");
+    }
 
     #[test]
     fn part_size_limits_apply_to_edits_live_writes_and_history() {

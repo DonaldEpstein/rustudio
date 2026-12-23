@@ -271,6 +271,9 @@ impl ExplorerState {
         let Some(name) = doc.dom.get_by_ref(r).map(|i| i.name.clone()) else {
             return false;
         };
+        if doc.dom.get_by_ref(r).is_some_and(|i| i.class == "Terrain") {
+            return false;
+        }
         self.expand_ancestors(doc, r);
         self.renaming = Some((r, name));
         self.rename_select_all = true;
@@ -1317,6 +1320,9 @@ impl Editor {
             let label_min_end = text_pos.x + min_label_w + 6.0;
             let avail_w = (right_edge - label_min_end).max(0.0);
             let mut plan = plan_touch_row_actions(avail_w, depth, btn_sz, btn_step, grip_sz.x, grip_gap);
+            if class.as_str() == "Terrain" {
+                plan.rename = false;
+            }
             if !plan.more && right_edge - btn_sz >= icon_rect.max.x + 12.0 {
                 plan.more = true;
             }
@@ -1731,7 +1737,7 @@ impl Editor {
                 actions.push(RowAction::Action("delete"));
                 ui.close();
             }
-            if item(ui, "Rename", true) {
+            if item(ui, "Rename", class.as_str() != "Terrain") {
                 actions.push(RowAction::StartRename(r));
                 ui.close();
             }
@@ -2347,6 +2353,17 @@ mod tests {
             RenameOutcome::Committed(name) => assert_eq!(name, "Floor"),
             _ => panic!("expected rename commit"),
         }
+    }
+
+    #[test]
+    fn terrain_cannot_start_rename() {
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let terrain = doc.insert(ws, InstanceBuilder::new("Terrain").with_name("Terrain"));
+        let mut st = ExplorerState::default();
+
+        assert!(!st.start_rename(&doc, terrain));
+        assert!(st.renaming.is_none());
     }
 
     #[test]
