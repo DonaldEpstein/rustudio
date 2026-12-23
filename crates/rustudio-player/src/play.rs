@@ -3131,6 +3131,7 @@ impl Game {
         let (mut physics, query_parts) = {
             // (what changes from here on is read after)
             self.doc.discard_marks_for(doc::Reader::Query);
+            let _ = self.doc.take_graph_marks_slice();
             let read_only = || Document::from_play_dom(self.doc.dom.clone(), String::new());
             let (for_joints, for_queries) = (read_only(), read_only());
             let needs_index = streams && streaming_index.is_none();

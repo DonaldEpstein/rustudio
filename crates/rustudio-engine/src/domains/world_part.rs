@@ -1316,9 +1316,9 @@ pub fn joint_graph(d: &Document) -> Graph {
     build(d)
 }
 
-/// `with_graph` goes on from `graph`, made from `d` as it is now.
+/// `with_graph` goes on from `graph`, made from `d` as it was when its marks
+/// for the graph were last taken.
 pub fn adopt_graph(d: &Document, graph: Graph) {
-    let _ = d.take_graph_marks_slice();
     GRAPHS.with(|gs| {
         let mut gs = gs.borrow_mut();
         gs.retain(|(id, _)| *id != d.id);
