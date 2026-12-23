@@ -89,6 +89,28 @@ pub fn trim_async() {
     }
 }
 
+/// [`trim_async`] for what a stopped Play freed, once the editor is back: a
+/// trim holds the allocator's locks, and the editor's first frame after Stop,
+/// which rebuilds the scene, waited for it.
+pub fn trim_after_stop() {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static IS_ASKED: AtomicBool = AtomicBool::new(false);
+        if IS_ASKED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let wait = || {
+            std::thread::sleep(crate::mech::TRIM_AFTER_STOP);
+            IS_ASKED.store(false, Ordering::Release);
+            trim_async();
+        };
+        if std::thread::Builder::new().name("rustudio-heap-wait".into()).spawn(wait).is_err() {
+            IS_ASKED.store(false, Ordering::Release);
+        }
+    }
+}
+
 /// Called every frame with whether assets are still loading: trims once,
 /// a second after a burst of loading ends, off the calling thread.
 pub fn settle(busy: bool) {

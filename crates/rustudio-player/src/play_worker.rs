@@ -261,13 +261,13 @@ impl PlayWorker {
             if game.is_playing() {
                 game.stop_play(&mut host);
             }
-            // Release the stopped session's DataModels and VMs here, then give
-            // freed allocator pages back to the OS off the UI thread so repeated
-            // Play/Stop cycles do not ratchet RSS.
+            // Release the stopped session's DataModels and VMs here, then have
+            // the freed pages go back to the system, so repeated Play/Stop
+            // cycles do not ratchet RSS.
             let trim_after = game.ended_play.take().is_some();
             drop(game);
             if trim_after {
-                rustudio_core::heap::trim_async();
+                rustudio_core::heap::trim_after_stop();
             }
         })?;
         Ok(Self { jobs: Some(jobs), shutdown, thread: Some(thread) })

@@ -1227,14 +1227,13 @@ fn run_client_thread(
         }
     }
     mailbox_ready.notify_all();
-    // Free client DOM/VM before requesting an async heap trim so glibc
-    // returns released pages after multi-client / repeated Play stops.
+    // (the DataModel and VM first, for the trim to have them)
     drop(guest);
     drop(source);
     let trim_after = game.ended_play.take().is_some();
     drop(game);
     if trim_after {
-        rustudio_core::heap::trim_async();
+        rustudio_core::heap::trim_after_stop();
     }
 }
 
