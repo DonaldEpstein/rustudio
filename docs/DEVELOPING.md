@@ -37,7 +37,9 @@ fullscreen. Check that saved layout and resolution preferences are unchanged.
 Use `--play-host IP:PORT --play-invite NEW_FILE` with a place to start a
 native network playtest. Join from a second process with
 `--play-connect IP:PORT --play-invite FILE`. The invitation grants
-access to the running session. See [Networked Play](../checks/parity/network-play.md)
+access to the running session. Use the same build on both ends. The host
+and guest now use RPL3 to send the host step duration and kick messages.
+Older RPL2 builds cannot join. See [Networked Play](../checks/parity/network-play.md)
 for a local example, test commands and limits.
 
 Mostly for automated testing and benchmarking.
@@ -83,10 +85,11 @@ rustudio place.rbxl --headless --play-only --window 1200x900 --device-scale 1.5 
 # addons) and your own settings, account and sound. Studio's shortcuts go to the
 # game. The place file is read, never saved. Leave in the in-game menu or closing
 # the window stops Play (BindToClose runs; closing again ends it at once) and exits
-# 0; a place that can't be played exits 2, Play that doesn't start 1, and a crash of
-# its client or server 3 (what happened is on stderr). The capture
-# and input options above work with it; other modes, --device, --action and
-# --plugin don't.
+# 0. Startup failures exit 1. Invalid arguments or an unreadable place exit 2.
+# A client or server crash exits 3 with details on stderr.
+# Capture and input options work here. Use separate files for the input place
+# and all outputs, including --log and --result. Combining this with another
+# mode, --device, --action or --plugin is an error.
 rustudio --playtest-only place.rbxl
 rustudio --write-corpus tools/fidelity/corpus # regenerate the demo / control places
 cargo test --workspace # unit tests (undo/redo, files, Luau runtime, physics, meshes, FBX, GUI, PKCE)

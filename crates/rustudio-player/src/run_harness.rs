@@ -442,9 +442,7 @@ impl RunHarness {
             }
         };
         let path = if multi {
-            let t = self.shots[self.shot_next];
-            let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            path.with_file_name(format!("{stem}-{t}s.png"))
+            timed_shot_path(&path, self.shots[self.shot_next])
         } else {
             path
         };
@@ -635,6 +633,12 @@ impl RunHarness {
         }
         bench_done
     }
+}
+
+/// The actual filename for each --shots capture, also checked before Play.
+pub fn timed_shot_path(path: &std::path::Path, t: f32) -> PathBuf {
+    let stem = path.file_stem().map(|s| s.to_string_lossy()).unwrap_or_default();
+    path.with_file_name(format!("{stem}-{t}s.png"))
 }
 
 impl RunHarness {

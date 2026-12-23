@@ -598,9 +598,26 @@ pub fn run() -> eframe::Result<()> {
             std::process::exit(mcp::bridge::run(&argv[2..]));
         }
     }
-    // Headless runs are silent unless --audio (before any thread starts).
     {
         let argv: Vec<String> = std::env::args().collect();
+        // Check before commands like --stats and --build can exit early.
+        if argv.iter().any(|a| a == "--playtest-only") {
+            const CLASHES: &[&str] = &[
+                "--self-test", "--ui-shots", "--bench", "--profile-capture", "--demo", "--play-multi", "--clients",
+                "--team-create", "--open-roblox", "--roblox-picker", "--device", "--action", "--overlays", "--plugin",
+                "--installed-plugin", "--plugins-dir", "--addon", "--with-addons", "--play-host", "--play-connect",
+                "--toolbox-get", "--install-studio-content", "--write-corpus", "--solver-ticks", "--export-project",
+                "--sourcemap", "--build", "--stats", "--profile-report", "--profile-diff", "--profile-convert",
+                "--api-coverage", "--dump-scripts", "--fetch-assets", "--script",
+            ];
+            if let Some(flag) = argv.iter().find(|a| {
+                CLASHES.contains(&a.as_str()) || plugin_store::cli::COMMANDS.contains(&a.as_str())
+            }) {
+                eprintln!("--playtest-only: one window with one Play session only; not with {flag}");
+                std::process::exit(2);
+            }
+        }
+        // Headless runs are silent unless --audio (before any thread starts).
         let headless = argv.iter().any(|a| a == "--headless" || a == "--no-render");
         if headless && !argv.iter().any(|a| a == "--audio") && std::env::var_os("RUSTUDIO_NO_AUDIO").is_none() {
             std::env::set_var("RUSTUDIO_NO_AUDIO", "1");
@@ -1349,15 +1366,36 @@ pub fn run() -> eframe::Result<()> {
             eprintln!("--playtest-only: not a place file (.rbxl or .rbxlx): {}", place.display());
             std::process::exit(2);
         }
-        // What it leaves out: other modes, the editor's UI, plugins and addons.
-        const CLASHES: &[&str] = &[
-            "--self-test", "--ui-shots", "--bench", "--profile-capture", "--demo", "--play-multi", "--clients",
-            "--team-create", "--open-roblox", "--roblox-picker", "--device", "--action", "--overlays", "--plugin",
-            "--installed-plugin", "--plugins-dir", "--addon", "--with-addons",
-        ];
-        if let Some(flag) = argv.iter().find(|a| CLASHES.contains(&a.as_str())) {
-            eprintln!("--playtest-only: one window with one Play session only; not with {flag}");
+        // Compare file identities so relative paths, symlinks and hard links
+        // cannot turn a capture into a write to the original place.
+        let check_output = |flag: &str, out: &std::path::Path| {
+            match same_file::is_same_file(place, out) {
+                Ok(false) => return,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                Ok(true) => eprintln!("--playtest-only: {flag} would overwrite the input place {}", place.display()),
+                Err(e) => eprintln!("--playtest-only: cannot check {flag} output {}: {e}", out.display()),
+            }
             std::process::exit(2);
+        };
+        if let Some(path) = &result {
+            check_output("--result", path);
+        }
+        if let Some(path) = &log_out {
+            check_output("--log", path);
+        }
+        if let Some(path) = &screenshot {
+            check_output("--screenshot", path);
+            for &time in &shots {
+                let shot = run_harness::timed_shot_path(path, time);
+                check_output("--shots", &shot);
+                check_output("--shots", &shot.with_extension("frames.json"));
+                check_output("--shots", &shot.with_extension("cursor.json"));
+            }
+            for key in ["RUSTUDIO_SAVE_PLACE", "RUSTUDIO_DUMP_HDR"] {
+                if let Some(path) = std::env::var_os(key) {
+                    check_output(key, std::path::Path::new(&path));
+                }
+            }
         }
     }
     if device_scale.is_some() && !headless {

@@ -111,7 +111,7 @@ fn a_place_it_cannot_play_is_an_error() {
 #[test]
 fn flags_for_another_mode_or_the_editor_are_an_error() {
     let run = Run::new("clash");
-    let cases: [&[&str]; 10] = [
+    let cases: [&[&str]; 14] = [
         &["--self-test", "out.json"],
         &["--bench", "out.json"],
         &["--ui-shots", "out"],
@@ -122,6 +122,10 @@ fn flags_for_another_mode_or_the_editor_are_an_error() {
         &["--device", "iphone_14"],
         &["--action", "tool_move@1"],
         &["--plugin", "tool.lua"],
+        &["--stats", "place.rbxlx"],
+        &["--build", "place.rbxlx", "."],
+        &["--list-plugins"],
+        &["--play-connect", "localhost:1"],
     ];
     for flags in cases {
         let (code, err) = run.rustudio(&[&["place.rbxlx"], flags].concat());
@@ -169,4 +173,24 @@ fn leave_in_the_menu_closes_the_server_and_ends_the_run() {
     let (result, lines) = run.play(&["--show-core-ui", "--key", "Escape@2", "--key", "L@2.6", "--key", "Enter@3.2"]);
     assert_eq!(result["ended"], "playtest-end");
     assert_eq!(count(&lines, "[server] closed, marker true"), 1, "{lines:#?}");
+}
+
+#[test]
+fn playtest_output_must_not_overwrite_the_input() {
+    let run = Run::new("same-output");
+    std::fs::hard_link(run.file("place.rbxlx"), run.file("alias.log")).unwrap();
+    std::fs::hard_link(run.file("place.rbxlx"), run.file("shot-1s.cursor.json")).unwrap();
+    let cases: [&[&str]; 4] = [
+        &["--result", "./place.rbxlx"],
+        &["--log", "alias.log"],
+        &["--screenshot", "place.rbxlx"],
+        &["--screenshot", "shot.png", "--shots", "1"],
+    ];
+    for flags in cases {
+        let args = [&["place.rbxlx", "--no-render", "--from-play", "--seconds", "0.5"][..], flags].concat();
+        let (code, err) = run.rustudio(&args);
+        assert_eq!(std::fs::read_to_string(run.file("place.rbxlx")).unwrap(), PLACE);
+        assert_eq!(code, Some(2), "{flags:?}: {err}");
+        assert!(err.contains("would overwrite"), "{flags:?}: {err}");
+    }
 }

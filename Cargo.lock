@@ -4622,6 +4622,7 @@ dependencies = [
  "rustudio-player",
  "rustudio-profiler-ui",
  "rustudio-render",
+ "same-file",
  "serde",
  "serde_json",
  "sha2 0.10.9",
