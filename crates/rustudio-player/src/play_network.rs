@@ -4705,17 +4705,32 @@ mod parallel_solo_parity_tests {
             )
         };
         add("ReplicatedFirst", say("First", "#game.Players:GetPlayers()"));
-        add("ReplicatedFirst", InstanceBuilder::new("LocalScript").with_name("Waits").with_property(
-            "Source",
-            "game.Loaded:Wait() print('Loaded', game.Players.LocalPlayer.Name, #game.ReplicatedStorage:GetChildren())",
-        ));
+        add(
+            "ReplicatedFirst",
+            InstanceBuilder::new("LocalScript").with_name("Waits").with_property(
+                "Source",
+                "local lp = game.Players.LocalPlayer\n\
+                 lp.CharacterAdded:Connect(function(c) print('CharAdded', c.Name) end)\n\
+                 if lp.Character then print('CharAlready', lp.Character.Name) end\n\
+                 game.Players.PlayerAdded:Connect(function(p) print('PlayerAdded', p.Name) end)\n\
+                 game.Loaded:Wait()\n\
+                 print('Loaded', lp.Name, #game.ReplicatedStorage:GetChildren(), workspace:GetAttribute('Round'), workspace:HasTag('Arena'))\n\
+                 print('ServerOnly', #game.ServerStorage:GetChildren(), #game.ServerScriptService:GetChildren())",
+            ),
+        );
         add("ReplicatedStorage", InstanceBuilder::new("Folder").with_name("Shared"));
         add("StarterGui", say("Gui", "script.Parent.ClassName"));
         add("ServerStorage", InstanceBuilder::new("Folder").with_name("Secret"));
-        add("ServerScriptService", InstanceBuilder::new("Script").with_property(
-            "Source",
-            "workspace.Gravity = 50 Instance.new('Folder', game.ReplicatedStorage).Name = 'Made'",
-        ));
+        add(
+            "ServerScriptService",
+            InstanceBuilder::new("Script").with_name("ServerSecretScript").with_property(
+                "Source",
+                "workspace.Gravity = 50\n\
+                 workspace:SetAttribute('Round', 7)\n\
+                 workspace:AddTag('Arena')\n\
+                 Instance.new('Folder', game.ReplicatedStorage).Name = 'Made'",
+            ),
+        );
     }
 
     /// The client's DataModel by path and class (excluding CoreGui/CorePackages
@@ -4740,27 +4755,70 @@ mod parallel_solo_parity_tests {
     }
 
     /// A client that ran before its place came has the same DataModel, and
-    /// runs the same scripts in the same order, as one that waited for it.
+    /// runs the same scripts in the same order, as one that waited for it —
+    /// in both Immediate and Deferred SignalBehavior, with zero ServerStorage /
+    /// ServerScriptService leakage.
     #[test]
     fn an_early_client_joins_like_one_that_waited() {
-        let mut waited = LocalSoloPair::new(talking_place);
-        let mut early = LocalSoloPair::new(talking_place);
-        let mut place = Document::new_place();
-        place.ensure_services();
-        early.start_early(&place);
-        assert_eq!(LocalSoloPair::eval(&mut early.guest_game, Side::Client, "#game.ReplicatedStorage:GetChildren()"), "0");
-        early.guest_game.run_luau(Side::Client, "_G.space = workspace _G.me = game.Players.LocalPlayer");
-        for pair in [&mut waited, &mut early] {
-            pair.wait_character();
-        }
-        assert!(!early.guest.is_early());
-        assert_eq!(client_has(&early), client_has(&waited));
-        assert!(early.guest_game.log.iter().any(|l| l.text.contains("First false true 1")), "{:?}", client_has(&early).1);
-        let same = "_G.space == workspace and _G.me == game.Players.LocalPlayer and _G.me.Parent == game.Players";
-        assert_eq!(LocalSoloPair::eval(&mut early.guest_game, Side::Client, same), "true");
-        for expr in ["workspace.Gravity", "workspace.CurrentCamera.CameraSubject.ClassName", "game.Players.LocalPlayer.UserId"] {
-            let [a, b] = [&mut waited, &mut early].map(|p| LocalSoloPair::eval(&mut p.guest_game, Side::Client, expr));
-            assert_eq!(a, b, "{expr}");
+        for signal_behavior in [1u32, 2u32] {
+            let setup = |doc: &mut Document| {
+                let ws = doc.workspace().unwrap();
+                doc.dom.get_by_ref_mut(ws).unwrap().properties.insert(
+                    ustr("SignalBehavior"),
+                    Variant::Enum(rbx_dom_weak::types::Enum::from_u32(signal_behavior)),
+                );
+                talking_place(doc);
+            };
+            let mut waited = LocalSoloPair::new(setup);
+            let mut early = LocalSoloPair::new(setup);
+            let mut place = Document::new_place();
+            place.ensure_services();
+            let pws = place.workspace().unwrap();
+            place.dom.get_by_ref_mut(pws).unwrap().properties.insert(
+                ustr("SignalBehavior"),
+                Variant::Enum(rbx_dom_weak::types::Enum::from_u32(signal_behavior)),
+            );
+            early.start_early(&place);
+            assert_eq!(LocalSoloPair::eval(&mut early.guest_game, Side::Client, "#game.ReplicatedStorage:GetChildren()"), "0");
+            early.guest_game.run_luau(
+                Side::Client,
+                "_G.space = workspace _G.me = game.Players.LocalPlayer\n\
+                 _G.arrived = {}\n\
+                 game.ReplicatedStorage.ChildAdded:Connect(function(c) table.insert(_G.arrived, c.Name) end)",
+            );
+            for pair in [&mut waited, &mut early] {
+                pair.wait_character();
+            }
+            assert!(!early.guest.is_early());
+            let (early_tree, early_logs) = client_has(&early);
+            let (waited_tree, waited_logs) = client_has(&waited);
+            assert_eq!(early_tree, waited_tree, "signal_behavior={signal_behavior}");
+            assert_eq!(early_logs, waited_logs, "signal_behavior={signal_behavior}");
+            assert!(
+                !early_tree.iter().any(|p| p.contains("Secret") || p.contains("ServerSecretScript")),
+                "server-only instances leaked into client DataModel: {early_tree:?}"
+            );
+            assert!(early_logs.iter().any(|l| l.contains("First false true 1")), "{early_logs:?}");
+            assert!(early_logs.iter().any(|l| l.contains("Loaded Player 2 7 true")), "{early_logs:?}");
+            assert!(early_logs.iter().any(|l| l.contains("ServerOnly 0 0")), "{early_logs:?}");
+            let arrived = LocalSoloPair::eval(
+                &mut early.guest_game,
+                Side::Client,
+                "(function() table.sort(_G.arrived) return table.concat(_G.arrived, ',') end)()",
+            );
+            assert_eq!(arrived, "Made,Shared", "early listener must hear place children arrive");
+            let same = "_G.space == workspace and _G.me == game.Players.LocalPlayer and _G.me.Parent == game.Players";
+            assert_eq!(LocalSoloPair::eval(&mut early.guest_game, Side::Client, same), "true");
+            for expr in [
+                "workspace.Gravity",
+                "workspace:GetAttribute('Round')",
+                "workspace:HasTag('Arena')",
+                "workspace.CurrentCamera.CameraSubject.ClassName",
+                "game.Players.LocalPlayer.UserId",
+            ] {
+                let [a, b] = [&mut waited, &mut early].map(|p| LocalSoloPair::eval(&mut p.guest_game, Side::Client, expr));
+                assert_eq!(a, b, "signal_behavior={signal_behavior} {expr}");
+            }
         }
     }
 
