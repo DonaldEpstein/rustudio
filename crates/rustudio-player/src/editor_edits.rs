@@ -50,7 +50,10 @@ pub(crate) fn take_doc_edits(doc: &mut Document, sent: &mut Vec<Ref>) -> Vec<Edi
                         if key == "Name" {
                             edits.push(EditorEdit::Name(r, node.name.clone()));
                         } else {
-                            edits.push(EditorEdit::Property(r, key, node.properties.get(&key).cloned()));
+                            // Undo can remove a stored override. Send its effective
+                            // default through the usual Changed and replication path.
+                            let value = node.properties.get(&key).cloned().or_else(|| doc.prop_key(r, key));
+                            edits.push(EditorEdit::Property(r, key, value));
                         }
                     }
                 }
@@ -70,14 +73,7 @@ pub(crate) fn apply_doc_edits(rt: &rustudio_engine::runtime::Runtime, edits: Vec
         match edit {
             EditorEdit::Name(r, name) => rt.apply_name(r, &name),
             EditorEdit::Property(r, key, Some(value)) => rt.apply_prop(r, &key, value),
-            EditorEdit::Property(r, key, None) => {
-                if let Some(mut w) = rt.world_mut() {
-                    let d = w.dm();
-                    if d.dom.get_by_ref_mut(r).and_then(|node| node.properties.remove(&key)).is_some() {
-                        d.mark_prop(r, key);
-                    }
-                }
-            }
+            EditorEdit::Property(r, key, None) => rt.reset_prop_default(r, &key),
             // (it goes for good once no script holds it: the collector's)
             EditorEdit::Remove(r) => rt.apply_parent(r, Ref::none()),
             EditorEdit::Tree(nodes) => {

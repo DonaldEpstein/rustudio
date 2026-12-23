@@ -4482,6 +4482,13 @@ impl Game {
                 self.play_thread = Some(threaded);
                 return;
             }
+            // The displayed document still belongs to the outgoing side. Route
+            // its last edits before changing the client id or replacing the mirror.
+            threaded.flush_edits(self.is_multi_window(), EditorEdits::take(self));
+            if let Some(edits) = threaded.queued_edits.take().filter(|e| !e.edits.is_empty()) {
+                // Ordered before any subsequent server capture or command.
+                let _ = threaded.worker.post(move |game, _| edits.apply(game));
+            }
             let old_showing = threaded.local_showing;
             if old_showing == Side::Server && side == Side::Client {
                 if let Some(s) = self.play.as_mut() {
@@ -5208,6 +5215,37 @@ mod server_mailbox_tests {
             game.drain_play_clients_for_render(None);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn switching_views_flushes_the_outgoing_edit_before_the_next_tick() {
+        let mut game = Game::new(None);
+        game.default_player_scripts = false;
+        game.keep_game_settings = false;
+        let players = game.doc.find_child(game.doc.dom.root_ref(), "Players").unwrap();
+        game.doc.set_prop_live(players, "CharacterAutoLoads".into(), rbx_dom_weak::types::Variant::Bool(false));
+        let ws = game.doc.workspace().unwrap();
+        game.doc.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part").with_name("Target").with_property("Anchored", true));
+        game.start_play_threaded(RunMode::Play, &mut (), false, None);
+        game.show_play_target(Side::Client, 0, &mut ());
+        let target = |g: &Game| g.doc.workspace().and_then(|ws| g.doc.find_named(ws, "Target"));
+        play_until(&mut game, "the client shows the part", |g| {
+            g.parallel_client_joined() && g.play_thread.as_ref().is_some_and(|t| t.main_showing_local_client)
+                && target(g).is_some()
+        });
+        assert_eq!(game.run_luau_client(0, "assert(workspace.Target.Transparency == 0)"), None);
+        let edit = |g: &mut Game, value| {
+            let part = target(g).unwrap();
+            g.doc.set_prop_live(part, rbx_dom_weak::ustr("Transparency"), rbx_dom_weak::types::Variant::Float32(value));
+        };
+        edit(&mut game, 0.5);
+        game.show_play_target(Side::Server, 0, &mut ());
+        assert_eq!(game.run_luau_client(0, "assert(workspace.Target.Transparency == 0.5)"), None);
+        assert_eq!(game.run_luau(Side::Server, "assert(workspace.Target.Transparency == 0)"), None);
+        edit(&mut game, 0.25);
+        game.show_play_target(Side::Client, 0, &mut ());
+        assert_eq!(game.run_luau(Side::Server, "assert(workspace.Target.Transparency == 0.25)"), None);
+        game.stop_play(&mut ());
     }
 
     /// Leave closes the server as Stop does: a BindToClose callback that waits

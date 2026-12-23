@@ -1452,4 +1452,26 @@ mod tests {
         }
         t.ed().stop_play();
     }
+
+    #[test]
+    fn undoing_a_client_property_override_fires_changed() {
+        let mut t = Test::playing(1);
+        let client = t.target(Some(0)).unwrap();
+        t.select(Some(0), vec![client]);
+        t.view(Some(0), Vec::new());
+        t.front(Some(0));
+        assert_eq!(t.ed().game.run_luau_client(0, r#"
+            local part = workspace.Target
+            part:GetPropertyChangedSignal("Locked"):Connect(function()
+                part:SetAttribute("ObservedLocked", part.Locked)
+            end)
+        "#), None);
+        t.act("lock");
+        t.check(Some(0), "workspace.Target.Locked");
+        t.check(Some(0), "workspace.Target:GetAttribute('ObservedLocked') == true");
+        t.act("undo");
+        t.check(Some(0), "not workspace.Target.Locked");
+        t.check(Some(0), "workspace.Target:GetAttribute('ObservedLocked') == false");
+        t.ed().stop_play();
+    }
 }
