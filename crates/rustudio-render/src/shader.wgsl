@@ -2192,7 +2192,8 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     let cdims = textureDimensions(tex);
     let has_cmap = cdims.x > 1u || cdims.y > 1u;
     // Pixelated surfaces snap all maps to the ColorMap texel grid when a
-    // ColorMap is present; without one, each map snaps to its own dimensions.
+    // ColorMap is present; without one, each map falls back to snapping to its
+    // own dimensions (estimate).
     let sa_uv = select(in_uv, pixelated_uv(in_uv, udx, udy, cdims), pd.pixelated && has_cmap);
     var t_raw = vec3<f32>(1.0);
     var t = vec4<f32>(1.0);
