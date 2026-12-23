@@ -58,6 +58,14 @@ impl WeakDom {
         self.inner.instances.ptr_eq(&other.inner.instances)
     }
 
+    /// rustudio: while this DOM shares its instances with copies of it, reads
+    /// also look at what it changed. Run on any thread, the result makes it a
+    /// table of its own, which it goes on with from the first write or call of
+    /// this after. None when it has one, or one is being made.
+    pub fn own_table(&mut self) -> Option<impl FnOnce() + Send + 'static> {
+        self.inner.instances.own_table()
+    }
+
     /// Clones this DOM while omitting all descendants of top-level services
     /// whose class is in `skip_children_of_classes` (keeping the service node
     /// itself with an empty child list), and detached instances with them.

@@ -2849,6 +2849,20 @@ impl Document {
         Self::from_copy(dom, DocKind::Place, None, title)
     }
 
+    /// Gives a document that shares its instances with copies of it a table of
+    /// its own, made on another thread, so that reading it costs no more than
+    /// before it was copied. Not a very big one: its table is memory again.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn own_table_meanwhile(&mut self) {
+        if self.dom.len() > mech::OWN_TABLE_MOST {
+            return;
+        }
+        if let Some(make) = self.dom.own_table() {
+            // (without a thread it goes on sharing)
+            let _ = std::thread::Builder::new().name("rustudio-dom".into()).spawn(make);
+        }
+    }
+
     /// A placeholder while the real document is lent to a script world: its two
     /// roots take refs outside the creation counter (RUSTUDIO_DETERMINISTIC), since how
     /// many a frame makes depends on the frame's work.

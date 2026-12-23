@@ -25,7 +25,8 @@ Changes, in `src/dom.rs`, `src/instance.rs`, `src/lib.rs`, and `src/props.rs` (m
 - Copy-on-write delta instance storage (`src/instances.rs`): clones share one
   `Arc` table and keep only mutated/inserted/removed entries in a small side
   map, so the first write to a Play copy copies only the touched instances
-  rather than all instances in the place.
+  rather than all instances in the place. `WeakDom::own_table` has another
+  thread make a copy a table of its own, for one that is read for long.
 - `WeakDom::copy_tree_from`: copies a subtree keeping its referents, so a
   cached CoreScripts patch installs without decoding again.
 - `WeakDom::instances` and `WeakDom::find` / `find_classes` (`src/find.rs`):

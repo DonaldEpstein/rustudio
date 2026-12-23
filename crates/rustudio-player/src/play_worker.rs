@@ -1898,6 +1898,7 @@ fn run_auto_server_step(
         }
         worker_host.local_peers = peers;
         game.update_close_state();
+        game.own_tables(rustudio_core::mech::OWN_TABLE_AFTER_S[1]);
         updated
     };
     let _capture = rustudio_core::bench::scope("gameplay_capture");
@@ -3754,6 +3755,7 @@ impl Game {
                     worker_host.local_peers = peers;
                 }
                 game.update_close_state();
+                game.own_tables(rustudio_core::mech::OWN_TABLE_AFTER_S[1]);
                 updated
             };
             let _capture = rustudio_core::bench::scope("gameplay_capture");

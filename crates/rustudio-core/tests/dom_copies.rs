@@ -124,13 +124,22 @@ fn place(count: usize) -> WeakDom {
 
 #[test]
 fn a_copy_changes_alone() {
-    for seed in 1..=6 {
+    // (so many that a write doesn't copy them all, and few that it does)
+    for (seed, count, rounds) in [(1, 5000, 900), (2, 5000, 900), (3, 5000, 900), (4, 400, 1500), (5, 400, 1500)] {
         let mut dice = Dice(seed);
-        let first = place(400);
+        let first = place(count);
         let model = listed(&first);
         let mut copies = vec![(first, model)];
-        for round in 0..1500 {
+        let mut tables: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
+        for round in 0..rounds {
             let at = dice.roll(copies.len());
+            // Tables of their own are asked for, come later, or never do.
+            match dice.roll(30) {
+                0 | 1 => tables.extend(copies[at].0.own_table().map(|make| Box::new(make) as Box<dyn FnOnce() + Send>)),
+                2 | 3 if !tables.is_empty() => tables.swap_remove(dice.roll(tables.len()))(),
+                4 if !tables.is_empty() => drop(tables.swap_remove(dice.roll(tables.len()))),
+                _ => {}
+            }
             if dice.roll(40) == 0 {
                 if copies.len() < 5 {
                     let copy = copies[at].clone();
@@ -142,7 +151,7 @@ fn a_copy_changes_alone() {
             }
             let (dom, model) = &mut copies[at];
             change(dom, model, &mut dice, round);
-            if round % 50 == 0 {
+            if round % 90 == 0 {
                 for (dom, model) in &copies {
                     assert_eq!(&listed(dom), model, "seed {seed}, round {round}");
                     assert_eq!(dom.len(), model.len());
@@ -155,7 +164,7 @@ fn a_copy_changes_alone() {
     }
 }
 
-/// More changed than goes back into the shared table at once.
+/// More changed than goes back into the shared table with one write.
 #[test]
 fn a_copy_that_changed_a_lot_changes_alone() {
     let kept = place(12_000);
@@ -178,6 +187,26 @@ fn a_copy_that_changed_a_lot_changes_alone() {
     let (root, raw) = copy.into_raw();
     assert_eq!((root == Ref::none(), raw.len()), (false, expected.len()));
     assert!(raw.iter().all(|(r, i)| i.name == expected[&ref_order(*r)].name));
+}
+
+/// A table made on another thread takes over with all that changed since.
+#[test]
+fn a_copy_gets_a_table_of_its_own() {
+    let kept = place(12_000);
+    let before = listed(&kept);
+    let mut copy = kept.clone();
+    let refs: Vec<Ref> = copy.descendants().map(|i| i.referent()).skip(1).collect();
+    let rename = |copy: &mut WeakDom, r: Ref| copy.get_by_ref_mut(r).unwrap().name = "Changed".into();
+    rename(&mut copy, refs[1]);
+    let make = copy.own_table().expect("it shares its table");
+    assert!(copy.own_table().is_none(), "one is on its way");
+    let made = std::thread::spawn(make);
+    refs[2..2000].iter().for_each(|r| rename(&mut copy, *r));
+    made.join().unwrap();
+    refs[2000..3000].iter().for_each(|r| rename(&mut copy, *r));
+    assert!(copy.own_table().is_none(), "it has one");
+    assert_eq!(listed(&copy).values().filter(|i| i.name == "Changed").count(), 2999);
+    assert_eq!(listed(&kept), before);
 }
 
 #[test]

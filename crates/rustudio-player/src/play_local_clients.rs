@@ -1076,6 +1076,9 @@ fn run_client_thread(
                     pending.sync_audio(&mut game);
                     game.sync_view_size();
                 }
+                if joined {
+                    game.own_tables(rustudio_core::mech::OWN_TABLE_AFTER_S[2]);
+                }
                 if joined && pending.pending_leave {
                     if let Some(s) = game.play.as_mut() {
                         s.game.leave_request = true;

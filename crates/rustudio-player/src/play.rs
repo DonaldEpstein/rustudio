@@ -1092,6 +1092,8 @@ pub struct PlaySession {
     /// The close finished (every BindToClose returned, or the shutdown
     /// deadline passed): the session can be torn down.
     pub(crate) close_done: bool,
+    /// When its DataModels are next looked at for `Game::own_tables`.
+    own_tables_at: Option<rustudio_core::time::Instant>,
     /// The settings this session plays with: Workspace.AuthorityMode Server
     /// forces its five on (rustudio_core::authority), set once at Play start.
     pub authority: rustudio_core::authority::Effective,
@@ -1387,6 +1389,7 @@ impl PlaySession {
         Self {
             npcs: Default::default(),
             own_client: Default::default(),
+            own_tables_at: None,
             gui_character: None,
             owner_sent: HashMap::new(),
             mode,
@@ -8532,9 +8535,30 @@ impl Game {
         }
     }
 
+    /// Once a session has gone on for `after` seconds, its DataModels stop
+    /// sharing their instances (`Document::own_table_meanwhile`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn own_tables(&mut self, after: f32) {
+        const AGAIN: std::time::Duration = std::time::Duration::from_secs(1);
+        let Some(s) = self.play.as_mut() else { return };
+        let now = rustudio_core::time::Instant::now();
+        let at = *s.own_tables_at.get_or_insert_with(|| now + std::time::Duration::from_secs_f32(after));
+        if now < at {
+            return;
+        }
+        s.own_tables_at = Some(now + AGAIN);
+        let slots = s.client_slots.iter_mut().flatten().filter_map(|slot| slot.doc.as_mut());
+        let windows = s.client_windows.iter_mut().map(|win| &mut win.doc);
+        for doc in std::iter::once(&mut self.doc).chain(&mut s.other_doc).chain(slots).chain(windows) {
+            doc.own_table_meanwhile();
+        }
+    }
+
     /// One frame of the play session.
     pub fn play_tick(&mut self, ctx: &egui::Context, dt: f32, host: &mut dyn GameHost, no_ui: bool, shift: bool) {
         rustudio_core::load_trace::play_frame();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.own_tables(mech::OWN_TABLE_AFTER_S[0]);
         let mut keyboard = PlayKeyboard::read(ctx, self.gui.focus.is_some(), no_ui, shift);
         if self.play_thread.is_some() {
             self.threaded_step(keyboard, dt, host);
