@@ -901,7 +901,7 @@ fn run_client_thread(
     game.assets.set_client(game.account.shared_client());
     let mut joined = false;
     if let Some(place) = cfg.early {
-        guest.start_early(&mut game, &mut host, place);
+        guest.start_early(&mut game, place);
     }
     let mut last_step = Instant::now();
     let mut next_step_at = last_step;

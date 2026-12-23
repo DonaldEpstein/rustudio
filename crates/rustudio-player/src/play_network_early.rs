@@ -55,10 +55,11 @@ impl Guest {
 
     /// Starts the client and its CoreScripts on `place`'s services. A client
     /// that can't waits for its place, as a remote one does.
-    pub(crate) fn start_early(&mut self, game: &mut Game, host: &mut dyn GameHost, place: EarlyPlace) {
+    pub(crate) fn start_early(&mut self, game: &mut Game, place: EarlyPlace) {
         let EarlyPlace { services, player } = place;
         let began = Instant::now();
-        if let Err(e) = Self::join(game, services, player, Some(host), self.local_avatar.clone()) {
+        // (no host: the editor's plugins load once the place is there)
+        if let Err(e) = Self::join(game, services, player, None, self.local_avatar.clone()) {
             game.warn(format!("The client starts with its place: {e}"));
             self.forget_early(game);
             return;
@@ -154,8 +155,12 @@ impl Guest {
                 replicate::place_arrives(place, rt, map, &started, player);
             }
         });
+        if let Some(host) = host {
+            Self::load_editors_own(game, host);
+        }
         rustudio_physics::physics::live::retire_document(started.id);
         if let Some(client) = game.play.as_mut().and_then(|s| s.other_doc.as_mut()) {
+            client.title.clone_from(&game.doc.title);
             // (as in `join`: what the place's scripts write first is news)
             client.discard_marks_for(rustudio_core::doc::Reader::ClientPhysics);
         }

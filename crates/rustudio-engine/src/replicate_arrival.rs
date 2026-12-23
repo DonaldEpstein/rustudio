@@ -19,7 +19,7 @@ pub fn services_of(place: &Document) -> Document {
     let mut dom = WeakDom::new(root);
     let root = dom.root_ref();
     for &service in from.children() {
-        if let Some(b) = builder_of(&place.dom, service, false) {
+        if let Some(b) = service_of(&place.dom, service) {
             dom.insert(root, b);
         }
     }

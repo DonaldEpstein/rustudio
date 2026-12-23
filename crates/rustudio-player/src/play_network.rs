@@ -2134,13 +2134,7 @@ impl Guest {
         })
         .ok_or("missing Play client")??;
         if let Some(host) = host {
-            game.with_side(Side::Client, |rt, _, _| host.load_plugins(rt));
-            if game.keep_game_settings {
-                let saved = rustudio_core::game_settings::load();
-                if let Some(s) = game.play.as_mut() {
-                    s.game.menu.lua.extend(saved.client_lua());
-                }
-            }
+            Self::load_editors_own(game, host);
         }
         game.sync_view_size();
         rustudio_core::load_trace::mark("session: client VM bound");
@@ -2173,6 +2167,18 @@ impl Guest {
             }
         });
         Ok(())
+    }
+
+    /// The editor's plugins and saved game settings, in a client whose place
+    /// is there.
+    fn load_editors_own(game: &mut Game, host: &mut dyn GameHost) {
+        game.with_side(Side::Client, |rt, _, _| host.load_plugins(rt));
+        if game.keep_game_settings {
+            let saved = rustudio_core::game_settings::load();
+            if let Some(s) = game.play.as_mut() {
+                s.game.menu.lua.extend(saved.client_lua());
+            }
+        }
     }
 
     fn deliver_msg(&mut self, game: &mut Game, host: &mut dyn GameHost, msg: HostMsg) -> Result<(), String> {
@@ -4602,7 +4608,7 @@ mod parallel_solo_parity_tests {
             let account = self.host.player_user_id();
             let player = InstanceBuilder::new("Player").with_name("Early").with_property("UserId", account);
             let early = EarlyPlace::new(place, None, player).expect("a place has Players");
-            self.guest.start_early(&mut self.guest_game, &mut (), early);
+            self.guest.start_early(&mut self.guest_game, early);
             assert!(self.guest.is_early());
         }
 
@@ -4621,13 +4627,18 @@ mod parallel_solo_parity_tests {
         }
 
         fn step(&mut self, kb: &PlayKeyboard) {
+            self.step_in(&mut (), kb);
+        }
+
+        /// `step` with the client's thread in an editor.
+        fn step_in(&mut self, editor: &mut dyn GameHost, kb: &PlayKeyboard) {
             let dt = 1.0 / 60.0;
             receive_local_peers(&mut self.host, &mut self.peers, &mut ());
             self.host.step_play(dt, &mut (), &PlayKeyboard::unfocused(), false);
             publish_local_peers(&mut self.host, &mut self.peers, &mut ());
             let _ = self
                 .guest
-                .tick_with_keyboard(&mut self.guest_game, &mut (), kb, dt, true)
+                .tick_with_keyboard(&mut self.guest_game, editor, kb, dt, true)
                 .expect("guest tick");
         }
 
@@ -4721,6 +4732,13 @@ mod parallel_solo_parity_tests {
         add("ReplicatedStorage", InstanceBuilder::new("Folder").with_name("Shared"));
         add("StarterGui", say("Gui", "script.Parent.ClassName"));
         add("ServerStorage", InstanceBuilder::new("Folder").with_name("Secret"));
+        let storage = doc.find_child(root, "ServerStorage").unwrap();
+        let marked = Variant::Attributes(rbx_dom_weak::types::Attributes::new().with("Marked", Variant::Bool(true)));
+        doc.dom.get_by_ref_mut(storage).unwrap().properties.insert(ustr("Attributes"), marked);
+        let mut add = |service: &str, b: InstanceBuilder| {
+            let parent = doc.find_child(root, service).unwrap();
+            doc.dom.insert(parent, b)
+        };
         add(
             "ServerScriptService",
             InstanceBuilder::new("Script").with_name("ServerSecretScript").with_property(
@@ -4733,15 +4751,28 @@ mod parallel_solo_parity_tests {
         );
     }
 
-    /// The client's DataModel by path and class (excluding CoreGui/CorePackages
-    /// whose generated style folders carry random GUIDs), and what its scripts said.
+    /// The client's DataModel by path (but for what is in CoreGui and
+    /// CorePackages, whose generated style folders have random names), each
+    /// with its class and properties (not a character's: it blinks and
+    /// breathes), and what its scripts said.
     fn client_has(pair: &LocalSoloPair) -> (Vec<String>, Vec<String>) {
         let doc = &pair.guest_game.doc;
+        let path = |r: Ref| doc.dom.full_path_of(r, ".");
         let mut tree: Vec<String> = doc
             .dom
             .descendants()
-            .map(|i| format!("{} {}", doc.dom.full_path_of(i.referent(), "."), i.class))
-            .filter(|p| !p.starts_with("CoreGui.") && !p.starts_with("CorePackages."))
+            .filter(|i| !path(i.referent()).starts_with("CoreGui.") && !path(i.referent()).starts_with("CorePackages."))
+            .map(|i| {
+                if path(i.referent()).starts_with("Workspace.Player.") {
+                    return format!("{} {}", path(i.referent()), i.class);
+                }
+                let mut says: Vec<String> = i.properties.iter().map(|(k, v)| match v {
+                    Variant::Ref(r) if r.is_some() => format!("{k} -> {}", path(*r)),
+                    v => format!("{k} = {v:?}"),
+                }).collect();
+                says.sort();
+                format!("{} {} {says:?}", path(i.referent()), i.class)
+            })
             .collect();
         tree.sort();
         let logs = pair
@@ -4792,8 +4823,13 @@ mod parallel_solo_parity_tests {
             assert!(!early.guest.is_early());
             let (early_tree, early_logs) = client_has(&early);
             let (waited_tree, waited_logs) = client_has(&waited);
-            assert_eq!(early_tree, waited_tree, "signal_behavior={signal_behavior}");
+            let differ = |a: &[String], b: &[String]| a.iter().filter(|i| !b.contains(i)).cloned().collect::<Vec<_>>();
+            assert_eq!(differ(&early_tree, &waited_tree), differ(&waited_tree, &early_tree), "signal_behavior={signal_behavior}");
+            assert_eq!(early_tree.len(), waited_tree.len());
             assert_eq!(early_logs, waited_logs, "signal_behavior={signal_behavior}");
+            for tree in [&early_tree, &waited_tree] {
+                assert!(!tree.iter().any(|i| i.contains("Marked")), "an attribute of ServerStorage at a client");
+            }
             assert!(
                 !early_tree.iter().any(|p| p.contains("Secret") || p.contains("ServerSecretScript")),
                 "server-only instances leaked into client DataModel: {early_tree:?}"
@@ -4838,6 +4874,29 @@ mod parallel_solo_parity_tests {
         pair.wait_character();
         assert_eq!(LocalSoloPair::eval(&mut pair.guest_game, Side::Client, "_G.old"), "nil");
         assert!(client_has(&pair).0.iter().any(|path| path.contains("ReplicatedStorage.Made")));
+    }
+
+    /// The editor's plugins load into a client once, with its place there.
+    #[test]
+    fn an_early_client_gets_its_plugins_with_its_place() {
+        #[derive(Default)]
+        struct Editor(Vec<bool>);
+        impl GameHost for Editor {
+            fn load_plugins(&mut self, client: &Runtime) {
+                let world = client.world_mut().unwrap();
+                self.0.push(world.d().find_named(world.d().dom.root_ref(), "Shared").is_some());
+            }
+        }
+        let mut pair = LocalSoloPair::new(talking_place);
+        let mut place = Document::new_place();
+        place.ensure_services();
+        pair.start_early(&place);
+        let mut editor = Editor::default();
+        for _ in 0..30 {
+            pair.step_in(&mut editor, &PlayKeyboard::unfocused());
+        }
+        assert!(!pair.guest.is_early());
+        assert_eq!(editor.0, [true]);
     }
 
     /// Stopping before the place comes leaves nothing running.
