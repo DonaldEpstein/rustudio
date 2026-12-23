@@ -18,6 +18,7 @@
 
 use mlua::{Function, Lua, MultiValue, Table, Value};
 use rbx_dom_weak::types::{Ref, Variant, VariantType};
+use rbx_dom_weak::TreeOrder;
 
 use crate::ltypes::*;
 use crate::runtime::*;
@@ -1372,21 +1373,11 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             let found = {
                 let w = world(lua)?;
                 let d = w.d();
-                let mut out = Vec::new();
-                let mut stack = vec![d.dom.root_ref()];
-                while let Some(r) = stack.pop() {
-                    let Some(inst) = d.dom.get_by_ref(r) else { continue };
-                    if inst.class == "CorePackages" {
-                        continue;
-                    }
-                    if classes.iter().any(|c| rustudio_core::doc::is_a(&inst.class, c)) {
-                        out.push(r);
-                    }
-                    for &child in inst.children().iter().rev() {
-                        stack.push(child);
-                    }
-                }
-                out
+                let root = d.dom.root_ref();
+                let packages = d.find_child(root, "CorePackages");
+                d.dom.find_classes(root, TreeOrder::DepthFirst, packages.as_slice(), |class| {
+                    classes.iter().any(|c| rustudio_core::doc::is_a(class, c))
+                })
             };
             let t = lua.create_table_with_capacity(found.len(), 0)?;
             for (i, r) in found.into_iter().enumerate() {

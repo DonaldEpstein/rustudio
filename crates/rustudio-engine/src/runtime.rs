@@ -14095,8 +14095,9 @@ impl Runtime {
         // `Vector3.new` is Luau's vector constructor (the LBF_VECTOR fastcall:
         // no call into the engine for `Vector3.new(x, y, z)` with numbers),
         // and these globals stay mutable (not cached as imports).
-        // (bytecode_cache::compiler: the same settings for its cached scripts)
-        lua.set_compiler(crate::bytecode_cache::compiler());
+        // (bytecode_cache::compiler: the same settings for its cached scripts;
+        // library_compiler: them too, until the VM is installed)
+        lua.set_compiler(crate::bytecode_cache::library_compiler());
         lua.set_app_data(Sched::default());
         lua.set_app_data(Signals::default());
         lua.set_app_data(signal_timing::Reentry::default());
@@ -14160,6 +14161,7 @@ impl Runtime {
         let rt = Runtime { lua, shared, callbacks };
         rustudio_core::load_trace::mark("runtime: hooks");
         rt.install(actor).map_err(|e| describe_error(&e))?;
+        rt.lua.set_compiler(crate::bytecode_cache::compiler());
         rustudio_core::load_trace::mark("runtime: installed");
         Ok(rt)
     }
@@ -16953,11 +16955,28 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         if let Ok(mut w) = world(&self.lua) {
             w.core_scripts = installed;
         }
-        match start_core_script(&self.lua, "StarterScript", Ref::none()) {
+        // Their first run makes a heap that nearly all stays: collecting while
+        // it grows walked the same live objects over and over (a seventh of
+        // the run). The frames after it collect as always.
+        self.set_collecting(false);
+        let started = start_core_script(&self.lua, "StarterScript", Ref::none());
+        self.set_collecting(true);
+        match started {
             Ok(Some(_)) => Ok(()),
             Ok(None) => Err("the data model patch has no StarterScript".into()),
             Err(e) => Err(describe_error(&e)),
         }
+    }
+
+    /// Stops this VM's garbage collection, or lets it go on from here.
+    fn set_collecting(&self, on: bool) {
+        let what = if on { mlua::ffi::LUA_GCRESTART } else { mlua::ffi::LUA_GCSTOP };
+        // SAFETY: lua_gc takes this VM's own state and touches no stack slot.
+        let _ = unsafe {
+            self.lua.exec_raw::<()>((), |state| {
+                mlua::ffi::lua_gc(state, what, 0);
+            })
+        };
     }
 
     /// Initial replication completion is a one-way transition per client.
@@ -17117,6 +17136,11 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
     /// the first script query.
     pub fn warm_queries(&self) {
         ext::warm_queries(&self.lua);
+    }
+
+    /// `warm_queries` with the parts made elsewhere.
+    pub fn set_query_parts(&self, made: ext::QueryParts) {
+        ext::set_query_parts(&self.lua, made);
     }
 
     pub fn fire(&self, r: Ref, name: &str, args: Vec<Value>) {

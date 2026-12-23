@@ -7,6 +7,7 @@
 
 use mlua::ObjectLike;
 use rbx_dom_weak::types::Tags;
+use rbx_dom_weak::{Instance, TreeOrder};
 
 use super::*;
 
@@ -1780,6 +1781,14 @@ struct TagCache {
     of: rustc_hash::FxHashMap<Ref, Vec<String>>,
 }
 
+fn has_tags(v: Option<&Variant>) -> bool {
+    match v {
+        Some(Variant::Tags(t)) => t.iter().next().is_some(),
+        Some(Variant::BinaryString(b)) => !AsRef::<[u8]>::as_ref(b).is_empty(),
+        _ => false,
+    }
+}
+
 fn tags_in(v: Option<&Variant>) -> Vec<String> {
     match v {
         Some(Variant::Tags(t)) => t.iter().map(|s| s.to_string()).collect(),
@@ -1893,17 +1902,12 @@ fn sync_tag_cache<'a>(
                 d.find_child(rg, "Modules")
             })
             .flatten();
-        let mut stack = vec![root];
-        while let Some(r) = stack.pop() {
-            if Some(r) == skip_cp || Some(r) == skip_mods {
-                continue;
+        let skipped: Vec<Ref> = skip_cp.into_iter().chain(skip_mods).collect();
+        let tags_of = |i: &Instance| tags_in(i.properties.get(&key));
+        for r in d.dom.find(root, TreeOrder::DepthFirstBackwards, &skipped, |i| has_tags(i.properties.get(&key))) {
+            if let Some(i) = d.dom.get_by_ref(r) {
+                c.set(r, tags_of(i));
             }
-            let Some(i) = d.dom.get_by_ref(r) else { continue };
-            let t = tags_in(i.properties.get(&key));
-            if !t.is_empty() {
-                c.set(r, t);
-            }
-            stack.extend_from_slice(i.children());
         }
         c.doc_id = d.id;
         c.valid = true;
@@ -2697,6 +2701,67 @@ pub fn warm_queries(lua: &Lua) {
     let _ = query_parts(lua);
 }
 
+/// The world's parts as its queries keep them, made from the DataModel as it
+/// was. (A big place's take a tenth of a second: Play makes them while its
+/// VM is busy with something else.)
+pub struct QueryParts {
+    parts: Vec<QPart>,
+    index: rustc_hash::FxHashMap<Ref, usize>,
+    grid: QueryGrid,
+    classes: rustc_hash::FxHashMap<rbx_dom_weak::Ustr, bool>,
+}
+
+impl QueryParts {
+    pub fn of(d: &Document) -> Self {
+        let _scope = rustudio_core::bench::scope("ray_query_rebuild");
+        let mut parts: Vec<QPart> = Vec::new();
+        let mut classes = rustc_hash::FxHashMap::default();
+        let mut stack: Vec<Ref> = Vec::new();
+        if let Some(ws) = d.workspace().and_then(|ws| d.dom.get_by_ref(ws)) {
+            stack.extend(ws.children().iter().rev());
+        }
+        while let Some(r) = stack.pop() {
+            let Some(i) = d.dom.get_by_ref(r) else { continue };
+            if i.class == "WorldModel" || i.class == "Terrain" {
+                continue;
+            }
+            let class = i.class;
+            let part = *classes.entry(class).or_insert_with(|| doc::is_a(class.as_str(), "BasePart"));
+            if part {
+                if let Some(q) = world_root_part(d, r, class.as_str()) {
+                    parts.push(q);
+                }
+            }
+            stack.extend(i.children().iter().rev());
+        }
+        let index = parts.iter().enumerate().map(|(i, p)| (p.r, i)).collect();
+        let mut grid = QueryGrid::default();
+        grid.rebuild(&parts);
+        QueryParts { parts, index, grid, classes }
+    }
+}
+
+impl QueryCache {
+    fn start_from(&mut self, made: QueryParts, d: &Document) {
+        self.index = made.index;
+        self.grid = made.grid;
+        self.parts = std::rc::Rc::new(made.parts);
+        self.part_classes.extend(made.classes);
+        self.doc_id = d.id;
+        self.terrain_valid = false;
+    }
+}
+
+/// Gives the VM's queries their parts, as they were when its DataModel's
+/// `Reader::Query` marks were last taken.
+pub(super) fn set_query_parts(lua: &Lua, made: QueryParts) {
+    let Ok(w) = world(lua) else { return };
+    let mut cache = QueryCache::default();
+    cache.start_from(made, w.d());
+    drop(w);
+    lua.set_app_data(cache);
+}
+
 /// Lightweight per-step admission for `Camera:GetLargestCutoffDistance`:
 /// returns in O(1) when `d.tree_revision` is unchanged (avoiding per-frame
 /// CFrame spatial-grid updates on runtimes that perform no spatial queries),
@@ -2963,36 +3028,7 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
     };
     let d = w.d();
     if !incremental {
-        let _scope = rustudio_core::bench::scope("ray_query_rebuild");
-        let mut parts: Vec<QPart> = Vec::new();
-        if let Some(ws) = d.workspace() {
-            if let Some(ws_inst) = d.dom.get_by_ref(ws) {
-                let mut stack: Vec<Ref> = ws_inst.children().iter().rev().copied().collect();
-                while let Some(r) = stack.pop() {
-                    let Some(i) = d.dom.get_by_ref(r) else { continue };
-                    if i.class == "WorldModel" || i.class == "Terrain" {
-                        continue;
-                    }
-                    let class = i.class;
-                    let part = *c.part_classes.entry(class).or_insert_with(|| {
-                        class != "Terrain" && doc::is_a(class.as_str(), "BasePart")
-                    });
-                    if part {
-                        if let Some(q) = world_root_part(d, r, class.as_str()) {
-                            parts.push(q);
-                        }
-                    }
-                    for &ch in i.children().iter().rev() {
-                        stack.push(ch);
-                    }
-                }
-            }
-        }
-        c.index = parts.iter().enumerate().map(|(i, p)| (p.r, i)).collect();
-        c.grid.rebuild(&parts);
-        c.parts = std::rc::Rc::new(parts);
-        c.doc_id = d.id;
-        c.terrain_valid = false;
+        c.start_from(QueryParts::of(d), d);
     } else if !m.is_empty() {
         let mut touched = std::mem::take(&mut c.scratch_touched);
         let mut touched_order = std::mem::take(&mut c.scratch_touched_order);
