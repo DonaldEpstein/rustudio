@@ -842,12 +842,14 @@ impl LocalClientWorker {
 
     /// Waits until the client has ended its session and takes its final logs.
     /// The thread goes on alone to free its DataModel and VM, which takes
-    /// longer than all the rest and nobody waits for.
+    /// longer than all the rest and nobody waits for. So does one that has
+    /// not joined: no script of the place ran there, and its CoreScripts may
+    /// still be in their first run, most of a second in one go.
     pub(super) fn join(mut self) -> Vec<LogLine> {
         self.signal_shutdown();
         let Some(thread) = self.thread.take() else { return Vec::new() };
         let mut mailbox = self.mailbox.lock().unwrap_or_else(|e| e.into_inner());
-        while !mailbox.has_ended && !thread.is_finished() {
+        while mailbox.joined && !mailbox.has_ended && !thread.is_finished() {
             let wait = self.mailbox_ready.wait_timeout(mailbox, rustudio_core::mech::CLIENT_END_CHECK);
             mailbox = wait.unwrap_or_else(|e| e.into_inner()).0;
         }
@@ -1194,6 +1196,8 @@ fn run_client_thread(
                     }
                 }
             }
+            // (stopped while it started: nothing broke)
+            Err(err) if !joined && err == crate::play::network::HOST_GONE => break 'outer,
             Err(err) => {
                 note_broken_link(&mut game, &mailbox, &name, err);
                 mailbox_ready.notify_all();

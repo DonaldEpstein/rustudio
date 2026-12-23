@@ -4546,7 +4546,11 @@ impl Game {
         }
         rustudio_core::telemetry::flush();
         self.stop_all_sounds();
-        reset_gui_share();
+        // (a worker's session may end after the next one has begun: whoever
+        // stopped it, or starts another, does this)
+        if !self.is_play_worker_game {
+            reset_gui_share();
+        }
         self.cam.basis = None;
         let Some(mut s) = self.play.take() else {
             return;
