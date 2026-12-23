@@ -322,6 +322,56 @@ async fn load_studio_uri_web(id: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(target_arch = "wasm32")]
+async fn asset_thumbnail_web(id: u64) -> Result<Vec<u8>, String> {
+    rustudio_account::web::cloud::CloudApi::asset_thumbnails_async(&[id])
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|(target, _)| *target == id)
+        .map(|(_, bytes)| bytes)
+        .ok_or_else(|| "thumbnail not ready".to_string())
+}
+
+// On Web, a plugin icon visible in Studio can require sign-in for asset
+// delivery even when its public thumbnail loads. Thumbnails have no version.
+#[cfg(any(target_arch = "wasm32", test))]
+async fn web_icon_bytes(
+    asset: rustudio_core::assets::AssetRef,
+    original: Result<Vec<u8>, String>,
+    signed_in: bool,
+    thumbnail: impl AsyncFnOnce(u64) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
+    match original {
+        Err(error) if !signed_in && asset.id != 0 && asset.version.is_none() => {
+            thumbnail(asset.id).await.map_err(|_| error)
+        }
+        result => result,
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn web_icon_falls_back_only_for_missing_signed_out_assets() {
+    use rustudio_core::assets::AssetRef;
+    let asset = AssetRef { id: 42, version: None };
+    let failed = || Err("delivery failed".to_string());
+    let unexpected = async |_| panic!("unexpected thumbnail request");
+    pollster::block_on(async {
+        let bytes = web_icon_bytes(asset, failed(), false, async |id| {
+            assert_eq!(id, asset.id);
+            Ok(vec![7])
+        }).await;
+        assert_eq!(bytes, Ok(vec![7]));
+        assert_eq!(web_icon_bytes(asset, Ok(vec![1]), false, unexpected).await, Ok(vec![1]));
+        assert_eq!(web_icon_bytes(asset, failed(), true, unexpected).await, failed());
+        for invalid in [AssetRef { id: 0, ..asset }, AssetRef { version: Some(3), ..asset }] {
+            assert_eq!(web_icon_bytes(invalid, failed(), false, unexpected).await, failed());
+        }
+        assert_eq!(web_icon_bytes(asset, failed(), false, async |_| Err("not ready".into())).await, failed());
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
 async fn load_icon_web(id: &str) -> Result<egui::ColorImage, String> {
     let bytes: Vec<u8> = if let Some(g) = rustudio_core::assets::generated(id) {
         g.as_ref().clone()
@@ -340,16 +390,15 @@ async fn load_icon_web(id: &str) -> Result<egui::ColorImage, String> {
         };
         let tid: u64 = field("id").and_then(|v| v.parse().ok()).ok_or("rbxthumb without an id")?;
         let is_user = matches!(field("type").unwrap_or_default().as_str(), "AvatarHeadShot" | "Avatar" | "AvatarBust");
-        let list = if is_user {
-            rustudio_account::headshots_async(&[tid]).await.map_err(|e| e.to_string())?
+        if is_user {
+            let list = rustudio_account::headshots_async(&[tid]).await.map_err(|e| e.to_string())?;
+            list.into_iter().next().map(|(_, b)| b).ok_or("thumbnail not ready")?
         } else {
-            rustudio_account::web::cloud::CloudApi::asset_thumbnails_async(&[tid])
-                .await
-                .map_err(|e| e.to_string())?
-        };
-        list.into_iter().next().map(|(_, b)| b).ok_or("thumbnail not ready")?
+            asset_thumbnail_web(tid).await?
+        }
     } else if let Some(aid) = rustudio_core::assets::asset_ref(id) {
-        fetch_rbx_asset_web(aid).await?
+        let original = fetch_rbx_asset_web(aid).await;
+        web_icon_bytes(aid, original, rustudio_core::assets::signed_in(), asset_thumbnail_web).await?
     } else if id.starts_with("http://") || id.starts_with("https://") {
         let resp = rustudio_account::web::web_http::rbx_fetch("GET", id, None, None, None, None)
             .await
