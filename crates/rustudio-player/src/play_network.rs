@@ -4778,6 +4778,11 @@ mod parallel_solo_parity_tests {
                 }
                 let mut says: Vec<String> = i.properties.iter().map(|(k, v)| match v {
                     Variant::Ref(r) if r.is_some() => format!("{k} -> {}", path(*r)),
+                    // The camera follows the moving character. Ignore f32 roundoff
+                    // in its position and rotation when comparing the two joins.
+                    Variant::CFrame(cf) if i.class.as_str() == "Camera" && matches!(k.as_str(), "Focus" | "CFrame") => {
+                        format!("{k} = CFrame({cf:.4?})")
+                    }
                     v => format!("{k} = {v:?}"),
                 }).collect();
                 says.sort();
@@ -4808,6 +4813,10 @@ mod parallel_solo_parity_tests {
                     ustr("SignalBehavior"),
                     Variant::Enum(rbx_dom_weak::types::Enum::from_u32(signal_behavior)),
                 );
+                // Use the same local avatar for both joins. An account lookup
+                // can finish between snapshots and add body scales to just one.
+                let sp = doc.find_child(doc.dom.root_ref(), "StarterPlayer").unwrap();
+                doc.set_prop_live(sp, ustr("LoadCharacterAppearance"), Variant::Bool(false));
                 talking_place(doc);
             };
             let mut waited = LocalSoloPair::new(setup);
@@ -4829,6 +4838,9 @@ mod parallel_solo_parity_tests {
             );
             for pair in [&mut waited, &mut early] {
                 pair.wait_character();
+                let state = pair.guest_game.play.as_ref().unwrap();
+                let player = state.map.s2c[&state.player];
+                assert!(matches!(pair.guest_game.doc.prop(player, "InternalCharacterAppearanceLoaded"), Some(Variant::Bool(true))));
             }
             assert!(!early.guest.is_early());
             let (early_tree, early_logs) = client_has(&early);
