@@ -479,15 +479,15 @@ fn effects_can_t_take_all_the_memory() {
 fn a_new_size_keeps_the_effects_on_while_it_is_built() {
     let Some(b) = bench() else { return };
     let text = "#include \"Common.fxh\"
-        PS(Show) { return float4(BUFFER_WIDTH / 255.0, 0.5, 0, 1); } SIMPLE(T, Show)";
+        PS(Show) { return float4(BUFFER_WIDTH / 255.0, 0.2, 0, 1); } SIMPLE(T, Show)";
     let mut r = b.start(config(text, "Techniques=T@Test.fx"));
     let mut view = None;
-    assert_eq!(b.frame(&mut r, &mut view, SIZE)[0], [64, 128, 0, 255]);
+    assert_eq!(b.frame(&mut r, &mut view, SIZE)[0], [64, 51, 0, 255]);
     // Stretched from the old size (or new already, if the build was quick).
     let first = b.frame(&mut r, &mut view, [100, 50])[0][0];
     assert!(first == 64 || first == 100, "{first}");
     r.wait();
-    assert_eq!(b.frame(&mut r, &mut view, [100, 50])[99], [100, 128, 0, 255]);
+    assert_eq!(b.frame(&mut r, &mut view, [100, 50])[99], [100, 51, 0, 255]);
     // Back again: still there.
     assert_eq!(b.frame(&mut r, &mut view, SIZE)[0][0], 64);
     assert!(!r.is_building());

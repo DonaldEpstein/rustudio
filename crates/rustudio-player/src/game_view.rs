@@ -2157,14 +2157,22 @@ impl Game {
                                                 separate: None,
                                             },
                                         };
+                                        c.mask = pixels.emissive.clone().map(std::sync::Arc::new);
                                         c.packed = Some((pw, ph, pixels.surface.clone()));
                                         Some(c)
                                     },
                                     &mut |c, slot| {
                                         rustudio_render::render::reuse_texture_slot(slot);
                                         rustudio_render::render::tint_mask_texture(sp.tex_kind == rustudio_render::render::TexMode::TintMask);
-                                        renderer.add_texture_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
-                                            None, c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
+                                        renderer.add_texture_surface(
+                                            &device,
+                                            &queue,
+                                            c.image.width,
+                                            c.image.height,
+                                            &c.image.pixels,
+                                            c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
+                                            c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())),
+                                        )
                                     },
                                 );
                                 waiting |= composed.pending();
@@ -2172,6 +2180,13 @@ impl Game {
                                 if let Some(index) = composed.index() {
                                     d.texture = Some(index);
                                     d.tex_mode = sp.tex_kind;
+                                    if maps.found[4] {
+                                        if let Some((_, strength)) = &sp.emissive {
+                                            d.emissive = *strength;
+                                        } else if let Some(strength) = rustudio_render::scene::surface_emissive_factor(&self.doc, r) {
+                                            d.emissive = strength;
+                                        }
+                                    }
                                 }
                                 // (held until it is made: a redo meanwhile finds it composing)
                                 if !composed.pending() {
@@ -2635,7 +2650,7 @@ impl Game {
                         tex_mode: TexMode::Decal, color: dec.color,
                         alpha: ((1.0 - dec.transparency) * ltm_keep).clamp(0.0, 1.0),
                         material: 0.0, material_id: 256, mat_layer: -1,
-                        surfaces: 0, cast_shadow: false, surface_tint: None, uvt: PartDraw::NO_UVT,
+                        surfaces: 0, cast_shadow: false, surface_tint: None, tex_pixelated: false, uvt: PartDraw::NO_UVT,
                         emissive: [0.0; 3], reflectance: 0.0,
                         ..d
                     });
@@ -2682,7 +2697,7 @@ impl Game {
                         tex_mode: TexMode::Decal, color: dec.color,
                         alpha: ((1.0 - dec.transparency) * if dec.base_surface { d.alpha } else { ltm_keep }).clamp(0.0, 1.0),
                         material: 0.0, material_id: 256, mat_layer: -1,
-                        surfaces: 0, cast_shadow: false, surface_tint: None, uvt,
+                        surfaces: 0, cast_shadow: false, surface_tint: None, tex_pixelated: false, uvt,
                         emissive: [0.0; 3], reflectance: 0.0,
                         ..d
                     });
@@ -2893,7 +2908,7 @@ impl Game {
                         tex_mode: TexMode::Decal, color: dec.color,
                         alpha: ((1.0 - dec.transparency) * if dec.base_surface { d.alpha } else { ltm_keep }).clamp(0.0, 1.0),
                         material: 0.0, material_id: 256, mat_layer: -1,
-                        surfaces: 0, cast_shadow: false, surface_tint: None, uvt,
+                        surfaces: 0, cast_shadow: false, surface_tint: None, tex_pixelated: false, uvt,
                         emissive: [0.0; 3], reflectance: 0.0,
                         ..d
                     });
@@ -2967,6 +2982,7 @@ impl Game {
                     material_id: if sp.draw.material == 2.0 { sp.draw.material_id } else { 256 },
                     mat_layer: -1,
                     surface_tint: None,
+                    tex_pixelated: false,
                     cast_shadow: false,
                 });
             }

@@ -7388,6 +7388,10 @@ static FACES_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// so their sum moves when either does.)
 pub(crate) fn text_measure_gen() -> u64 {
     use std::sync::atomic::Ordering;
+    #[cfg(test)]
+    if FACES_HELD.get() {
+        return 0;
+    }
     MEASURE_GEN.load(Ordering::Acquire).wrapping_add(FACES_GEN.load(Ordering::Acquire))
 }
 
@@ -7598,6 +7602,25 @@ fn text_face(font: &FaceKey) -> Option<(&'static egui::Context, FontFamily, f32)
             .map(|(_, f)| f.clone())?,
     };
     Some((ctx, family, em))
+}
+
+#[cfg(test)]
+thread_local! {
+    static FACES_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// For a test that counts what is worked out again: until the guard drops,
+/// fonts and faces other tests register at the same time change nothing here.
+#[cfg(test)]
+pub(crate) fn hold_text_faces() -> impl Drop {
+    struct Held;
+    impl Drop for Held {
+        fn drop(&mut self) {
+            FACES_HELD.set(false);
+        }
+    }
+    FACES_HELD.set(true);
+    Held
 }
 
 thread_local! {

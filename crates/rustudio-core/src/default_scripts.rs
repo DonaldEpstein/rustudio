@@ -1432,14 +1432,14 @@ pub fn uses_rbx_avatar_abilities(doc: &Document) -> bool {
     if lua_character_controller_on(doc) {
         return true;
     }
-    let root = doc.dom.root_ref();
-    doc.dom.descendants_of(root).any(|inst| {
+    let names_them = |inst: &rbx_dom_weak::Instance| {
         matches!(inst.class.as_str(), "Script" | "LocalScript" | "ModuleScript")
             && matches!(
                 inst.properties.get(&crate::ukey!("Source")),
                 Some(Variant::String(s)) if s.contains("@rbx/AvatarAbilities")
             )
-    })
+    };
+    !doc.dom.find(doc.dom.root_ref(), rbx_dom_weak::TreeOrder::ByLevel, &[], names_them).is_empty()
 }
 
 /// Mounts `PlatformLibraries.rbx.AvatarAbilities` (and `AvatarAbilitiesServerScript`

@@ -435,7 +435,7 @@ fn load_inner(
             root
         };
         if !bc_out.is_empty() {
-            w.core_scripts.modules.extend(bc_out);
+            std::sync::Arc::make_mut(&mut w.core_scripts.modules).extend(bc_out);
         }
         let d = w.d();
         let (mut now, mut later) = (Vec::new(), Vec::new());
@@ -608,8 +608,9 @@ pub fn unload(rt: &Runtime, id: PluginId) {
         }
     }
     if let Ok(mut w) = world(lua) {
+        let modules = std::sync::Arc::make_mut(&mut w.core_scripts.modules);
         for r in &code {
-            w.core_scripts.modules.remove(r);
+            modules.remove(r);
         }
         for p in &plugins {
             for r in p.owned.iter().chain(p.mouse.iter()).chain(std::iter::once(&p.root)) {
