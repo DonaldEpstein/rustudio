@@ -674,6 +674,10 @@ impl ClientCharSim {
                     self.state = snap_st;
                     self.dynamic.hum.state = snap_st;
                     teleported_pos = Some(snap_xf.pos);
+                } else if let Some(cur_xf) = xform_of(cd, root) {
+                    if self.script_moved_root(&cur_xf) {
+                        teleported_pos = Some(cur_xf.pos);
+                    }
                 }
             } else if !p.has_humanoid(model) {
                 p.add_humanoid(cd, model, root, &parts);

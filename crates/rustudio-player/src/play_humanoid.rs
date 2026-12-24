@@ -2605,6 +2605,13 @@ impl Game {
             ch.accessories_seen = seen;
             rig_rebuilt = true;
         }
+        // Loose limbs live as individual bodies in general physics until the
+        // character reassembles: never re-skip them or rebuild a HumBody.
+        let loose = s.physics.is_humanoid_articulated(model);
+        if loose {
+            s.physics.join_loose_humanoid(model, &parts);
+            return;
+        }
         // Claim late descendants before the physics sync. Otherwise the
         // character body can collide with a duplicate in the loose world: an
         // avatar's CollisionPart (Massless, colliding, welded to the root)
@@ -2869,7 +2876,11 @@ impl Game {
         }
         let articulated = s.physics.is_humanoid_articulated(model);
         let pose = if articulated { Vec::new() } else { ch.rig.solve(root_xf, &ch.dynamic.transforms) };
-        ch.last_root = Some(root_xf);
+        ch.last_root = if articulated {
+            rustudio_render::scene::xform_of(&self.doc, ch.rig.root).or(Some(root_xf))
+        } else {
+            Some(root_xf)
+        };
         ch.body.pos = root_xf.pos - Vec3::Y * ch.root_lift;
         ch.yaw = rustudio_physics::humanoid::yaw_of_look(-root_xf.rot.z_axis);
         ch.velocity = s.physics.humanoid_com_velocity(model).unwrap_or(v);
@@ -5628,6 +5639,60 @@ mod floor_material_tests {
             assert_eq!(peer.char_owner.epoch, cur_epoch);
             assert!(peer.char_owner.latest_pose.is_none(), "stale client pose must be discarded while anchored");
         }
+        game.stop_play(&mut ());
+    }
+
+    /// In-process Play (mobile/WASM/fixed-step/ServerAuthority) must not freeze
+    /// a living ragdoll on Frame 2 when `ensure_hum_body` runs: loose limbs
+    /// stay out of `physics.skip` and keep falling under gravity.
+    #[test]
+    fn in_process_living_ragdoll_stays_loose_past_frame_two() {
+        let mut game = Game::new();
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.default_player_scripts = false;
+        let ws = game.doc.workspace().unwrap();
+        game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Floor")
+                .with_property("Anchored", Variant::Bool(true))
+                .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(100.0, 2.0, 100.0)))
+                .with_property("CFrame", crate::play::cf_v(Vec3::new(0.0, -1.0, 0.0))),
+        );
+        let sp = game.doc.find_child(game.doc.dom.root_ref(), "StarterPlayer").unwrap();
+        game.doc.dom.get_by_ref_mut(sp).unwrap().properties.insert(
+            rbx_dom_weak::ustr("GameSettingsAvatar"),
+            Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0)), // R6
+        );
+        game.start_play(RunMode::Play, &mut ());
+        let ctx = egui::Context::default();
+        for _ in 0..30 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), false, false);
+        }
+        let ragdoll = r#"
+            local p = game:GetService("Players"):GetPlayers()[1]
+            local c = p.Character
+            local h = c:FindFirstChildOfClass("Humanoid")
+            local root = c.HumanoidRootPart
+            root.CFrame = CFrame.new(0, 20, 0)
+            h.RequiresNeck = false
+            h.EvaluateStateMachine = false
+            for _, v in c:GetDescendants() do
+                if v:IsA("Motor6D") and v.Name ~= "RootJoint" then
+                    v.Enabled = false
+                end
+            end
+        "#;
+        assert_eq!(game.run_luau(Side::Server, ragdoll), None);
+        for _ in 0..30 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), false, false);
+        }
+        let check = r#"
+            local c = game:GetService("Players"):GetPlayers()[1].Character
+            assert(c.Torso.Position.Y < 18.0, "living ragdoll froze in air: Y=" .. tostring(c.Torso.Position.Y))
+            assert(c["Left Arm"].Position.Y < 18.0, "loose limb froze in air: Y=" .. tostring(c["Left Arm"].Position.Y))
+        "#;
+        assert_eq!(game.run_luau(Side::Server, check), None);
         game.stop_play(&mut ());
     }
 }

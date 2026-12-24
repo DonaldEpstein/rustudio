@@ -867,26 +867,31 @@ impl Game {
                         n.posed_on = None;
                     }
                     npc_view(&self.doc, &mut s.npcs, model);
+                    let loose = s.physics.is_humanoid_articulated(model);
                     if let Some(n) = s.npcs.by_model.get_mut(&model) {
                         if let Some(view) = n.view.as_ref() {
-                            let now: HashSet<Ref> = view.parts.iter().copied().collect();
-                            let mut changed: Vec<Ref> = Vec::new();
-                            for &r in &view.parts {
-                                if s.physics.skip.insert(r) {
-                                    changed.push(r);
-                                }
-                            }
-                            for &r in &n.parts {
-                                if !now.contains(&r) {
-                                    s.physics.skip.remove(&r);
-                                    if self.doc.exists(r) {
+                            if loose {
+                                n.parts = view.parts.clone();
+                            } else {
+                                let now: HashSet<Ref> = view.parts.iter().copied().collect();
+                                let mut changed: Vec<Ref> = Vec::new();
+                                for &r in &view.parts {
+                                    if s.physics.skip.insert(r) {
                                         changed.push(r);
                                     }
                                 }
-                            }
-                            n.parts = view.parts.clone();
-                            if !changed.is_empty() {
-                                s.physics.refresh(changed);
+                                for &r in &n.parts {
+                                    if !now.contains(&r) {
+                                        s.physics.skip.remove(&r);
+                                        if self.doc.exists(r) {
+                                            changed.push(r);
+                                        }
+                                    }
+                                }
+                                n.parts = view.parts.clone();
+                                if !changed.is_empty() {
+                                    s.physics.refresh(changed);
+                                }
                             }
                         }
                     }
@@ -903,7 +908,10 @@ impl Game {
                 let Some(n) = s.npcs.by_model.get_mut(&model) else { continue };
                 let view = n.view.as_mut().expect("npc view");
                 if s.physics.is_humanoid_articulated(model) {
-                    // Articulated Ragdoll/Physics NPC: parts live in general physics.
+                    // Articulated Ragdoll/Physics NPC: parts live in general physics;
+                    // register any late-added parts so they stay attached to the ragdoll.
+                    let parts = posed(&self.doc, &view.parts);
+                    s.physics.join_loose_humanoid(model, &parts);
                 } else if !s.physics.has_humanoid(model) {
                     let parts = posed(&self.doc, &view.parts);
                     s.physics.add_humanoid(&self.doc, model, root, &parts);
