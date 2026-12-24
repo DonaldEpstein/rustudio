@@ -8685,6 +8685,122 @@ mod parallel_solo_parity_tests {
     }
 
 
+    /// However a player's character dies, the server and its client each get
+    /// one Died, with the Humanoid already Dead, and then its StateChanged
+    /// (measured in Studio Play 2026-12-22).
+    #[test]
+    fn parallel_solo_a_death_reaches_both_sides_scripts() {
+        const WATCH: &str = r#"
+            _G.log = {}
+            local c = game:GetService("Players"):GetPlayers()[1].Character
+            local h = c.Humanoid
+            if c:FindFirstChild("ForceField") then c.ForceField:Destroy() end
+            h.Died:Connect(function() table.insert(_G.log, "Died " .. h:GetState().Name) end)
+            h.StateChanged:Connect(function(old, new)
+                if new.Name == "Dead" then table.insert(_G.log, "to Dead") end
+            end)
+        "#;
+        const HUMANOID: &str = "local c = game:GetService('Players'):GetPlayers()[1].Character local h = c.Humanoid ";
+        let mut wrong = Vec::new();
+        for (case, side, kill) in [
+            ("a server script's Health", Side::Server, "h.Health = 0"),
+            ("a server script's TakeDamage", Side::Server, "h:TakeDamage(1000)"),
+            ("the client's Health", Side::Client, "h.Health = 0"),
+            ("the client's ChangeState", Side::Client, "h:ChangeState(Enum.HumanoidStateType.Dead)"),
+            ("a fall", Side::Server, "c:PivotTo(CFrame.new(0, workspace.FallenPartsDestroyHeight + 5, 0))"),
+        ] {
+            let kb = PlayKeyboard::unfocused();
+            let mut pair = LocalSoloPair::new(|_| {});
+            pair.wait_character();
+            assert_eq!(pair.host.run_luau(Side::Server, WATCH), None, "{case}");
+            assert_eq!(pair.guest_game.run_luau(Side::Client, WATCH), None, "{case}");
+            let game = if side == Side::Server { &mut pair.host } else { &mut pair.guest_game };
+            assert_eq!(game.run_luau(side, &format!("{HUMANOID}{kill}")), None, "{case}");
+            for _ in 0..60 {
+                pair.step(&kb);
+            }
+            let check = |on: &str| {
+                format!(
+                    r#"local log = table.concat(_G.log, ", ")
+                    assert(log == "Died Dead, to Dead", "{case}, {on}: " .. log)"#
+                )
+            };
+            wrong.extend(pair.host.run_luau(Side::Server, &check("server")));
+            wrong.extend(pair.guest_game.run_luau(Side::Client, &check("client")));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A server script makes a dead character limp: ball sockets for the limbs'
+    /// joints, and a Weld that turns the root part against the body. On the
+    /// client the body and head stay where they were. They don't turn with the
+    /// root part, or with the RootJoint that is still there.
+    #[test]
+    fn parallel_solo_a_limp_character_stays_where_the_client_has_it() {
+        const PARTS: &str = r#"
+            local c = game:GetService("Players"):GetPlayers()[1].Character
+            local root, head = c.HumanoidRootPart, c.Head
+            local body = c:FindFirstChild("LowerTorso") or c.Torso
+        "#;
+        let kb = PlayKeyboard::unfocused();
+        // (Motor6D joints, which still hold the character once it is dead)
+        let mut pair = LocalSoloPair::new(|doc| {
+            let sp = doc.find_child(doc.dom.root_ref(), "StarterPlayer").unwrap();
+            let upgrade = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1));
+            doc.dom.get_by_ref_mut(sp).unwrap().properties.insert(ustr("AvatarJointUpgrade"), upgrade);
+        });
+        pair.wait_character();
+        let mut run = |pair: &mut LocalSoloPair, side: Side, code: &str, steps: usize| {
+            let game = if side == Side::Server { &mut pair.host } else { &mut pair.guest_game };
+            assert_eq!(game.run_luau(side, &format!("{PARTS}{code}")), None);
+            for _ in 0..steps {
+                pair.step(&kb);
+            }
+        };
+        run(&mut pair, Side::Server, r#"
+            if c:FindFirstChild("ForceField") then c.ForceField:Destroy() end
+            c.Humanoid.BreakJointsOnDeath = false
+            c.Humanoid.Health = 0
+        "#, 30);
+        run(&mut pair, Side::Client, r#"
+            _G.frames, _G.least, _G.log = 0, 1, ""
+            game:GetService("RunService").Heartbeat:Connect(function()
+                if not root:FindFirstChild("Hold") or _G.frames >= 10 then return end
+                _G.frames += 1
+                _G.log ..= string.format("%d: root %.2f, body %.2f, head %.2f\n", _G.frames, root.CFrame.UpVector.Y, body.CFrame.UpVector.Y, head.CFrame.UpVector.Y)
+                _G.turned = math.min(_G.turned or 1, math.abs(root.CFrame.UpVector.Y))
+                for _, p in {body, head} do
+                    local up = p.CFrame.UpVector.Y
+                    if up < _G.least then _G.least = up end
+                end
+            end)
+        "#, 1);
+        run(&mut pair, Side::Server, r#"
+            root.CanCollide, root.Massless = false, true
+            for _, v in c:GetDescendants() do
+                if v:IsA("Motor6D") and v.Part0 ~= root then
+                    local socket = Instance.new("BallSocketConstraint")
+                    local a0, a1 = Instance.new("Attachment"), Instance.new("Attachment")
+                    a0.CFrame, a1.CFrame = v.C0, v.C1
+                    a0.Parent, a1.Parent = v.Part0, v.Part1
+                    socket.Attachment0, socket.Attachment1 = a0, a1
+                    socket.LimitsEnabled = true
+                    socket.Parent = v.Parent
+                    v:Destroy()
+                end
+            end
+            local weld = Instance.new("Weld")
+            weld.Name = "Hold"
+            weld.C0 = CFrame.Angles(math.rad(90), 0, 0)
+            weld.Part0, weld.Part1 = body, root
+            weld.Parent = root
+        "#, 20);
+        run(&mut pair, Side::Client, r#"
+            assert(_G.frames == 10, "the client never got the weld: " .. _G.frames)
+            assert(_G.turned < 0.5 and _G.least > 0.6, _G.log)
+        "#, 0);
+    }
+
     /// A server script that swaps `Player.Character = newCharacter` (e.g.
     /// forcing an R6 rig right while the player spawns) must cross the Play
     /// wire without disconnecting the guest, firing `CharacterRemoving` and

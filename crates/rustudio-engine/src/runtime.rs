@@ -701,6 +701,8 @@ side {
     pub topbar_inset: Option<LRect>,
     /// Current Enum.HumanoidStateType name per Humanoid (Humanoid:GetState).
     pub humanoid_states: HashMap<Ref, &'static str>,
+    /// The players' Humanoids whose Died has fired for this side's scripts.
+    pub died_told: HashSet<Ref>,
     /// Humanoid:SetStateEnabled(state, false) per Humanoid (state names).
     pub states_disabled: HashMap<Ref, HashSet<String>>,
     /// PhysicsService collision groups: one table per Play session, shared
@@ -2536,6 +2538,7 @@ impl World {
             topbar_off: false,
             topbar_inset: None,
             humanoid_states: HashMap::new(),
+            died_told: HashSet::new(),
             states_disabled: HashMap::new(),
             groups: rustudio_core::collision_groups::shared(),
             avatar: None,
@@ -18208,6 +18211,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 w.destroyed.remove(x);
                 w.velocities.remove(x);
                 w.humanoid_states.remove(x);
+                w.died_told.remove(x);
                 w.states_disabled.remove(x);
                 w.desc_rig.remove(x);
                 w.listening.remove(x);
@@ -20695,10 +20699,11 @@ impl Runtime {
     }
 
     fn apply_prop_opts(&self, r: Ref, name: &str, v: Variant, pose_joints: bool) {
-        // A Humanoid's Health from the server fires HealthChanged here, and
-        // a player's character's Died when it reaches 0 (another Humanoid's
-        // Died comes with its Dead state: REE tools/parity/expected/loopback/
-        // humanoid_replication.txt, "rootless" never dies).
+        // A Humanoid's Health from the server fires HealthChanged here. Died
+        // comes with the Dead state (REE
+        // tools/parity/expected/loopback/humanoid_replication.txt, "rootless"
+        // never dies), except for a player's character the session doesn't
+        // step, whose Died fires here.
         let health = (name == "Health")
             .then(|| {
                 let w = world(&self.lua).ok()?;
@@ -20813,7 +20818,7 @@ impl Runtime {
         if let (Some((old, new, character)), Ok(mut w)) = (health, world(&self.lua)) {
             if new != old {
                 w.fire(r, "HealthChanged", vec![Value::Number(new as f64)]);
-                if character && new <= 0.0 && old > 0.0 {
+                if character && new <= 0.0 && old > 0.0 && !domains::anim::session_steps(&self.lua, r) {
                     w.fire(r, "Died", vec![]);
                 }
             }
@@ -24985,6 +24990,44 @@ mod weld_offset_tests {
             print("SUSPENSION", "ok")
         "#);
         assert_eq!(line(&out, "SUSPENSION"), "ok");
+    }
+
+    /// A Weld added between two parts that a Motor6D already joins holds them
+    /// from then on (`body::outranked_joint`), whether or not more parts hang
+    /// on the one that moves. The assembly keeps its root, which is not the
+    /// Massless part.
+    #[test]
+    fn a_weld_takes_over_from_the_motor_between_its_parts() {
+        let out = run(|_| {}, r#"
+            for _, hung in {false, true} do
+                local function part(name)
+                    local p = Instance.new("Part")
+                    p.Name, p.Size, p.CFrame = name, Vector3.new(2, 2, 1), CFrame.new(0, 100, 0)
+                    p.Parent = workspace
+                    return p
+                end
+                local function join(kind, a, b, c0)
+                    local w = Instance.new(kind)
+                    w.C0 = c0
+                    w.Part0, w.Part1 = a, b
+                    w.Parent = a
+                    return w
+                end
+                local root, torso = part("HumanoidRootPart"), part("Torso")
+                root.Massless = true
+                local motor = join("Motor6D", root, torso, CFrame.new(0, -3, 0))
+                if hung then
+                    join("Weld", root, part("Hung"), CFrame.new(0, 1, 0))
+                end
+                local at = torso.CFrame
+                assert((root.Position - torso.Position - Vector3.new(0, 3, 0)).Magnitude < 0.001, "joined by the motor")
+                join("Weld", torso, root, CFrame.new())
+                assert(torso.CFrame == at, "the torso moved")
+                assert((root.Position - torso.Position).Magnitude < 0.001, tostring(hung) .. " " .. tostring(root.Position))
+            end
+            print("WELD", "ok")
+        "#);
+        assert_eq!(line(&out, "WELD"), "ok");
     }
 
     /// Studio 0.747 (a Studio server): a

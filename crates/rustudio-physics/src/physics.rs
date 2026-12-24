@@ -4092,6 +4092,7 @@ impl Physics {
                 let v = if forward { p1 } else { p0 };
                 if new_local.contains_key(&v) || self.adj.get(&v).is_some_and(|links| {
                     rustudio_core::body::redundant_manual_weld(doc, j, v, links, |p| new_local.contains_key(&p))
+                        || rustudio_core::body::outranked_joint(doc, j, links.iter().copied())
                 }) {
                     continue;
                 }
@@ -12401,6 +12402,36 @@ mod tests {
         p.sync(&mut doc);
         assert_eq!(p.counts(), (1, 3));
         assert_eq!(vel_of(&p, a), Vec3::ZERO);
+    }
+
+    /// A Weld between Torso and HumanoidRootPart holds the two, even while the
+    /// Transform of the RootJoint beside it is still fading out
+    /// (`body::outranked_joint`).
+    #[test]
+    fn a_motor_beside_a_weld_moves_nothing() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let size = Vector3::new(2.0, 2.0, 1.0);
+        let at = Vec3::new(0.0, 50.0, 0.0);
+        let root = doc.dom.insert(ws, part("HumanoidRootPart", at, false).with_property("Size", size).with_property("Massless", true));
+        let torso = doc.dom.insert(ws, part("Torso", at, false).with_property("Size", size));
+        let turned = |a: f32| Variant::CFrame(Xform { pos: Vec3::new(0.0, a, 0.0), rot: Mat3::from_rotation_x(a) }.to_cframe());
+        let motor = doc.dom.insert(
+            root,
+            InstanceBuilder::new("Motor6D")
+                .with_property("Part0", root)
+                .with_property("Part1", torso)
+                .with_property("Transform", turned(1.4)),
+        );
+        doc.dom.insert(root, InstanceBuilder::new("Weld").with_property("Part0", torso).with_property("Part1", root));
+        let mut p = Physics::new(&mut doc);
+        for a in [1.2, 0.6, 0.0] {
+            doc.set_prop_live(motor, ustr("Transform"), turned(a));
+            p.sync(&mut doc);
+            p.step(&mut doc, 1.0 / 60.0);
+            let (r, t) = (xform_of(&doc, root).unwrap(), xform_of(&doc, torso).unwrap());
+            assert!((r.pos - t.pos).length() < 1e-3 && r.rot.abs_diff_eq(t.rot, 1e-3), "Transform {a}: root {r:?}, torso {t:?}");
+        }
     }
 
     #[test]

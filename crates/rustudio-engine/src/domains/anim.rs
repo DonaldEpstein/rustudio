@@ -556,6 +556,12 @@ pub fn set_physics_humanoids(lua: &Lua, hums: impl IntoIterator<Item = Ref>) {
     });
 }
 
+/// Whether the session's physics controller steps `h`
+/// (`set_physics_humanoids`): its state changes come from there.
+pub fn session_steps(lua: &Lua, h: Ref) -> bool {
+    lua.app_data_ref::<HumStore>().is_some_and(|st| st.physics_hums.contains(&h))
+}
+
 /// Drops the state machine data of Humanoids the collector freed
 /// (`Runtime::collect`).
 pub fn forget_freed(lua: &Lua, freed: &[Ref]) {

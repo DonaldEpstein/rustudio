@@ -1533,19 +1533,7 @@ impl Game {
             let died = matches!(change, Some((_, State::Dead)));
             ch.dynamic = hd;
             if died {
-                let set = self
-                    .with_side(Side::Server, |rt, _, _| {
-                        rt.apply_prop(humanoid, "Health", Variant::Float32(0.0));
-                        rt.dispatch();
-                    })
-                    .is_some();
-                if !set {
-                    if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
-                        inst.properties.insert(ustr("Health"), Variant::Float32(0.0));
-                    }
-                    self.doc.mark_prop(humanoid, ustr("Health"));
-                }
-                self.record(RepOp::Prop(humanoid, "Health".into()));
+                self.server_death(humanoid);
                 self.kill_character();
                 return out;
             }
@@ -1674,22 +1662,7 @@ impl Game {
         if died {
             // Dead (event 0): the server's Health follows and the assembly
             // splits (BreakJointsOnDeath).
-            // Set the way a script would on the server, so its HealthChanged and Died
-            // fire there too (Studio: the server's Humanoid dies about two frames after
-            // the owner's, probe T14srv_parts, lane DEATH).
-            let set = self
-                .with_side(Side::Server, |rt, _, _| {
-                    rt.apply_prop(humanoid, "Health", Variant::Float32(0.0));
-                    rt.dispatch();
-                })
-                .is_some();
-            if !set {
-                if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
-                    inst.properties.insert(ustr("Health"), Variant::Float32(0.0));
-                }
-                self.doc.mark_prop(humanoid, ustr("Health"));
-            }
-            self.record(RepOp::Prop(humanoid, "Health".into()));
+            self.server_death(humanoid);
             self.kill_character();
             return out;
         }
@@ -1950,19 +1923,7 @@ impl Game {
         }
         let server_health = self.humanoid_f32(humanoid, "Health", 100.0);
         if died_now || server_health <= 0.0 {
-            let set = self
-                .with_side(Side::Server, |rt, _, _| {
-                    rt.apply_prop(humanoid, "Health", Variant::Float32(0.0));
-                    rt.dispatch();
-                })
-                .is_some();
-            if !set {
-                if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
-                    inst.properties.insert(ustr("Health"), Variant::Float32(0.0));
-                }
-                self.doc.mark_prop(humanoid, ustr("Health"));
-            }
-            self.record(RepOp::Prop(humanoid, "Health".into()));
+            self.server_death(humanoid);
             if let Some(s) = self.play.as_mut() {
                 s.physics.set_humanoid_remote_owned(model, false);
                 if let Some(peer) = s
@@ -1995,6 +1956,49 @@ impl Game {
             self.kill_character();
         }
         out
+    }
+
+    /// Kills the server's Humanoid of a player's character: it reads Dead and
+    /// its Health is 0. HealthChanged fires here, and Died comes later with
+    /// StateChanged (`HumPhaseEvents::fire`; the server's follow the owner's by
+    /// about two frames, probe T14srv_parts, lane DEATH).
+    fn server_death(&mut self, humanoid: Ref) {
+        let set = self
+            .with_side(Side::Server, |rt, _, _| {
+                if let Some(mut w) = rt.world_mut() {
+                    w.humanoid_states.insert(humanoid, State::Dead.enum_name());
+                }
+                rt.apply_prop(humanoid, "Health", Variant::Float32(0.0));
+                rt.dispatch();
+            })
+            .is_some();
+        if !set {
+            if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
+                inst.properties.insert(ustr("Health"), Variant::Float32(0.0));
+            }
+            self.doc.mark_prop(humanoid, ustr("Health"));
+        }
+        self.record(RepOp::Prop(humanoid, "Health".into()));
+    }
+
+    /// Sets a dead character's Health back to 0 at every step on the server, as
+    /// `step_humanoids` (domains/anim.rs) does for other Humanoids, so the
+    /// Health script can't bring it back up. A character whose root fell out of
+    /// the world is left alone (measured in Studio Play 2026-12-22: 3 s after a
+    /// death Health is 0, after a fall 2.02).
+    pub(super) fn hold_dead_health(&mut self) {
+        let Some((humanoid, root)) = self
+            .play
+            .as_ref()
+            .and_then(|s| s.character.as_ref())
+            .filter(|c| c.dead)
+            .map(|c| (c.humanoid, c.rig.root))
+        else {
+            return;
+        };
+        if self.doc.exists(humanoid) && self.doc.exists(root) && self.humanoid_f32(humanoid, "Health", 0.0) != 0.0 {
+            self.server_death(humanoid);
+        }
     }
 
     /// Whether `Humanoid.EvaluateStateMachine` is enabled (true by default).
@@ -2946,11 +2950,7 @@ impl Game {
             }
         }
         if fell {
-            if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
-                inst.properties.insert(ustr("Health"), Variant::Float32(0.0));
-            }
-            self.doc.mark_prop(humanoid, ustr("Health"));
-            self.record(RepOp::Prop(humanoid, "Health".into()));
+            self.server_death(humanoid);
             self.kill_character();
         }
     }
