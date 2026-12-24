@@ -1028,7 +1028,7 @@ impl Gui {
                 self.surface_specs.clear();
                 self.root_props.clear();
                 self.surface_geo.clear();
-                self.billboard_model_centers.clear();
+                self.billboard_model_boxes.clear();
                 self.clear_billboard_canvases();
                 self.cache.clear();
                 self.paint_only_roots.clear();
@@ -1047,7 +1047,7 @@ impl Gui {
         let has_gui_caches = !self.cache_owner.is_empty()
             || !self.billboard_archive_owner.is_empty()
             || !self.node_cache.is_empty();
-        if !has_specs && !has_gui_caches && self.billboard_model_centers.is_empty() {
+        if !has_specs && !has_gui_caches && self.billboard_model_boxes.is_empty() {
             return;
         }
         let why_on = debug_env(DebugEnv::Why);
@@ -1062,21 +1062,25 @@ impl Gui {
                         continue;
                     }
                     if k == "CFrame" {
-                        if !self.billboard_model_centers.is_empty() {
+                        if !self.billboard_model_boxes.is_empty() {
                             let mut part = r;
                             while let Some(inst) = d.dom.get_by_ref(part) {
-                                self.billboard_model_centers.remove(&part);
+                                self.billboard_model_boxes.remove(&part);
                                 part = inst.parent();
                             }
                         }
                         continue;
                     }
-                    if !self.billboard_model_centers.is_empty()
-                        && matches!(k, "Position" | "Orientation" | "Rotation")
+                    if !self.billboard_model_boxes.is_empty()
+                        && matches!(
+                            k,
+                            "Position" | "Orientation" | "Rotation" | "Size" | "PivotOffset" | "PrimaryPart"
+                                | "WorldPivot" | "WorldPivotData"
+                        )
                     {
                         let mut part = r;
                         while let Some(inst) = d.dom.get_by_ref(part) {
-                            self.billboard_model_centers.remove(&part);
+                            self.billboard_model_boxes.remove(&part);
                             part = inst.parent();
                         }
                     }
@@ -1140,8 +1144,8 @@ impl Gui {
                     }
                 }
                 doc::Mark::Tree(r) => {
-                    if !self.billboard_model_centers.is_empty() {
-                        self.billboard_model_centers.clear();
+                    if !self.billboard_model_boxes.is_empty() {
+                        self.billboard_model_boxes.clear();
                     }
                     if !has_gui_caches {
                         continue;
@@ -2440,7 +2444,7 @@ impl Gui {
                     let geo = self.surface_geo.entry(g).or_default();
                     spec.place_kept(d, inp.cam, geo).map(|p| (p, spec.on_top, spec.light_props, spec.z_offset))
                 }
-                None => place_3d(d, inp.cam, &view_proj, rect, g, &mut self.billboard_model_centers).map(|p| {
+                None => place_3d(d, inp.cam, &view_proj, rect, g, &mut self.billboard_model_boxes).map(|p| {
                     let on_top = boolp(d, g, "AlwaysOnTop", false);
                     let light_props = if on_top { [0.0; 2] } else { light_props(d, g) };
                     (p, on_top, light_props, num(d, g, "ZOffset", 0.0) as i64)
@@ -7560,13 +7564,35 @@ fn screen_root(rect: Rect, screen: Rect, insets: Option<u32>, inset: f32, bar: c
     )
 }
 
+/// A Model adornee's box: its centre and axes, and half its size along them.
+/// The axes are the model pivot's, as `Model:GetBoundingBox()`'s.
+fn billboard_model_box(d: &Document, model: Ref) -> Option<(Xform, Vec3)> {
+    let pivot = rustudio_core::attachment::model_pivot(d, model);
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for inst in d.dom.descendants_of(model) {
+        if !doc::is_a(&inst.class, "BasePart") {
+            continue;
+        }
+        if let Some(Variant::CFrame(cf)) = d.prop(inst.referent(), "CFrame") {
+            let xf = pivot.to_local(&Xform::from_cframe(&cf));
+            let h = vec3_of(d.prop(inst.referent(), "Size")).unwrap_or(Vec3::ONE) * 0.5;
+            let ext = xf.rot.abs() * h;
+            lo = lo.min(xf.pos - ext);
+            hi = hi.max(xf.pos + ext);
+        }
+    }
+    (lo.is_finite() && hi.is_finite())
+        .then(|| (Xform { pos: pivot.apply((lo + hi) * 0.5), rot: pivot.rot }, (hi - lo) * 0.5))
+}
+
 fn place_3d(
     d: &Document,
     cam: &Camera,
     view_proj: &glam::Mat4,
     rect: Rect,
     g: Ref,
-    model_centers: &mut HashMap<Ref, Option<Vec3>>,
+    model_boxes: &mut HashMap<Ref, Option<(Xform, Vec3)>>,
 ) -> Option<(Target, [f32; 2], f32)> {
     let class = d.class_of(g)?;
     let adornee = match d.prop(g, "Adornee") {
@@ -7583,70 +7609,45 @@ fn place_3d(
         return spec.place(d, cam);
     }
     // BillboardGui: over a part, attachment or model.
-    let part_position = |r| match d.prop(r, "CFrame") {
-        Some(Variant::CFrame(cf)) => Some(Vec3::new(cf.position.x, cf.position.y, cf.position.z)),
-        _ => None,
-    };
-    let base = if doc::is_a(&host_class, "BasePart") {
-        part_position(host)?
+    let local_off = vec3_of(d.prop(g, "StudsOffsetWorldSpace")).unwrap_or(Vec3::ZERO);
+    let cam_off = vec3_of(d.prop(g, "StudsOffset")).unwrap_or(Vec3::ZERO);
+    let ext_cam = vec3_of(d.prop(g, "ExtentsOffset")).unwrap_or(Vec3::ZERO);
+    let ext_local = vec3_of(d.prop(g, "ExtentsOffsetWorldSpace")).unwrap_or(Vec3::ZERO);
+    // The adornee's centre and axes, and half its size along those axes.
+    let (frame, half) = if doc::is_a(&host_class, "BasePart") {
+        let Some(Variant::CFrame(cf)) = d.prop(host, "CFrame") else { return None };
+        let size = if ext_cam != Vec3::ZERO || ext_local != Vec3::ZERO {
+            vec3_of(d.prop(host, "Size")).unwrap_or(Vec3::new(2.0, 1.0, 2.0))
+        } else {
+            Vec3::ZERO
+        };
+        (Xform::from_cframe(&cf), size * 0.5)
     } else if doc::is_a(&host_class, "Attachment") {
-        rustudio_core::attachment::world(d, host, true)?.pos
+        (rustudio_core::attachment::world(d, host, true)?, Vec3::ZERO)
     } else if doc::is_a(&host_class, "Model") {
-        (*model_centers.entry(host).or_insert_with(|| {
-            let mut lo = Vec3::splat(f32::INFINITY);
-            let mut hi = Vec3::splat(f32::NEG_INFINITY);
-            for inst in d.dom.descendants_of(host) {
-                if !doc::is_a(&inst.class, "BasePart") {
-                    continue;
-                }
-                if let Some(Variant::CFrame(cf)) = d.prop(inst.referent(), "CFrame") {
-                    let xf = Xform::from_cframe(&cf);
-                    let h = vec3_of(d.prop(inst.referent(), "Size")).unwrap_or(Vec3::ONE) * 0.5;
-                    let ext = Vec3::new(
-                        xf.rot.x_axis.x.abs() * h.x + xf.rot.y_axis.x.abs() * h.y + xf.rot.z_axis.x.abs() * h.z,
-                        xf.rot.x_axis.y.abs() * h.x + xf.rot.y_axis.y.abs() * h.y + xf.rot.z_axis.y.abs() * h.z,
-                        xf.rot.x_axis.z.abs() * h.x + xf.rot.y_axis.z.abs() * h.y + xf.rot.z_axis.z.abs() * h.z,
-                    );
-                    lo = lo.min(xf.pos - ext);
-                    hi = hi.max(xf.pos + ext);
-                }
-            }
-            (lo.is_finite() && hi.is_finite()).then(|| (lo + hi) * 0.5)
-        }))?
+        (*model_boxes.entry(host).or_insert_with(|| billboard_model_box(d, host)))?
     } else {
         return None;
     };
-    let world_off = vec3_of(d.prop(g, "StudsOffsetWorldSpace")).unwrap_or(Vec3::ZERO);
-    let cam_off = vec3_of(d.prop(g, "StudsOffset")).unwrap_or(Vec3::ZERO);
-    let ext_cam = vec3_of(d.prop(g, "ExtentsOffset")).unwrap_or(Vec3::ZERO);
-    let ext_world = vec3_of(d.prop(g, "ExtentsOffsetWorldSpace")).unwrap_or(Vec3::ZERO);
-    let extents_off = if ext_cam != Vec3::ZERO || ext_world != Vec3::ZERO {
+    // Matches Studio: despite their names, StudsOffsetWorldSpace and
+    // ExtentsOffsetWorldSpace go along the adornee's own axes, the latter in
+    // half sizes along them (measured on parts turned 180° about X and Y, 90°
+    // and 45° about Z). Attachments (no size, so no extents) and Models (their
+    // GetBoundingBox frame and size) are an estimate: the same rule, unmeasured.
+    let anchor = frame.apply(local_off + ext_local * half);
+    let extents_off = if ext_cam != Vec3::ZERO {
         let obb_half_along = |rot: Mat3, h: Vec3, axis: Vec3| -> f32 {
             rot.x_axis.dot(axis).abs() * h.x
                 + rot.y_axis.dot(axis).abs() * h.y
                 + rot.z_axis.dot(axis).abs() * h.z
         };
-        let (half_world, half_cam) = if doc::is_a(&host_class, "BasePart") {
-            let sz = vec3_of(d.prop(host, "Size")).unwrap_or(Vec3::new(2.0, 1.0, 2.0));
-            let rot = match d.prop(host, "CFrame") {
-                Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf).rot,
-                _ => Mat3::IDENTITY,
-            };
-            let h = sz * 0.5;
-            let hw = Vec3::new(
-                rot.x_axis.x.abs() * h.x + rot.y_axis.x.abs() * h.y + rot.z_axis.x.abs() * h.z,
-                rot.x_axis.y.abs() * h.x + rot.y_axis.y.abs() * h.y + rot.z_axis.y.abs() * h.z,
-                rot.x_axis.z.abs() * h.x + rot.y_axis.z.abs() * h.y + rot.z_axis.z.abs() * h.z,
-            );
-            let hc = Vec3::new(
-                obb_half_along(rot, h, cam.right()),
-                obb_half_along(rot, h, cam.up()),
-                obb_half_along(rot, h, -cam.forward()),
-            );
-            (hw, hc)
+        let half_cam = if doc::is_a(&host_class, "BasePart") {
+            Vec3::new(
+                obb_half_along(frame.rot, half, cam.right()),
+                obb_half_along(frame.rot, half, cam.up()),
+                obb_half_along(frame.rot, half, -cam.forward()),
+            )
         } else if doc::is_a(&host_class, "Model") {
-            let mut w_lo = Vec3::splat(f32::INFINITY);
-            let mut w_hi = Vec3::splat(f32::NEG_INFINITY);
             let mut c_lo = Vec3::splat(f32::INFINITY);
             let mut c_hi = Vec3::splat(f32::NEG_INFINITY);
             let cr = cam.right();
@@ -7659,14 +7660,7 @@ fn place_3d(
                 if let Some(Variant::CFrame(cf)) = d.prop(inst.referent(), "CFrame") {
                     let xf = Xform::from_cframe(&cf);
                     let h = vec3_of(d.prop(inst.referent(), "Size")).unwrap_or(Vec3::ONE) * 0.5;
-                    let w_ext = Vec3::new(
-                        xf.rot.x_axis.x.abs() * h.x + xf.rot.y_axis.x.abs() * h.y + xf.rot.z_axis.x.abs() * h.z,
-                        xf.rot.x_axis.y.abs() * h.x + xf.rot.y_axis.y.abs() * h.y + xf.rot.z_axis.y.abs() * h.z,
-                        xf.rot.x_axis.z.abs() * h.x + xf.rot.y_axis.z.abs() * h.y + xf.rot.z_axis.z.abs() * h.z,
-                    );
-                    w_lo = w_lo.min(xf.pos - w_ext);
-                    w_hi = w_hi.max(xf.pos + w_ext);
-                    let rel = xf.pos - base;
+                    let rel = xf.pos - frame.pos;
                     let c_pos = Vec3::new(rel.dot(cr), rel.dot(cu), rel.dot(cb));
                     let c_ext = Vec3::new(
                         obb_half_along(xf.rot, h, cr),
@@ -7677,20 +7671,17 @@ fn place_3d(
                     c_hi = c_hi.max(c_pos + c_ext);
                 }
             }
-            let hw = if w_lo.is_finite() && w_hi.is_finite() { (w_hi - w_lo) * 0.5 } else { Vec3::ZERO };
-            let hc = if c_lo.is_finite() && c_hi.is_finite() { (c_hi - c_lo) * 0.5 } else { Vec3::ZERO };
-            (hw, hc)
+            if c_lo.is_finite() && c_hi.is_finite() { (c_hi - c_lo) * 0.5 } else { Vec3::ZERO }
         } else {
-            (Vec3::ZERO, Vec3::ZERO)
+            Vec3::ZERO
         };
-        ext_world * half_world
-            + cam.right() * (ext_cam.x * half_cam.x)
+        cam.right() * (ext_cam.x * half_cam.x)
             + cam.up() * (ext_cam.y * half_cam.y)
             - cam.forward() * (ext_cam.z * half_cam.z)
     } else {
         Vec3::ZERO
     };
-    let p = base + world_off + extents_off + cam.right() * cam_off.x + cam.up() * cam_off.y
+    let p = anchor + extents_off + cam.right() * cam_off.x + cam.up() * cam_off.y
         - cam.forward() * cam_off.z;
     let dist = (p - cam.pos).length();
     let depth = (p - cam.pos).dot(cam.forward());
@@ -10371,6 +10362,60 @@ mod image_waiter_tests {
         d.dom.get_by_ref_mut(bb).unwrap().properties.insert(rbx_dom_weak::ustr("DistanceUpperLimit"), Variant::Float32(-1.0));
         let (_, canvas_unclamped, _) = place_3d(&d, &cam, &vp, rect, bb, &mut centers).unwrap();
         assert!(canvas_clamped[0] > canvas_unclamped[0] * 1.8, "clamped={canvas_clamped:?} unclamped={canvas_unclamped:?}");
+    }
+
+    /// Where Studio draws the tag from the part's centre, for a 2 x 3 x 1 part
+    /// (measured); a Model around it is held to the same rule (an estimate).
+    #[test]
+    fn billboard_world_space_offsets_follow_the_adornee_axes() {
+        use rbx_dom_weak::{InstanceBuilder, types::{UDim, UDim2, Variant, Vector3}};
+        use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+        let at = Vec3::new(4.0, 10.0, -3.0);
+        let mut cam = Camera::default();
+        cam.pos = at + Vec3::new(0.0, 0.0, 40.0);
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let vp = cam.view_proj(rect);
+        // (rotation, StudsOffsetWorldSpace (2, 3, 0), ExtentsOffsetWorldSpace (0, 1.5, 0))
+        for (rot, studs, extents) in [
+            (Mat3::from_rotation_x(PI), [2.0, -3.0], [0.0, -2.25]),
+            (Mat3::from_rotation_z(FRAC_PI_2), [-3.0, 2.0], [-2.25, 0.0]),
+            (Mat3::from_rotation_z(FRAC_PI_4), [-0.707, 3.536], [-1.591, 1.591]),
+            (Mat3::from_rotation_y(PI), [-2.0, 3.0], [0.0, 2.25]),
+        ] {
+            let mut d = Document::empty();
+            let root = d.dom.root_ref();
+            let ws = d.insert(root, InstanceBuilder::new("Workspace"));
+            let model = d.insert(ws, InstanceBuilder::new("Model"));
+            let part = d.insert(
+                model,
+                InstanceBuilder::new("Part")
+                    .with_property("Size", Vector3::new(2.0, 3.0, 1.0))
+                    .with_property("CFrame", Xform { pos: at, rot }.to_cframe()),
+            );
+            d.dom.get_by_ref_mut(model).unwrap().properties.insert(rbx_dom_weak::ustr("PrimaryPart"), Variant::Ref(part));
+            for (prop, value, want) in [
+                ("StudsOffsetWorldSpace", Vector3::new(2.0, 3.0, 0.0), studs),
+                ("ExtentsOffsetWorldSpace", Vector3::new(0.0, 1.5, 0.0), extents),
+            ] {
+                for host in [part, model] {
+                    let bb = d.insert(
+                        host,
+                        InstanceBuilder::new("BillboardGui")
+                            .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(1.6, 0), UDim::new(0.8, 0))))
+                            .with_property(prop, value),
+                    );
+                    let (Target::Billboard(_, p), _, _) =
+                        place_3d(&d, &cam, &vp, rect, bb, &mut HashMap::new()).unwrap()
+                    else {
+                        panic!("expected Billboard");
+                    };
+                    let want = at + Vec3::new(want[0], want[1], 0.0);
+                    assert!((p - want).length() < 2e-3, "{prop} at {rot:?}: {p}, want {want}");
+                }
+            }
+        }
     }
 
     #[test]
