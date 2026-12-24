@@ -4318,7 +4318,19 @@ impl Editor {
 impl Editor {
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         self.hud.status_drawn = true;
-        ui.horizontal_centered(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            self.status_counters(ui);
+            let remaining = ui.available_rect_before_wrap();
+            if remaining.width() > 0.0 {
+                ui.shrink_clip_rect(remaining);
+                self.status_details(ui);
+            }
+        });
+    }
+
+    fn status_details(&mut self, ui: &mut egui::Ui) {
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             self.live_status_ui(ui);
             let sel = self.inspected_doc().selection.len();
             if let Some(s) = self.game.play_status() {
@@ -4348,29 +4360,27 @@ impl Editor {
             } else {
                 "Snap off".into()
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(format!("{:.0} fps", self.fps)).color(theme::text_dim()));
-                if self.game.is_playing() {
-                    ui.separator();
-                    ui.label(
-                        RichText::new(format!("{:.0} Hz sim", self.sim_rate)).color(theme::text_dim()),
-                    )
-                    .on_hover_text("Simulation rate (60 Hz = real-time)");
-                }
-                if let Some(badge) = self.autosave.status_badge() {
-                    ui.separator();
-                    let (icon, col) = if self.autosave.is_saving() {
-                        ("device-floppy", theme::accent())
-                    } else {
-                        ("check", theme::success())
-                    };
-                    ui.label(RichText::new(badge).color(col));
-                    let icon_sz = 12.0;
-                    let (ir, _) = ui.allocate_exact_size(egui::vec2(icon_sz, icon_sz), egui::Sense::hover());
-                    rustudio_engine::ti::paint(ui.painter(), ir, icon, col);
-                }
-            });
         });
+    }
+
+    fn status_counters(&self, ui: &mut egui::Ui) {
+        ui.label(RichText::new(format!("{:.0} fps", self.fps)).color(theme::text_dim()));
+        if self.game.is_playing() {
+            ui.separator();
+            ui.label(RichText::new(format!("{:.0} Hz sim", self.sim_rate)).color(theme::text_dim()))
+                .on_hover_text("Simulation rate (60 Hz = real-time)");
+        }
+        if let Some(badge) = self.autosave.status_badge() {
+            ui.separator();
+            let (icon, col) = if self.autosave.is_saving() {
+                ("device-floppy", theme::accent())
+            } else {
+                ("check", theme::success())
+            };
+            ui.label(RichText::new(badge).color(col));
+            let (ir, _) = ui.allocate_exact_size(egui::Vec2::splat(12.0), egui::Sense::hover());
+            rustudio_engine::ti::paint(ui.painter(), ir, icon, col);
+        }
     }
 
     /// Opens requested scripts as tabs next to the viewport (or focuses
@@ -7163,21 +7173,12 @@ impl RustudioApp {
                 }
             });
         drop(_dock_scope);
-        {
-            let (dock_resized, sizes_changed) = self.dock_size_tracker.sync_after_dock_ui(
-                &mut self.dock,
-                &mut self.panels,
-                dock_sep_w,
-                dock_sep_extra,
-                ctx.pixels_per_point(),
-                egui_dock::is_dragging_separator(&ctx),
-            );
-            if dock_resized {
-                ctx.request_repaint();
-            }
-            if sizes_changed {
-                self.ed.ui.layout_dirty = true;
-            }
+        if self.dock_size_tracker.sync_after_dock_ui(
+            &self.dock,
+            &mut self.panels,
+            egui_dock::is_dragging_separator(&ctx),
+        ) {
+            self.ed.ui.layout_dirty = true;
         }
         self.reset_document_tabs();
         if self.ed.viewport_fullscreen.take_reopen_panels() {
@@ -7214,7 +7215,7 @@ impl RustudioApp {
                     node = parent;
                 }
                 if let Some((spot, frac)) = crate::panels::measure_panel_edge_size(&self.dock, Tab::Toolbox) {
-                    self.panels.set_size(Tab::Toolbox, spot, frac);
+                    self.panels.set_size(spot, frac);
                 }
             }
         }
@@ -7233,49 +7234,15 @@ impl RustudioApp {
             match (found, open) {
                 (Some(_), false) => {
                     if let Some((spot, frac)) = crate::panels::measure_panel_edge_size(&self.dock, tab) {
-                        self.panels.seed_size(tab, spot, frac);
+                        self.panels.seed_size(spot, frac);
                     }
                     self.panels.take(&mut self.dock, &tab);
                 }
                 (Some(Location::Main(at)), true) => {
-                    if touch_desktop
-                        && self.switch_touch_side_panel(
-                            tab,
-                            dock_sep_w,
-                            dock_sep_extra,
-                            ctx.pixels_per_point(),
-                        )
-                    {
+                    if touch_desktop && self.switch_touch_side_panel(tab) {
                         ctx.request_repaint();
                     } else {
-                        let prev_active = self.dock.main_surface()[at.node]
-                            .get_leaf()
-                            .and_then(|l| l.tabs().get(l.active.0).copied());
-                        if let Some(prev) = prev_active.filter(|&p| p != tab) {
-                            if let Some((spot, frac)) =
-                                crate::panels::measure_panel_edge_size(&self.dock, prev)
-                            {
-                                self.panels.seed_size(prev, spot, frac);
-                            }
-                        }
                         let _ = self.dock.set_active_tab(at);
-                        if prev_active.is_some_and(|p| p != tab) {
-                            if let Some((spot, _)) =
-                                crate::panels::measure_panel_edge_size(&self.dock, tab)
-                            {
-                                let desired = self.panels.desired_size(tab, spot);
-                                if crate::panels::apply_panel_edge_size(
-                                    &mut self.dock,
-                                    tab,
-                                    desired,
-                                    dock_sep_w,
-                                    dock_sep_extra,
-                                    ctx.pixels_per_point(),
-                                ) {
-                                    ctx.request_repaint();
-                                }
-                            }
-                        }
                     }
                 }
                 (Some(Location::Popped(i, at)), true) => {
@@ -7323,14 +7290,7 @@ impl RustudioApp {
                         } else {
                             self.panels.pop_out(tab, [420.0, 520.0], None);
                         }
-                    } else if touch_desktop
-                        && self.switch_touch_side_panel(
-                            tab,
-                            dock_sep_w,
-                            dock_sep_extra,
-                            ctx.pixels_per_point(),
-                        )
-                    {
+                    } else if touch_desktop && self.switch_touch_side_panel(tab) {
                         ctx.request_repaint();
                     } else {
                         let before_edges = crate::panels::occupied_edges(&self.dock);
@@ -7349,6 +7309,8 @@ impl RustudioApp {
                                         node,
                                         tab: tab_idx,
                                     });
+                                }
+                                if was_empty {
                                     let desired = self.panels.desired_size(tab, spot);
                                     if crate::panels::apply_panel_edge_size(
                                         &mut self.dock,
@@ -9937,6 +9899,37 @@ fn lift_for_keyboard(ctx: &egui::Context) -> f32 {
 /// ` (Play: …)` side suffix, so the Server and Client tabs read the same.
 fn play_place_title(title: &str) -> &str {
     title.split(" (Play:").next().unwrap_or(title)
+}
+
+#[test]
+fn status_bar_reserves_space_for_counters() {
+    let ctx = egui::Context::default();
+    let mut app = RustudioApp::new_in(&ctx, None, None, None, Harness::test_empty(), false);
+    app.ed.fps = 56.0;
+    app.ed.game.snap_move = false;
+    for width in [260.0, 1000.0] {
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 24.0))),
+            ..Default::default()
+        }, |ui| app.ed.status_bar(ui));
+        out.textures_delta.clear();
+        let mut fps_left = None;
+        let mut details_right = 0.0_f32;
+        let mut snap_visible = false;
+        for shape in out.shapes {
+            if let egui::Shape::Text(text) = shape.shape {
+                if text.galley.text() == "56 fps" {
+                    fps_left = Some(text.pos.x);
+                } else {
+                    let right = text.pos.x + text.galley.size().x;
+                    details_right = details_right.max(right.min(shape.clip_rect.right()));
+                    snap_visible |= text.galley.text() == "Snap off" && right <= shape.clip_rect.right();
+                }
+            }
+        }
+        assert!(details_right > 0.0 && details_right < fps_left.unwrap());
+        assert_eq!(snap_visible, width == 1000.0);
+    }
 }
 
 #[cfg(test)]
