@@ -1299,6 +1299,9 @@ impl Editor {
             let label_min_end = text_pos.x + min_label_w + 6.0;
             let avail_w = (right_edge - label_min_end).max(0.0);
             let mut plan = plan_touch_row_actions(avail_w, depth, btn_sz, btn_step, grip_sz.x, grip_gap);
+            if rustudio_core::doc::is_singleton(&class) {
+                plan.rename = false;
+            }
             if !plan.more && right_edge - btn_sz >= icon_rect.max.x + 12.0 {
                 plan.more = true;
             }

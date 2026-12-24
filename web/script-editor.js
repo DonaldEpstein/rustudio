@@ -202,7 +202,7 @@
   width: 100%;
   height: 100%;
   margin: 0;
-  padding: 6px 24px 32px 10px;
+  padding: 6px 24px 46px 10px;
   border: 0;
   border-radius: 0;
   outline: none;
@@ -237,6 +237,37 @@
 .rsw-se-textarea::selection {
   background: var(--rsw-sel, rgba(59, 130, 246, 0.45));
   color: transparent;
+}
+.rsw-se-history {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  z-index: 4;
+  display: flex;
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid var(--rsw-border, rgba(255,255,255,0.12));
+  border-radius: 6px;
+  background: var(--rsw-popup-bg, rgba(37,39,46,0.94));
+}
+.rsw-se-history button {
+  min-width: 48px;
+  padding: 4px 7px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--rsw-text, #e6edf3);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.rsw-se-history button:hover {
+  border-color: var(--rsw-border, rgba(255,255,255,0.2));
+  background: rgba(255,255,255,0.1);
+}
+.rsw-se-history button:focus-visible {
+  outline: 2px solid var(--rsw-caret, #ffffff);
+  outline-offset: 1px;
 }
 .rsw-se-tok-kw { color: var(--rsw-kw, #f97583); }
 .rsw-se-tok-bi { color: var(--rsw-bi, #79c0ff); }
@@ -709,11 +740,21 @@
     const ta = document.createElement("textarea");
     ta.className = "rsw-se-textarea";
     ta.setAttribute("wrap", "off");
+    ta.setAttribute("aria-label", "Script source");
     ta.setAttribute("spellcheck", "false");
     ta.setAttribute("autocorrect", "off");
     ta.setAttribute("autocapitalize", "off");
     ta.setAttribute("autocomplete", "off");
     ta.setAttribute("data-gramm", "false");
+
+    const history = document.createElement("div");
+    history.className = "rsw-se-history";
+    history.setAttribute("role", "toolbar");
+    history.setAttribute("aria-label", "Text history");
+    history.innerHTML = `
+      <button type="button" class="rsw-se-undo" aria-label="Undo" title="Undo">Undo</button>
+      <button type="button" class="rsw-se-redo" aria-label="Redo" title="Redo">Redo</button>
+    `;
 
     // Built-in Find & Replace bar (lives inside overlay so never hidden behind it).
     const findBar = document.createElement("div");
@@ -746,6 +787,7 @@
     stage.appendChild(activeLine);
     stage.appendChild(backdrop);
     stage.appendChild(ta);
+    stage.appendChild(history);
     stage.appendChild(findBar);
     stage.appendChild(acPopup);
     stage.appendChild(acDoc);
@@ -772,6 +814,15 @@
     const repRow = findBar.querySelector(".rsw-se-replace-row");
     const findCount = findBar.querySelector(".rsw-se-find-count");
     const findCaseBtn = findBar.querySelector(".rsw-se-find-case");
+
+    for (const [selector, command] of [[".rsw-se-undo", "undo"], [".rsw-se-redo", "redo"]]) {
+      const button = history.querySelector(selector);
+      button.addEventListener("pointerdown", (e) => e.preventDefault());
+      button.addEventListener("click", () => {
+        ta.focus({ preventScroll: true });
+        try { document.execCommand(command); } catch {}
+      });
+    }
 
     let scriptId = "";
     let lastExternalVersion = -1;
