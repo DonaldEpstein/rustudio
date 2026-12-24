@@ -998,6 +998,8 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
     let mut decals = Vec::new();
     let mut upgrade_unions = Vec::new();
     let mut texts = Vec::new();
+    let mut mesh_sizes = Vec::new();
+    let mut known_meshes = std::collections::HashMap::new();
     let packages = crate::ukey!("Packages");
     let mut nested_packages = Vec::new();
     let mut colors = false;
@@ -1038,6 +1040,11 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
             if needs_solid_mesh_upgrade(inst) {
                 upgrade_unions.push(cur);
             }
+            // Roblox draws a MeshPart at Size / InitialSize: without the
+            // latter, a mesh whose id was typed in shows as a huge box.
+            if let Some(size) = crate::mesh::missing_initial_size(inst, &mut known_meshes) {
+                mesh_sizes.push((cur, size));
+            }
             if xml {
                 let found = untyped_text(inst);
                 if !found.is_empty() {
@@ -1057,6 +1064,7 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
         && nested_packages.is_empty()
         && upgrade_unions.is_empty()
         && texts.is_empty()
+        && mesh_sizes.is_empty()
     {
         return None;
     }
@@ -1081,6 +1089,11 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
     }
     if colors {
         normalize_color3_types_for_refs(&mut clean, &roots);
+    }
+    for (r, size) in mesh_sizes {
+        if let Some(inst) = map.get(&r).and_then(|&mapped| clean.get_by_ref_mut(mapped)) {
+            inst.properties.insert(crate::ukey!("InitialSize"), Variant::Vector3(crate::math::rv3(size)));
+        }
     }
     for (r, values) in texts {
         if let Some(inst) = map.get(&r).and_then(|&mapped| clean.get_by_ref_mut(mapped)) {
@@ -5088,6 +5101,41 @@ impl Document {
             }
         }
         self.push(label, changes, merge_key);
+    }
+
+    /// Adds properties of `r` to the undo step that gave it its current `cause`
+    /// value (what a MeshId brings once downloaded, say), so that both are
+    /// undone and redone together. What a later step changed since is left
+    /// alone. A step of its own when that one is no longer in the history.
+    pub fn amend_props(&mut self, label: &str, r: Ref, cause: Ustr, edits: Vec<(Ustr, Variant)>) {
+        let sets = |c: &Change, prop: Ustr| matches!(c, Change::Prop { r: cr, name, .. } if *cr == r && *name == prop);
+        let current = self.dom.get_by_ref(r).and_then(|i| i.properties.get(&cause)).cloned();
+        let Some(step) = self.undo.iter().rposition(|cmd| cmd.changes.iter().any(|c| sets(c, cause)))
+            .filter(|&at| self.undo[at].changes.iter().any(|c| {
+                sets(c, cause) && matches!(c, Change::Prop { new, .. } if *new == current)
+            }))
+        else {
+            let edits = edits.into_iter().map(|(name, value)| (r, name, value)).collect();
+            self.set_props(label, edits, None);
+            return;
+        };
+        for (name, value) in edits {
+            let later = self.undo[step + 1..].iter().chain(&self.redo);
+            if later.flat_map(|cmd| &cmd.changes).any(|c| sets(c, name)) {
+                continue;
+            }
+            let Some(inst) = self.dom.get_by_ref_mut(r) else { return };
+            let old = inst.properties.insert(name, value.clone());
+            if old.as_ref() == Some(&value) {
+                continue;
+            }
+            let changes = &mut self.undo[step].changes;
+            match changes.iter_mut().find(|c| sets(c, name)) {
+                Some(Change::Prop { new, .. }) => *new = Some(value),
+                _ => changes.push(Change::Prop { r, name, old, new: Some(value) }),
+            }
+            self.mark_prop(r, name);
+        }
     }
 
     fn expand_recorded_twins(
