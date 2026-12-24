@@ -969,6 +969,48 @@ fn needs_solid_mesh_upgrade(inst: &rbx_dom_weak::Instance) -> bool {
     legacy_no_tangent_mesh_data2(inst).is_some()
 }
 
+/// The text a binary file's read left as bytes: it can't tell the two apart
+/// for a property the reflection database doesn't know, and XML writes them
+/// differently (base64 for bytes). The API dump says which are text.
+fn untyped_text(inst: &rbx_dom_weak::Instance) -> Vec<(Ustr, Variant)> {
+    let api = crate::api::get();
+    let text = |(name, value): (&Ustr, &Variant)| {
+        let Variant::BinaryString(bytes) = value else { return None };
+        let text = std::str::from_utf8(bytes.as_ref()).ok()?;
+        let value = match api.and_then(|api| api.lookup(&inst.class, name)) {
+            Some((_, member)) => match member.value_type.as_ref()?.1.as_str() {
+                "string" | "ProtectedString" => Variant::String(text.into()),
+                "ContentId" => Variant::ContentId(text.into()),
+                _ => return None,
+            },
+            // Newer than the dump as well: what reads as text is taken for
+            // text (an estimate; blobs have control bytes).
+            None => {
+                let control = |c: char| c.is_control() && !matches!(c, '\t' | '\n' | '\r');
+                let blob = text.is_empty()
+                    || text.contains(control)
+                    || matches!(name.as_str(), "Tags" | "AttributesSerialize")
+                    || is_reflected_property(&inst.class, name);
+                (!blob).then(|| Variant::String(text.into()))?
+            }
+        };
+        Some((*name, value))
+    };
+    inst.properties.iter().filter_map(text).collect()
+}
+
+fn is_reflected_property(class: &str, name: &str) -> bool {
+    let db = db();
+    let mut class = db.classes.get(class);
+    while let Some(c) = class {
+        if c.properties.contains_key(name) {
+            return true;
+        }
+        class = c.superclass.as_deref().and_then(|s| db.classes.get(s));
+    }
+    false
+}
+
 fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(WeakDom, Vec<Ref>)> {
     static KEYS: std::sync::OnceLock<[Ustr; 4]> = std::sync::OnceLock::new();
     let keys = *KEYS.get_or_init(|| DECAL_VIEWS.map(ustr));
@@ -976,6 +1018,7 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
     let texture = crate::ukey!("Texture");
     let mut decals = Vec::new();
     let mut upgrade_unions = Vec::new();
+    let mut texts = Vec::new();
     let mut colors = false;
     let mut skipped_roots = false;
     let mut non_archivable_descendants = Vec::new();
@@ -1009,6 +1052,12 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
             if needs_solid_mesh_upgrade(inst) {
                 upgrade_unions.push(cur);
             }
+            if xml {
+                let found = untyped_text(inst);
+                if !found.is_empty() {
+                    texts.push((cur, found));
+                }
+            }
             colors = colors || has_legacy_color(inst);
             for &child in inst.children().iter().rev() {
                 stack.push((child, false));
@@ -1020,6 +1069,7 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
         && !colors
         && decals.is_empty()
         && upgrade_unions.is_empty()
+        && texts.is_empty()
     {
         return None;
     }
@@ -1039,6 +1089,13 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
     }
     if colors {
         normalize_color3_types_for_refs(&mut clean, &roots);
+    }
+    for (r, values) in texts {
+        if let Some(inst) = map.get(&r).and_then(|&mapped| clean.get_by_ref_mut(mapped)) {
+            for (name, value) in values {
+                inst.properties.insert(name, value);
+            }
+        }
     }
     for r in decals {
         if let Some(&mapped) = map.get(&r) {
@@ -1286,7 +1343,11 @@ pub fn xml_to_writer<W: std::io::Write>(
     refs: &[Ref],
     out: W,
 ) -> Result<(), String> {
-    let options = rbx_xml::EncodeOptions::new().reflection_database(serialize_db());
+    // Studio is ahead of the reflection database: what it doesn't know is
+    // written as it was read, as the binary writer does, not dropped.
+    let options = rbx_xml::EncodeOptions::new()
+        .reflection_database(serialize_db())
+        .property_behavior(rbx_xml::EncodePropertyBehavior::WriteUnknown);
     if let Some((clean, roots)) = serialization_snapshot(dom, refs, true) {
         return rbx_xml::to_writer(out, &clean, &roots, options).map_err(|e| e.to_string());
     }
@@ -3826,11 +3887,14 @@ impl Document {
             || head.starts_with(b"<?xml");
         let mut dom = if xml {
             let clean = strip_invalid_xml_char_refs(head);
-            match rbx_xml::from_reader(Cursor::new(clean.as_ref()), rbx_xml::DecodeOptions::new().reflection_database(db())) {
+            let options = rbx_xml::DecodeOptions::new()
+                .reflection_database(db())
+                .property_behavior(rbx_xml::DecodePropertyBehavior::ReadUnknown);
+            match rbx_xml::from_reader(Cursor::new(clean.as_ref()), options.clone()) {
                 Ok(dom) => dom,
                 Err(first_err) => {
                     if let Some(fixed) = normalize_xml_struct_properties(clean.as_ref()) {
-                        match rbx_xml::from_reader(Cursor::new(&fixed), rbx_xml::DecodeOptions::new().reflection_database(db())) {
+                        match rbx_xml::from_reader(Cursor::new(&fixed), options) {
                             Ok(dom) => dom,
                             Err(retry_err) => {
                                 return Err(format!("{retry_err} (original: {first_err})"));
@@ -10768,6 +10832,45 @@ mod spill_tests {
         xml_to_writer(&doc.dom, &roots, &mut xml_bytes).expect("xml encode with NetAssetRef");
         let xml_str = String::from_utf8(xml_bytes).expect("utf8 xml");
         assert!(xml_str.contains("SolidMeshHolder"), "XML should serialize upgraded SolidMeshHolder");
+    }
+
+    #[test]
+    fn xml_keeps_what_the_reflection_database_does_not_know() {
+        // Studio is ahead of rbx_reflection_database: a property added since,
+        // and a whole class, with what a binary file's read leaves on it.
+        let tags = rbx_dom_weak::types::BinaryString::from(b"kept".to_vec());
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let known = dom.insert(
+            root,
+            InstanceBuilder::new("ParticleEmitter").with_property("WarpEnabled", Variant::Bool(true)),
+        );
+        // In the API dump but not the reflection database, and in neither.
+        let bytes = |b: &[u8]| Variant::BinaryString(rbx_dom_weak::types::BinaryString::from(b.to_vec()));
+        let dumped = dom.insert(
+            root,
+            InstanceBuilder::new("ProximityPrompt").with_property("CollisionGroup", bytes(b"doors")),
+        );
+        let unknown = dom.insert(
+            root,
+            InstanceBuilder::new("PlayerRole")
+                .with_property("SomeBlob", bytes(&[0, 1, 2]))
+                // (a binary file's read can't tell this text from bytes)
+                .with_property("Text", bytes(b"role"))
+                .with_property("Tags", Variant::BinaryString(tags.clone())),
+        );
+        let mut xml = Vec::new();
+        xml_to_writer(&dom, &[known, dumped, unknown], &mut xml).unwrap();
+        let back = Document::decode(&xml).unwrap();
+        let prop = |class: &str, name: &str| {
+            let inst = back.descendants().find(|i| i.class == class).unwrap();
+            inst.properties.get(&ustr(name)).cloned()
+        };
+        assert_eq!(prop("ParticleEmitter", "WarpEnabled"), Some(Variant::Bool(true)));
+        assert_eq!(prop("PlayerRole", "Text"), Some(Variant::String("role".into())));
+        assert_eq!(prop("PlayerRole", "Tags"), Some(Variant::BinaryString(tags)));
+        assert_eq!(prop("PlayerRole", "SomeBlob"), Some(bytes(&[0, 1, 2])));
+        assert_eq!(prop("ProximityPrompt", "CollisionGroup"), Some(Variant::String("doors".into())));
     }
 
     #[test]
