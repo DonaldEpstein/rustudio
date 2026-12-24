@@ -433,8 +433,14 @@ impl TextFitCache {
         self.spent[usize::from(self.screen)] += start.elapsed();
     }
 
-    fn probe(&mut self, ctx: &egui::Context, job: LayoutJob) -> Option<Arc<egui::Galley>> {
+    fn probe(&mut self, ctx: &egui::Context, mut job: LayoutJob) -> Option<Arc<egui::Galley>> {
         let start = self.can_start_work().then(Instant::now)?;
+        // Probe fonts copied before one of the job's faces was added: made again.
+        if self.probe_fonts.as_ref().is_some_and(|(_, f)| !job_is_bound(f.definitions(), &job))
+            && ctx.fonts(|f| job_is_bound(f.definitions(), &job))
+        {
+            self.probe_fonts = None;
+        }
         // TextScaled tries fractional sizes that never get painted. Keep
         // their glyphs away from the uploaded atlas and its world-GUI mips.
         if self.probe_fonts.is_none() {
@@ -498,12 +504,14 @@ impl TextFitCache {
             fonts.begin_pass(fonts.options().clone());
             self.probe_frame = self.frame;
         }
+        bind_job(fonts.definitions(), &mut job);
         let galley = fonts.with_pixels_per_point(ctx.pixels_per_point()).layout_job(job);
         self.finish_work(start);
         Some(galley)
     }
 
-    fn layout(&mut self, ctx: &egui::Context, job: LayoutJob) -> Option<Arc<egui::Galley>> {
+    fn layout(&mut self, ctx: &egui::Context, mut job: LayoutJob) -> Option<Arc<egui::Galley>> {
+        ctx.fonts(|f| bind_job(f.definitions(), &mut job));
         let ppp = ctx.pixels_per_point();
         let key = text_job_hash(&job, ppp.to_bits());
         if let Some(galley) = self
@@ -10951,6 +10959,33 @@ mod layout_tests {
             let expected = *first_h2.get_or_insert(h2);
             assert_eq!(h2.to_bits(), expected.to_bits(), "direct sibling frame {frame}: drifted ({h2} != {expected})");
         }
+    }
+
+    /// A family egui doesn't know (its font loading, missing or failed) draws
+    /// and measures in the default font instead of panicking in epaint, and
+    /// the probe fonts are made again once the face is there.
+    #[test]
+    fn text_jobs_naming_an_unregistered_family_fall_back() {
+        let name = "rbx:rbxasset://fonts/SourceSansPro-Regular.ttf";
+        let family = FontFamily::Name(name.into());
+        let ctx = egui::Context::default();
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+        let job = |family: FontFamily| LayoutJob::simple_singleline("Play".into(), FontId::new(20.0, family), Color32::WHITE);
+        let mut fit = TextFitCache::default();
+        let plain = fit.layout_now(&ctx, job(FontFamily::Proportional));
+        assert_eq!(fit.layout_now(&ctx, job(family.clone())).rect, plain.rect);
+        assert_eq!(fit.probe(&ctx, job(family.clone())).expect("unbudgeted").rect, plain.rect);
+
+        let data = egui::FontDefinitions::default().font_data["Hack"].clone();
+        ctx.add_font(egui::epaint::text::FontInsert::new(
+            name,
+            (*data).clone(),
+            vec![egui::epaint::text::InsertFontFamily { family: family.clone(), priority: egui::epaint::text::FontPriority::Highest }],
+        ));
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+        let real = fit.layout_now(&ctx, job(family.clone()));
+        assert!((real.rect.width() - plain.rect.width()).abs() > 1.0, "the real face once it is bound");
+        assert_eq!(fit.probe(&ctx, job(family)).expect("unbudgeted").rect.width(), real.rect.width());
     }
 
     #[test]

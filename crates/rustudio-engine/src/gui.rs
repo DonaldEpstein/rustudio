@@ -4428,13 +4428,20 @@ impl Gui {
             self.fonts_reset_gen = reset_gen;
         }
         if let Some((fam, ready)) = self.fonts.get_mut(&path) {
-            if *ready {
-                return fam.clone();
-            }
             if ctx.fonts(|f| f.definitions().families.contains_key(fam)) {
                 *ready = true;
                 return fam.clone();
             }
+            if *ready {
+                // It was bound and no longer is: `ctx.set_fonts` replaces the
+                // definitions at the next pass, after `text_fonts_reset`, so a
+                // face looked up in between was found in the old ones. What
+                // was laid out with it goes, and it is added again below.
+                self.fonts.remove(&path);
+                self.text_fit.clear_galleys();
+            }
+        }
+        if self.fonts.contains_key(&path) {
             self.no_cache = Some("font not ready");
             self.face_pending = true;
             ctx.request_repaint();
@@ -7411,25 +7418,30 @@ static MEASURE_PPP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 /// behaviour: a miss lays the text out as before).
 const MEASURED_MAX: usize = 4096;
 
+/// Whether every named family in `job` is bound in `defs`.
+pub(super) fn job_is_bound(defs: &egui::FontDefinitions, job: &egui::text::LayoutJob) -> bool {
+    job.sections.iter().all(|s| {
+        let family = &s.format.font_id.family;
+        !matches!(family, FontFamily::Name(_)) || defs.families.contains_key(family)
+    })
+}
+
+/// Puts egui's default font in place of every family of `job` that isn't
+/// bound in `defs` (still loading, missing, failed, or dropped by a
+/// `ctx.set_fonts`): epaint panics on one (`FontsImpl::font`).
+pub(super) fn bind_job(defs: &egui::FontDefinitions, job: &mut egui::text::LayoutJob) {
+    for sec in &mut job.sections {
+        let family = &mut sec.format.font_id.family;
+        if matches!(family, FontFamily::Name(_)) && !defs.families.contains_key(family) {
+            *family = FontFamily::Proportional;
+        }
+    }
+}
+
 /// `ctx.fonts_mut(|f| f.layout_job(job))` for a read outside the walk.
 fn measured_layout(ctx: &egui::Context, mut job: egui::text::LayoutJob) -> Arc<egui::Galley> {
     use std::sync::atomic::Ordering;
-    // Defense-in-depth: if `ctx.set_fonts(...)` replaced egui's font definitions
-    // before dynamically registered `rbx:*` families were re-added, never pass an
-    // unbound `FontFamily::Name` into epaint (which panics in `FontsImpl::font`).
-    let has_named = job.sections.iter().any(|s| matches!(s.format.font_id.family, FontFamily::Name(_)));
-    if has_named {
-        ctx.fonts(|f| {
-            let defs = f.definitions();
-            for sec in &mut job.sections {
-                if matches!(sec.format.font_id.family, FontFamily::Name(_))
-                    && !defs.families.contains_key(&sec.format.font_id.family)
-                {
-                    sec.format.font_id.family = FontFamily::Proportional;
-                }
-            }
-        });
-    }
+    ctx.fonts(|f| bind_job(f.definitions(), &mut job));
     let key = egui::epaint::util::hash(&job);
     let generation = MEASURE_GEN.load(Ordering::Acquire);
     {
@@ -7776,6 +7788,49 @@ mod unbound_font_tests {
         );
         let galley = measured_layout(&ctx, job);
         assert!(galley.rect.width() > 0.0);
+    }
+
+    /// A font reset takes effect a pass after it is asked for: a face looked
+    /// up in between is found in the old definitions and gone from the new.
+    #[test]
+    fn a_face_dropped_by_a_font_reset_falls_back_then_returns() {
+        // (any TrueType font does: the family's file is served from memory)
+        let bytes = egui::FontDefinitions::default().font_data.into_values().next().expect("egui's font");
+        let pid = std::process::id();
+        // (served from memory, but parsed as a cloud asset: `asset_ref`)
+        let face = format!("rbxtemp://roblox.com/unbound-{pid}?id=1");
+        let json = format!("rbxtemp://rustudio/unbound-{pid}.json");
+        rustudio_core::assets::register_generated(&face, bytes.font.to_vec());
+        rustudio_core::assets::register_generated(
+            &json,
+            format!(r#"{{"faces":[{{"name":"Regular","weight":400,"style":"normal","assetId":"{face}"}}]}}"#).into_bytes(),
+        );
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let mut store = AssetStore::default();
+        let font = (json.clone(), 400, false);
+        let bound = FontFamily::Name(format!("rbx:{face}").into());
+        // One frame drawing a label in `font`; the family it got.
+        let mut frame = |reset: bool| {
+            let mut fam = FontFamily::Proportional;
+            ctx.run_ui(Default::default(), |ui| {
+                if reset {
+                    ui.ctx().set_fonts(egui::FontDefinitions::default());
+                }
+                fam = gui.family(ui.ctx(), &mut store, &font);
+                ui.ctx().fonts_mut(|f| f.row_height(&egui::FontId::new(20.0, fam.clone())));
+            })
+            .textures_delta
+            .clear();
+            fam
+        };
+        let until_bound = |frame: &mut dyn FnMut(bool) -> FontFamily| (0..8).any(|_| frame(false) == bound);
+        assert!(until_bound(&mut frame), "the face is drawn once registered");
+        assert_eq!(frame(true), bound, "the old definitions last until the next pass");
+        assert_eq!(frame(false), FontFamily::Proportional, "stands in while the face is added again");
+        assert!(until_bound(&mut frame), "the real face comes back");
+        rustudio_core::assets::unregister_generated(&face);
+        rustudio_core::assets::unregister_generated(&json);
     }
 }
 
