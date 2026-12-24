@@ -5169,11 +5169,13 @@ impl Document {
         }
     }
 
+    /// Renames an instance. A singleton keeps its class's name: Studio ignores
+    /// writes to `Terrain.Name` (no error, no Changed).
     pub fn rename(&mut self, r: Ref, name: &str) {
         let Some(inst) = self.dom.get_by_ref_mut(r) else {
             return;
         };
-        if inst.name == name {
+        if inst.name == name || (is_singleton(&inst.class) && name != inst.class.as_str()) {
             return;
         }
         let old = std::mem::replace(&mut inst.name, name.to_string());
@@ -9788,6 +9790,22 @@ mod spill_tests {
         let mut bytes = Vec::new();
         binary_to_writer(&mut bytes, &tmp, &[tr]).unwrap();
         assert!(doc.paste(&bytes, ws, "Paste").is_empty());
+    }
+
+    #[test]
+    fn terrain_singleton_keeps_its_name() {
+        let mut doc = Document::new_place();
+        let ws = doc.find_child(doc.dom.root_ref(), "Workspace").unwrap();
+        let terrain = doc.find_child(ws, "Terrain").unwrap();
+        let undo = doc.undo_len();
+        doc.rename(terrain, "Ground");
+        assert_eq!(doc.dom.get_by_ref(terrain).unwrap().name, "Terrain");
+        assert_eq!(doc.undo_len(), undo);
+
+        // A place saved with a renamed Terrain can still be put right.
+        doc.dom.get_by_ref_mut(terrain).unwrap().name = "Ground".into();
+        doc.rename(terrain, "Terrain");
+        assert_eq!(doc.dom.get_by_ref(terrain).unwrap().name, "Terrain");
     }
 
     #[test]
