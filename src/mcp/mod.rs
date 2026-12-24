@@ -401,6 +401,20 @@ impl Drop for Mcp {
 }
 
 impl Mcp {
+    /// Reads the settings kept in `file`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_settings(&mut self, file: Option<PathBuf>) {
+        self.settings = McpSettings::load(file.as_deref());
+        // A token or session id made now is kept, so a client's address and
+        // token stay valid after a restart.
+        if let Some(f) = &file {
+            if self.settings.identity_unsaved(f) {
+                let _ = self.settings.save(f);
+            }
+        }
+        self.settings_file = file;
+    }
+
     /// Reads the settings (once, at the first frame). `keep`: this run keeps
     /// settings (a person's run, not a test).
     fn init(&mut self, keep: bool) {
@@ -411,14 +425,7 @@ impl Mcp {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let file = if keep || std::env::var_os("RUSTUDIO_MCP_SETTINGS").is_some() { settings::path() } else { None };
-            self.settings = McpSettings::load(file.as_deref());
-            // A token made now is kept, so the snippet stays valid.
-            if let Some(f) = &file {
-                if !f.exists() {
-                    let _ = self.settings.save(f);
-                }
-            }
-            self.settings_file = file;
+            self.load_settings(file);
             self.env_port = std::env::var("RUSTUDIO_MCP").ok().and_then(|v| match v.trim() {
                 "" | "0" => None,
                 "1" => Some(self.settings.port),
