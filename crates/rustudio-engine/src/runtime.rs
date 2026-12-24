@@ -122,6 +122,9 @@ pub enum RepOp {
     /// A Sound's Played, Paused, Resumed or Stopped that a server's method
     /// fired: the client's copy fires it too, before the property changes
     /// that follow it (REE tools/parity/expected/loopback/sound_replication.txt).
+    /// Also two notes to the client that fire nothing by themselves, a
+    /// Player's "CharacterWrite" (`World::character_writes`) and a character
+    /// model's "CharacterEntered" (`RepMap::entered_character`).
     Event(Ref, &'static str),
     /// A server script's ParticleEmitter:Emit (its count) or :Clear (`None`).
     /// Every client repeats it on its own copy, in the order the calls were
@@ -557,6 +560,9 @@ side {
     /// The last Character the LocalPlayer had: ContextActionService's local
     /// tool events follow it while the Character reads nil (cas_tool_event).
     pub(crate) cas_character: Option<Ref>,
+    /// The LocalPlayer's Character, if it had no Humanoid when it was set and
+    /// none has come yet (world_camera.rs `character_set`).
+    pub(crate) awaits_humanoid: Option<Ref>,
     /// The timer flush's timeout point is still open for Heartbeat
     /// (`Runtime::step_tasks`, closed by `close_open_point`).
     pub open_point: bool,
@@ -2498,6 +2504,7 @@ impl World {
             time_advanced_this_frame: false,
             script_timeout: None,
             cas_character: None,
+            awaits_humanoid: None,
             open_point: false,
             realtime: false,
             display_command_as_4: false,
@@ -7183,6 +7190,13 @@ fn set_parent_opts(
         }
         if replicate {
             let (was, inside) = w.note_rep_rank(r, old);
+            // For the client's camera (`RepMap::entered_character`). Before the
+            // move, so the client knows by the time the model gets there.
+            if enters_ws && flags.has_humanoid && w.side == Side::Server && w.mode != RunMode::Edit {
+                for model in domains::world::camera::characters_with_humanoid_in(w.d(), desc_slice) {
+                    w.record(RepOp::Event(model, "CharacterEntered"));
+                }
+            }
             if was || inside {
                 w.record(RepOp::ParentTo(r, new_parent, inside));
             }
@@ -7384,6 +7398,11 @@ fn set_parent_opts(
     )?;
     for s in moved_sounds {
         domains::media::touch_sound(lua, s)?;
+    }
+    if is_client && not_edit && flags.has_humanoid {
+        // (for the server's moves, its "CharacterEntered" says so)
+        let entered = enters_ws && !matches!(pose, domains::world::part::EnterPose::Replicated);
+        domains::world::camera::humanoid_moved(lua, descendants.as_slice(), entered)?;
     }
     // After the hierarchy signals (Studio: an AncestryChanged handler on the Tool still
     // reads CanCollide true; EquipTool has returned with it false): the queued
@@ -20825,8 +20844,15 @@ impl Runtime {
             if w.d().exists(c) {
                 w.queue_scripts(c);
             }
-            if let Some(local) = w.local_character() {
+            let local = w.local_character();
+            if let Some(local) = local {
                 w.cas_character = Some(local);
+            }
+            drop(w);
+            if local == Some(c) {
+                if let Err(e) = domains::world::camera::character_set(&self.lua, c) {
+                    report(&self.lua, &e);
+                }
             }
         }
         if let (Some(h), Ok(mut w)) = (max_health, world(&self.lua)) {

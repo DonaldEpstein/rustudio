@@ -1487,6 +1487,24 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         ("Player", "Character") if world(lua)?.side == Side::Server && world(lua)?.mode != RunMode::Edit => {
             character_write(lua, r, value)
         }
+        // A LocalScript's write is the generic one. A camera with no subject
+        // takes the new character first [measured in Studio Play 2026-12-24:
+        // "CameraSubject, CameraType, Character"].
+        ("Player", "Character") if world(lua)?.mode != RunMode::Edit => {
+            let model = {
+                let w = world(lua)?;
+                let d = w.d();
+                let local = d.find_child(d.dom.root_ref(), "Players").and_then(|p| d.prop(p, "LocalPlayer"));
+                let new = local == Some(Variant::Ref(r));
+                opt_inst(value)
+                    .filter(|&m| new && d.prop(r, "Character") != Some(Variant::Ref(m)))
+                    .filter(|&m| d.class_of(m).is_some_and(|c| doc::is_a(&c, "Model")))
+            };
+            if let Some(m) = model {
+                super::world::camera::character_set(lua, m)?;
+            }
+            Ok(false)
+        }
         // Setting Player.Team [verified: matches Roblox]: the team
         // is only a way to set TeamColor and Neutral; the Team itself follows
         // from those (`relink_team`, run by their stores).
