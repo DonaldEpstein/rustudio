@@ -1066,12 +1066,14 @@
       }
     };
 
+    const autocompleteRowHeight = () => Math.max(20, Math.round(fontSizePx + 2.6));
+
     const positionAutocomplete = () => {
       if (!acOpen || acItems.length === 0) return;
       const { x, y } = measureCaretStagePos();
       const sw = stage.clientWidth || 300;
       const sh = stage.clientHeight || 200;
-      const rowH = Math.max(14, Math.round(fontSizePx + 2.6));
+      const rowH = autocompleteRowHeight();
       const visibleRows = Math.min(acItems.length, 5, Math.max(1, Math.floor((sh - 10) / rowH)));
       const pw = Math.min(Math.max(120, sw - 8), Math.round(20 * fontSizePx) + 2);
       const ph = visibleRows * rowH + 2;
@@ -1129,7 +1131,7 @@
         return;
       }
       message.hidden = true;
-      const rowH = Math.max(14, Math.round(fontSizePx + 2.6));
+      const rowH = autocompleteRowHeight();
       const iconPx = Math.max(10, Math.min(rowH - 2, Math.round(fontSizePx)));
       const frag = document.createDocumentFragment();
       for (let idx = 0; idx < acItems.length; idx++) {
@@ -1536,6 +1538,9 @@
         let start = pos;
         while (start > 0 && isIdentCont(ta.value.charCodeAt(start - 1))) start--;
         const typed = ta.value.slice(start, pos);
+        // A suggestion from the previous keystroke can still be visible
+        // when Enter finishes a block header. Let smart Enter indent it.
+        if (/^(then|do|else|repeat|end)$/.test(typed)) return false;
         if (typed === label) {
           const isDotMethod = item.kind === "M" && start > 0 && ta.value.charCodeAt(start - 1) === 46;
           if (!isDotMethod) return false;
