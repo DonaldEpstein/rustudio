@@ -104,7 +104,15 @@ pub fn local_references(dom: &WeakDom, roots: &[Ref]) -> Vec<LocalReference> {
         used.sort_by_key(|(key, _)| (key.ends_with("Content"), *key));
         let first = out.len();
         for (property, uri) in used {
-            if out[first..].iter().all(|l| l.uri != uri) {
+            // Skip Content twins of a legacy property already recorded for this
+            // instance with the same URI (e.g. MeshId + MeshContent), while
+            // keeping distinct PBR slots that happen to share an image URI.
+            let is_recorded_twin = out[first..].iter().any(|l| {
+                l.uri == uri
+                    && (doc::content_twin(&l.property) == Some(property)
+                        || doc::content_twin(property) == Some(l.property.as_str()))
+            });
+            if !is_recorded_twin {
                 out.push(LocalReference { instance: inst.referent(), property: property.into(), uri: uri.into() });
             }
         }
@@ -1751,15 +1759,25 @@ fn decode_data_uri(uri: &str) -> Option<Vec<u8>> {
 
 /// Base64 in the standard or URL alphabet, white space allowed.
 pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let non_ws = input.bytes().filter(|b| !b.is_ascii_whitespace()).count();
+    let mut out = Vec::with_capacity(non_ws / 4 * 3 + 3);
     let mut buf = 0u32;
     let mut bits = 0u32;
+    let mut data_chars = 0usize;
+    let mut pad_chars = 0usize;
     for b in input.bytes() {
         if b.is_ascii_whitespace() {
             continue;
         }
         if b == b'=' {
-            break;
+            pad_chars += 1;
+            if pad_chars > 2 {
+                return None;
+            }
+            continue;
+        }
+        if pad_chars > 0 {
+            return None;
         }
         let v = match b {
             b'A'..=b'Z' => (b - b'A') as u32,
@@ -1769,12 +1787,20 @@ pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
             b'/' | b'_' => 63,
             _ => return None,
         };
+        data_chars += 1;
         buf = (buf << 6) | v;
         bits += 6;
         if bits >= 8 {
             bits -= 8;
             out.push(((buf >> bits) & 0xFF) as u8);
         }
+    }
+    let rem = data_chars % 4;
+    if rem == 1 {
+        return None;
+    }
+    if pad_chars > 0 && (rem == 0 || rem + pad_chars != 4) {
+        return None;
     }
     Some(out)
 }

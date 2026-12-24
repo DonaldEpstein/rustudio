@@ -233,14 +233,17 @@ mod tests {
         let ed = &mut app.ed;
         let before = ed.game.doc.dom.descendants().count();
         let over = "A".repeat((MAX_DATA + 3).div_ceil(3) * 4);
+        let missing = std::env::temp_dir().join("rustudio-nowhere-missing-a.obj");
         for (args, says) in [
             (json!({}), "Pass \"file\""),
-            (json!({ "file": "/a.obj", "data": "AA==", "name": "a.obj" }), "not both"),
+            (json!({ "file": missing, "data": "AA==", "name": "a.obj" }), "not both"),
             (json!({ "file": "a.obj" }), "absolute path"),
-            (json!({ "file": "/nowhere/a.obj" }), "on the device it runs on"),
+            (json!({ "file": missing }), "on the device it runs on"),
             (json!({ "data": "AA==" }), "needs \"name\""),
             (json!({ "data": "AA==", "name": "a.exe" }), "can't be imported"),
             (json!({ "data": "not base64!", "name": "a.obj" }), "valid base64"),
+            (json!({ "data": "AA==garbage", "name": "a.obj" }), "valid base64"),
+            (json!({ "data": "A", "name": "a.obj" }), "valid base64"),
             (json!({ "data": over, "name": "a.obj" }), "over the 20 MiB"),
             (json!({ "data": "AAAA", "name": "a.png" }), ""),
             (json!({ "data": "AAAA", "name": "a.obj", "parent": "Workspace.Missing" }), "no child named"),
@@ -268,5 +271,24 @@ mod tests {
         };
         assert!(r.is_error && r.summary().contains("Play is running"), "{r:?}");
         ed.stop_play();
+    }
+
+    #[test]
+    fn local_references_keeps_distinct_pbr_slots_sharing_one_uri() {
+        use rbx_dom_weak::types::{Content, ContentId, Variant};
+        use rbx_dom_weak::InstanceBuilder;
+        let uri = "rbxtemp://import/shared-tex.png";
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let sa = dom.insert(
+            root,
+            InstanceBuilder::new("SurfaceAppearance")
+                .with_property("ColorMap", Variant::ContentId(ContentId::from(uri)))
+                .with_property("ColorMapContent", Variant::Content(Content::from_uri(uri)))
+                .with_property("EmissiveMaskContent", Variant::Content(Content::from_uri(uri))),
+        );
+        let refs = asset_import::local_references(&dom, &[sa]);
+        let props: Vec<&str> = refs.iter().map(|r| r.property.as_str()).collect();
+        assert_eq!(props, vec!["ColorMap", "EmissiveMaskContent"]);
     }
 }
