@@ -1784,7 +1784,24 @@ impl Game {
                     });
                 }
                 GuestAction::TextChat(line) => {
-                    if let Some(line) = line.carried(|c| self.server_of(c)) {
+                    if let Some(mut line) = line.carried(|c| self.server_of(c)) {
+                        if !matches!(line.kind.as_str(), "msg" | "cmd" | "whisper_open" | "legacy") {
+                            continue;
+                        }
+                        if line.raw_text.len() > 2048 || line.metadata.len() > 2048 || line.id.len() > 128 {
+                            continue;
+                        }
+                        if let Some(ch) = line.channel {
+                            if !self.doc.class_of(ch).is_some_and(|c| c == "TextChannel") {
+                                continue;
+                            }
+                        }
+                        // Never trust client-supplied pre-escaped RichText; compute from raw_text.
+                        line.text = line
+                            .raw_text
+                            .replace('&', "&amp;")
+                            .replace('<', "&lt;")
+                            .replace('>', "&gt;");
                         self.receive_chat(&line);
                     }
                 }
