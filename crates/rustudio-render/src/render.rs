@@ -1098,6 +1098,26 @@ pub mod gpu_check {
             alpha: 1.0,
             ..scene.parts[0].draw
         };
+
+        // A restored dock can show a plugin before the first world target exists.
+        let req = vf::Request {
+            size: [64, 64],
+            cam: Xform { pos: Vec3::new(0.0, 0.0, 10.0), rot: glam::Mat3::IDENTITY },
+            fov_y: 1.0,
+            ambient: [0.5; 3],
+            light: [1.0; 3],
+            light_dir: -Vec3::Y,
+            background: [0.0, 0.0, 0.0, 1.0],
+        };
+        let (preview, block) = (Ref::new(), Ref::new());
+        r.set_layer(block, Some(preview));
+        r.set_item(block, vec![host]);
+        r.render_viewport_frames(&rs, &std::collections::HashMap::from([(preview, req)]));
+        assert_eq!(r.vf.drawn, 1);
+        assert!(r.vf_texture(preview).is_some());
+        assert!(r.target_size().is_none());
+        r.remove_layered_item(block);
+
         let texture = PartDraw { custom_mesh: Some(plane), texture: Some(0), tex_mode: TexMode::Decal, cast_shadow: false, ..host };
         r.set_item(Ref::new(), vec![host, texture]);
         // Exercise water and glass depth plus a transparent instance
@@ -1246,15 +1266,6 @@ pub mod gpu_check {
         let (layer, part) = (Ref::new(), Ref::new());
         r.set_layer(part, Some(layer));
         r.set_item(part, vec![PartDraw { custom_mesh: None, ..scene.parts[0].draw }]);
-        let req = vf::Request {
-            size: [64, 64],
-            cam: Xform { pos: Vec3::new(0.0, 0.0, 10.0), rot: glam::Mat3::IDENTITY },
-            fov_y: 1.0,
-            ambient: [0.5; 3],
-            light: [1.0; 3],
-            light_dir: -Vec3::Y,
-            background: [0.0, 0.0, 0.0, 1.0],
-        };
         r.render_viewport_frames(&rs, &std::collections::HashMap::from([(layer, req)]));
         let main_vf_tex = r.vf_texture(layer).expect("the ViewportFrame was not drawn");
         // Detached PlayClient extra viewports keep isolated ViewportFrame layers and
@@ -12690,6 +12701,23 @@ impl Renderer {
         }
     }
 
+    fn glass_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        tight: bool,
+        color: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        let entries = [
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(color) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
+        ];
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("glass scene snapshot"), layout,
+            entries: if tight { &[] } else { &entries },
+        })
+    }
+
     fn try_make_target(&mut self, rs: &egui_wgpu::RenderState, size: [u32; 2], samples: u32) -> bool {
         self.ensure_pipelines(rs, samples);
         #[cfg(target_arch = "wasm32")]
@@ -12760,18 +12788,7 @@ impl Renderer {
         let glass_depth = glass_depth_tex.create_view(&Default::default());
         owned_textures.push(glass_depth_tex);
         let scene_copy_view = scene_copy.create_view(&Default::default());
-        let glass_entries: Vec<_> = if self.tight {
-            Vec::new()
-        } else {
-            vec![
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&scene_copy_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&glass_depth) },
-            ]
-        };
-        let glass_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("glass scene snapshot"), layout: &self.glass_layout,
-            entries: &glass_entries,
-        });
+        let glass_bg = Self::glass_group(device, &self.glass_layout, self.tight, &scene_copy_view, &glass_depth);
         let display = tex(
             "viewport",
             DISPLAY_FORMAT,
