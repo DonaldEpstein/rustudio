@@ -5140,6 +5140,25 @@ impl Document {
         }
     }
 
+    /// True when any step on the redo stack sets `MeshId`/`MeshContent` on `r`
+    /// to `uri`, so pending async mesh metadata survives Undo until Redo
+    /// restores it or a new edit clears the redo stack.
+    pub fn redo_sets_mesh_uri(&self, r: Ref, uri: &str) -> bool {
+        self.redo.iter().any(|cmd| {
+            cmd.changes.iter().any(|c| match c {
+                Change::Prop {
+                    r: cr,
+                    name,
+                    new: Some(v),
+                    ..
+                } if *cr == r && matches!(name.as_str(), "MeshId" | "MeshContent") => {
+                    content_string(Some(v.clone())).as_deref() == Some(uri)
+                }
+                _ => false,
+            })
+        })
+    }
+
     fn expand_recorded_twins(
         &self,
         changes: Vec<(Ref, Ustr, Option<Variant>, Variant)>,

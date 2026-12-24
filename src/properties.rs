@@ -1524,7 +1524,9 @@ impl PropertiesState {
         }
     }
 
-    /// Completes the MeshParts whose mesh has arrived, if they still show it.
+    /// Completes the MeshParts whose mesh has arrived, if they still show it
+    /// (keeping targets whose MeshId edit is currently undone on the redo stack
+    /// so Redo does not lose pending mesh metadata).
     fn poll_meshes(
         &mut self,
         doc: &mut doc::Document,
@@ -1538,7 +1540,10 @@ impl PropertiesState {
                 }
                 continue;
             }
-            item.targets.retain(|(r, _)| mesh_uri(doc, *r).as_deref() == Some(item.uri.as_str()));
+            item.targets.retain(|(r, _)| {
+                mesh_uri(doc, *r).as_deref() == Some(item.uri.as_str())
+                    || doc.redo_sets_mesh_uri(*r, &item.uri)
+            });
             if item.targets.is_empty() {
                 continue;
             }
@@ -1547,9 +1552,18 @@ impl PropertiesState {
                 rustudio_core::assets::Fetch::Unavailable(_) => {}
                 rustudio_core::assets::Fetch::Ready(bytes) => {
                     let Some(mesh) = SizedMesh::parse(&bytes) else { continue };
+                    let mut deferred = Vec::new();
                     for (r, collision) in item.targets {
-                        let changes = mesh.part_changes(doc, r, collision);
-                        doc.amend_props("Set MeshId", r, ustr("MeshId"), changes);
+                        if mesh_uri(doc, r).as_deref() == Some(item.uri.as_str()) {
+                            let changes = mesh.part_changes(doc, r, collision);
+                            doc.amend_props("Set MeshId", r, ustr("MeshId"), changes);
+                        } else if doc.redo_sets_mesh_uri(r, &item.uri) {
+                            deferred.push((r, collision));
+                        }
+                    }
+                    if !deferred.is_empty() {
+                        item.targets = deferred;
+                        self.pending_meshes.push(item);
                     }
                 }
             }
@@ -7578,6 +7592,39 @@ mod tests {
         type_mesh_id(&mut app, part, "rbxassetid://990250301");
         assert_eq!(app.ed.game.doc.place_revision, revision);
         assert!(app.ed.props.pending_meshes.is_empty());
+    }
+
+    #[test]
+    fn redo_after_undo_before_mesh_download_keeps_pending_metadata() {
+        use rbx_dom_weak::types::Variant;
+        use rustudio_core::assets::Fetch;
+        let ctx = egui::Context::default();
+        let (mut app, part) = editor_with_mesh_part(&ctx);
+        let mesh = std::sync::Arc::new(rustudio_physics::collision::l_prism_obj().into_bytes());
+        let expected_size = Some(Variant::Vector3(rustudio_core::math::rv3(
+            super::SizedMesh::parse(&mesh).unwrap().size,
+        )));
+
+        // Type an uncached mesh id, undo BEFORE it finishes downloading, let the
+        // poll run while undone, then redo and poll again.
+        type_mesh_id(&mut app, part, "rbxassetid://990250401");
+        app.ed.game.doc.undo();
+        app.ed.props.poll_meshes(&mut app.ed.game.doc, false, |_| Fetch::Pending);
+        assert_eq!(app.ed.props.pending_meshes.len(), 1, "must keep pending mesh while on redo stack");
+        // Even if the download finishes while undone, keep waiting for redo.
+        app.ed.props.poll_meshes(&mut app.ed.game.doc, false, |_| Fetch::Ready(mesh.clone()));
+        assert_eq!(app.ed.props.pending_meshes.len(), 1);
+        assert_eq!(own(&app, part, "InitialSize"), None);
+
+        // Redo restores the MeshId and the next poll populates InitialSize in that step.
+        app.ed.game.doc.redo();
+        app.ed.props.poll_meshes(&mut app.ed.game.doc, false, |_| Fetch::Ready(mesh.clone()));
+        assert!(app.ed.props.pending_meshes.is_empty());
+        assert_eq!(own(&app, part, "InitialSize"), expected_size);
+
+        // Undoing now clears both MeshId and InitialSize together.
+        app.ed.game.doc.undo();
+        assert_eq!((own(&app, part, "MeshId"), own(&app, part, "InitialSize")), (None, None));
     }
 
     #[test]
