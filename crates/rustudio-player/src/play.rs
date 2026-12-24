@@ -6172,6 +6172,7 @@ impl Game {
             self.warn("No character: the place has no Workspace to spawn it in");
             return;
         };
+        let appearance = self.takes_appearance(player);
         let (mut rig_type, colors, scales) = self.character_look();
         // StarterPlayer.StarterCharacter: a Model with a Humanoid is cloned
         // as every player's character, without their avatar (as on Roblox).
@@ -6274,12 +6275,14 @@ impl Game {
                         "(or says what failed); stop and press Play again after it.",
                     ));
                 }
-                self.dress_character(m);
+                if appearance {
+                    self.dress_character(m);
+                }
                 // (a load without the appearance has no Body Colors and no
                 // OriginalPosition on the root's RootAttachment: both come
                 // with the appearance; REE rigs.luau R15 body and Dress,
                 // loopback/character_r15, character_r15_motors)
-                if !self.takes_appearance(player) {
+                if !appearance {
                     let colors = self.doc.find_child(m, "BodyColors");
                     let original = named_child(&self.doc, m, "HumanoidRootPart")
                         .and_then(|r| named_child(&self.doc, r, "RootAttachment"))
@@ -6293,7 +6296,7 @@ impl Game {
                 if let Some(look) = self
                     .account
                     .avatar()
-                    .filter(|l| !l.emotes.is_empty() || l.spawn_effect.is_some())
+                    .filter(|l| appearance && (!l.emotes.is_empty() || l.spawn_effect.is_some()))
                     .cloned()
                 {
                     if let Some(h) = self.doc.dom.descendants_of(m).find(|i| i.class == "Humanoid").map(|i| i.referent()) {
@@ -6338,7 +6341,7 @@ impl Game {
         if rig_type == RigType::R15 && starter.is_none() {
             let rules = rustudio_engine::game_avatar::rules(&self.doc);
             let client = self.account.shared_client();
-            let mut packs = if rules.player_packs {
+            let mut packs = if rules.player_packs && appearance {
                 self.account.avatar().map(|l| l.animations.clone()).unwrap_or_default()
             } else {
                 Vec::new()
@@ -7234,7 +7237,10 @@ impl Game {
             let colors = rig::BodyColors { head: yellow, torso: blue, left_arm: yellow, right_arm: yellow, left_leg: green, right_leg: green };
             return (rig, colors, rig::Scales::default());
         }
-        match self.account.avatar() {
+        // (a load without the appearance is all Medium stone grey: Studio,
+        // LoadCharacterAppearance off, R6 and R15)
+        let plain = !self.takes_appearance(player);
+        match self.account.avatar().filter(|_| !plain) {
             Some(a) => (
                 rig,
                 a.colors,
@@ -7246,7 +7252,7 @@ impl Game {
             ),
             None => (
                 rig,
-                if rig == RigType::R15 {
+                if rig == RigType::R15 || plain {
                     rig::BodyColors {
                         head: [163, 162, 165],
                         torso: [163, 162, 165],
@@ -14009,6 +14015,64 @@ mod client_start_order_tests {
             assert(table.concat(_G.ready, ",") == "add=false,ready=true", table.concat(_G.ready, ","))
         "#), None);
         assert_eq!(game.run_luau(Side::Client, "assert(game.Players.LocalPlayer:HasAppearanceLoaded())"), None);
+    }
+
+    /// With `StarterPlayer.LoadCharacterAppearance` or the player's
+    /// `CanLoadCharacterAppearance` off, the character is the plain grey body
+    /// and nothing of the signed-in avatar is on it.
+    #[test]
+    fn a_character_without_the_appearance_is_plain_grey() {
+        use rbx_dom_weak::{types::Variant, ustr};
+        use rustudio_engine::rig::{BodyColors, RigType};
+        for rig in [RigType::R6, RigType::R15] {
+            let mut game = Game::new(None);
+            game.play_rig = Some(rig);
+            let red = [200, 20, 20];
+            game.account.set_test_avatar(rustudio_engine::avatar::AvatarLook {
+                user_id: 1,
+                r15: rig == RigType::R15,
+                colors: BodyColors { head: red, torso: red, left_arm: red, right_arm: red, left_leg: red, right_leg: red },
+                shirt: Some("rbxassetid://1".into()),
+                pants: Some("rbxassetid://2".into()),
+                emotes: vec![("Wave".into(), 3, 1)],
+                ..Default::default()
+            });
+            game.doc.ensure_services();
+            let root = game.doc.dom.root_ref();
+            let sp = game.doc.find_child(root, "StarterPlayer").unwrap();
+            game.doc
+                .dom
+                .get_by_ref_mut(sp)
+                .unwrap()
+                .properties
+                .insert(ustr("LoadCharacterAppearance"), Variant::Bool(false));
+            game.start_play_joined();
+            tick(&mut game, 30);
+            let look = |game: &mut Game, setup: &str, plain: bool| {
+                assert_eq!(game.run_luau(Side::Server, &format!("{setup}\ngame.Players:GetPlayers()[1]:LoadCharacter()")), None);
+                tick(game, 30);
+                let check = format!(
+                    r#"
+                        local plain, c = {plain}, game:GetService("Players"):GetPlayers()[1].Character
+                        local color = plain and Color3.fromRGB(163, 162, 165) or Color3.fromRGB(200, 20, 20)
+                        for _, v in c:GetChildren() do
+                            if v:IsA("BasePart") and v.Name ~= "HumanoidRootPart" then
+                                assert(v.Color == color, v.Name .. " is " .. v.Color:ToHex())
+                            end
+                        end
+                        for _, class in {{"Shirt", "Pants", "BodyColors"}} do
+                            assert((c:FindFirstChildOfClass(class) == nil) == plain, class)
+                        end
+                        assert((c.Humanoid:FindFirstChildOfClass("HumanoidDescription") == nil) == plain, "description")
+                    "#
+                );
+                assert_eq!(game.run_luau(Side::Server, &check), None, "{rig:?} server, {setup}");
+                assert_eq!(game.run_luau(Side::Client, &check), None, "{rig:?} client, {setup}");
+            };
+            look(&mut game, "", true);
+            look(&mut game, "game.StarterPlayer.LoadCharacterAppearance = true", false);
+            look(&mut game, "game.Players:GetPlayers()[1].CanLoadCharacterAppearance = false", true);
+        }
     }
 
     #[test]
