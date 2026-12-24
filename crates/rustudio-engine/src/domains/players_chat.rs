@@ -2808,6 +2808,53 @@ mod tests {
         assert_eq!(res, r##"<font color="#6b327c">Builder:</font>|<font color="#ff0000">OnRed:</font>"##);
     }
 
+    /// As in Studio, SendAsync returns at once for a line and doesn't return
+    /// for a command, whose thread isn't kept.
+    #[test]
+    fn send_async_of_a_command_does_not_return() {
+        let mut doc = Document::new_place();
+        doc.ensure_services();
+        let players = doc.find_child(doc.dom.root_ref(), "Players").unwrap();
+        doc.dom.insert(players, rbx_dom_weak::InstanceBuilder::new("Player").with_name("Me").with_property("UserId", 5i64));
+        let rt = Runtime::new().expect("runtime");
+        let mut w = World::new(doc, RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().expect("globals");
+        rt.lua
+            .load(
+                r#"
+                local T = game:GetService("TextChatService")
+                local channel = Instance.new("TextChannel")
+                channel.Parent = T
+                local command = Instance.new("TextChatCommand")
+                command.PrimaryAlias = "/do"
+                command.Parent = T
+                returned, threads = {}, setmetatable({}, { __mode = "v" })
+                for _, text in { "words", "/do it" } do
+                    threads[text] = task.spawn(function()
+                        channel:SendAsync(text)
+                        table.insert(returned, text)
+                    end)
+                end
+                "#,
+            )
+            .exec()
+            .expect("sends");
+        let sent: Vec<String> = take_outgoing(&rt.lua).into_iter().map(|m| m.kind).collect();
+        assert!(sent.contains(&"cmd".to_string()), "{sent:?}");
+        for _ in 0..3 {
+            rt.resume_legacy(30.0);
+            rt.dispatch();
+        }
+        rt.lua.gc_collect().unwrap();
+        rt.lua.gc_collect().unwrap();
+        rt.lua
+            .load("assert(table.concat(returned, ',') == 'words', table.concat(returned, ',')) assert(threads['/do it'] == nil, 'kept')")
+            .exec()
+            .unwrap();
+    }
+
     #[test]
     fn player_team_and_team_color_sync() {
         let mut doc = Document::new_place();
