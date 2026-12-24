@@ -29,6 +29,7 @@ mod badges;
 pub mod bridge;
 mod bee;
 mod exec;
+mod import;
 #[cfg(not(target_arch = "wasm32"))]
 mod monetization;
 #[cfg(not(target_arch = "wasm32"))]
@@ -278,6 +279,9 @@ pub(crate) enum Op {
     Input { until: f32 },
     /// A place opening (live: a Team Create join).
     Load { live: bool, frames: u32 },
+    /// A local model, image or sound decoding on a background thread; pasted
+    /// into document `doc_id` when it is done.
+    Import { rx: Receiver<Result<rbx_dom_weak::WeakDom, String>>, parent: rbx_dom_weak::types::Ref, doc_id: u64, name: String },
     /// `failed_before`: the session's sync_failed when the wait began.
     TcWait { quiet: f32, out_from: u64, failed_before: bool },
     /// Asset upload running on a background thread.
