@@ -628,7 +628,7 @@ pub(crate) struct ServerPhase {
     npc_events: Vec<npc::NpcEvent>,
     /// Per-client humanoid transition events (one per stepped player character).
     hum_events: Vec<HumPhaseEvents>,
-    server_out: (Vec<Ref>, Vec<Ref>),
+    server_out: (Vec<Ref>, Vec<(Ref, u64)>),
     sim_frames: Option<u32>,
 }
 
@@ -10166,7 +10166,11 @@ impl Game {
             self.swap_client(idx);
             let (due, loads) = self.play.as_ref().map_or((false, Vec::new()), |s| {
                 let due = s.respawn_at.is_some_and(|t| s.time >= t);
-                let loads: Vec<Ref> = reload.iter().copied().filter(|&p| client_count == 1 || p == s.player).collect();
+                let loads: Vec<(Ref, u64)> = reload
+                    .iter()
+                    .copied()
+                    .filter(|&(p, _)| client_count == 1 || p == s.player)
+                    .collect();
                 (due, loads)
             });
             if due || !loads.is_empty() {
@@ -10175,8 +10179,8 @@ impl Game {
             if !loads.is_empty() {
                 // (what LoadCharacter waits for with immediate signals)
                 self.with_side(Side::Server, |rt, _, _| {
-                    for player in loads {
-                        rt.fire(player, "__rs_character_loaded", Vec::new());
+                    for (player, seq) in loads {
+                        rt.fire(player, "__rs_character_loaded", vec![Value::Integer(seq as i64)]);
                     }
                     rt.dispatch();
                 });

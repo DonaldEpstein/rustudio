@@ -385,6 +385,7 @@ end
 -- immediate signals the whole spawn is over by then, its handlers run and the
 -- PlayerGui reset; with deferred ones it returns before any handler (measured
 -- in Studio Play 2026-12-22).
+local next_load_seq = 0
 local function load_character(self, desc)
 	if not on_server() then fail("LoadCharacter can only be called by the backend server") end
 	if not is_a(self, "Player") then fail("Expected ':' not '.' calling member function LoadCharacter") end
@@ -415,7 +416,9 @@ local function load_character(self, desc)
 			end
 		end
 	end)
-	R.load_character(self)
+	next_load_seq += 1
+	local my_seq = next_load_seq
+	R.load_character(self, my_seq)
 	if side() == "Run" then
 		-- A Run (F8) session has no character pipeline.
 		local t0 = os.clock()
@@ -429,8 +432,18 @@ local function load_character(self, desc)
 	-- caller reads it where it was put; REE loopback/character_load "no
 	-- appearance: true, waits no frame", character_r15 "root at 0.000 103.010")
 	if not done then
-		local spawned = if R.defers("CharacterAdded") then self.CharacterAdded else __rs_new_signal(self, "__rs_character_loaded")
-		spawned:Wait()
+		if R.defers("CharacterAdded") then
+			self.CharacterAdded:Wait()
+		else
+			-- Wait for our own sequence so a nested LoadCharacter() from a
+			-- CharacterAdded / CharacterRemoving handler isn't woken by the
+			-- outer respawn finishing on the current frame.
+			local spawned = __rs_new_signal(self, "__rs_character_loaded")
+			while true do
+				local seq = spawned:Wait()
+				if seq == my_seq or seq == nil or self.Parent == nil then break end
+			end
+		end
 	end
 end
 M.LoadCharacter = function(self) load_character(self) end

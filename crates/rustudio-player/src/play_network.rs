@@ -5987,6 +5987,51 @@ mod parallel_solo_parity_tests {
         }
     }
 
+    /// A nested `Player:LoadCharacter()` called inside `CharacterAdded` under
+    /// Immediate signals must wait for its own second spawn rather than waking
+    /// up when the outer respawn completes on the same frame.
+    #[test]
+    fn parallel_solo_nested_load_character_waits_for_its_own_spawn() {
+        let kb = PlayKeyboard::unfocused();
+        let mut pair = LocalSoloPair::new(|doc| {
+            let ws = doc.workspace().unwrap();
+            let mode = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1));
+            doc.dom.get_by_ref_mut(ws).unwrap().properties.insert(ustr("SignalBehavior2"), mode);
+        });
+        pair.wait_character();
+        const SCRIPT: &str = r#"
+            local p = game:GetService("Players"):GetPlayers()[1]
+            local events = {}
+            _G.events = events
+            local spawns = 0
+            local first_char = nil
+            p.CharacterAdded:Connect(function(c)
+                spawns += 1
+                table.insert(events, "added" .. spawns)
+                if spawns == 1 then
+                    first_char = c
+                    task.spawn(function()
+                        p:LoadCharacter()
+                        assert(p.Character ~= first_char, "nested LoadCharacter returned before the second spawn")
+                        assert(spawns >= 2, "nested LoadCharacter returned with spawns=" .. tostring(spawns))
+                        table.insert(events, "inner_returned")
+                    end)
+                end
+            end)
+            p:LoadCharacter()
+            table.insert(events, "outer_returned")
+        "#;
+        assert_eq!(pair.host.run_luau(Side::Server, SCRIPT), None);
+        for _ in 0..60 {
+            pair.step(&kb);
+        }
+        let check = r#"
+            local got = table.concat(_G.events, " ")
+            assert(got == "added1 outer_returned added2 inner_returned", got)
+        "#;
+        assert_eq!(pair.host.run_luau(Side::Server, check), None);
+    }
+
     #[test]
     fn parallel_solo_guest_plays_autoplay_and_server_triggered_sounds() {
         let mut pair = LocalSoloPair::new(|doc| {

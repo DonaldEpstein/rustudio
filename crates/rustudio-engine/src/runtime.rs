@@ -713,8 +713,9 @@ side {
     /// Humanoids walking to a MoveTo point (or WalkToPoint) this side asked
     /// for: a script's move of one's root part stops the walk.
     pub walking: rustc_hash::FxHashSet<Ref>,
-    /// Players that asked for a new character (Player:LoadCharacter).
-    pub load_character: Vec<Ref>,
+    /// Players that asked for a new character (Player:LoadCharacter), paired
+    /// with a per-call sequence number so nested loads don't wake prematurely.
+    pub load_character: Vec<(Ref, u64)>,
     /// `Player:Kick` requests `(player_ref, message)` from this VM's scripts.
     /// Per VM, so a kick from a stopping session (e.g. `PlayerRemoving` ->
     /// session end -> `Kick`) or a parallel test VM can never leak into
@@ -12892,7 +12893,7 @@ fn call_method_routed(
             one(opt_ref_value(lua, found)?)
         }
         "LoadCharacter" => {
-            world(lua)?.load_character.push(this);
+            world(lua)?.load_character.push((this, 0));
             none()
         }
         // Studio's edit DataModel (measured with a plugin, 0.747): IsEdit,

@@ -1947,9 +1947,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     r.set(
         "load_character",
-        lua.create_function(|lua, p: Value| {
+        lua.create_function(|lua, (p, seq): (Value, Option<u64>)| {
             if let Some(p) = opt_inst(&p) {
-                world(lua)?.load_character.push(p);
+                world(lua)?.load_character.push((p, seq.unwrap_or(0)));
             }
             Ok(())
         })?,
