@@ -123,8 +123,20 @@ pub enum RepOp {
     /// fired: the client's copy fires it too, before the property changes
     /// that follow it (REE tools/parity/expected/loopback/sound_replication.txt).
     Event(Ref, &'static str),
+    /// A server script's ParticleEmitter:Emit (its count) or :Clear (`None`).
+    /// Every client repeats it on its own copy, in the order the calls were
+    /// made [measured in Studio Play 2026-12-22].
+    Particles(Ref, Option<u32>),
     /// A streaming center registered by the server for one player.
     ReplicationFocus(Ref, Ref, bool),
+}
+
+/// ParticleEmitter:Emit (its count) or :Clear (`None`) on document `id`.
+fn particle_call(id: u64, r: Ref, call: Option<u32>) {
+    match call {
+        Some(n) => rustudio_render::effects::emit(id, r, n),
+        None => rustudio_render::effects::clear(id, r),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -329,6 +341,9 @@ pub struct PlayPeer {
     /// The Sound events (Played, Paused, Resumed, Stopped) replication fired
     /// on this replica, in order, for the guest (`RepOp::Event`).
     pub sound_events: Vec<(Ref, &'static str)>,
+    /// The server's Emit and Clear calls that reached this replica, in order,
+    /// to pass on to the guest (`RepOp::Particles`).
+    pub particles: Vec<(Ref, Option<u32>)>,
     /// Preserve the distinction between explicit property writes and
     /// batched solver motion across the filtered document journal.
     pub authored_poses: HashSet<Ref>,
@@ -701,6 +716,8 @@ side {
     pub topbar_inset: Option<LRect>,
     /// Current Enum.HumanoidStateType name per Humanoid (Humanoid:GetState).
     pub humanoid_states: HashMap<Ref, &'static str>,
+    /// The players' Humanoids whose Died has fired for this side's scripts.
+    pub died_told: HashSet<Ref>,
     /// Humanoid:SetStateEnabled(state, false) per Humanoid (state names).
     pub states_disabled: HashMap<Ref, HashSet<String>>,
     /// PhysicsService collision groups: one table per Play session, shared
@@ -2536,6 +2553,7 @@ impl World {
             topbar_off: false,
             topbar_inset: None,
             humanoid_states: HashMap::new(),
+            died_told: HashSet::new(),
             states_disabled: HashMap::new(),
             groups: rustudio_core::collision_groups::shared(),
             avatar: None,
@@ -2849,6 +2867,7 @@ impl World {
                     peer.attributes.entry(r).or_default().insert(key);
                 }
                 RepOp::Event(r, name) => peer.sound_events.push((r, name)),
+                RepOp::Particles(r, call) => peer.particles.push((r, call)),
                 _ => {}
             }
         }
@@ -4187,7 +4206,7 @@ fn stored_color_for(class: &str, prop: &str, c: Color3, uint8: bool) -> Variant 
     if class == "Folder" && prop == "IconTint" {
         let [r, g, b] = doc::folder_icon_rgb(c).map(|v| v as f32 / 255.);
         Variant::Color3(Color3::new(r, g, b))
-    } else if class == "SurfaceAppearance" && prop == "Color" {
+    } else if class == "SurfaceAppearance" && matches!(prop, "Color" | "EmissiveTint") {
         let clamp = |v: f32| if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
         Variant::Color3(Color3::new(clamp(c.r), clamp(c.g), clamp(c.b)))
     } else if uint8 {
@@ -14095,8 +14114,9 @@ impl Runtime {
         // `Vector3.new` is Luau's vector constructor (the LBF_VECTOR fastcall:
         // no call into the engine for `Vector3.new(x, y, z)` with numbers),
         // and these globals stay mutable (not cached as imports).
-        // (bytecode_cache::compiler: the same settings for its cached scripts)
-        lua.set_compiler(crate::bytecode_cache::compiler());
+        // (bytecode_cache::compiler: the same settings for its cached scripts;
+        // library_compiler: them too, until the VM is installed)
+        lua.set_compiler(crate::bytecode_cache::library_compiler());
         lua.set_app_data(Sched::default());
         lua.set_app_data(Signals::default());
         lua.set_app_data(signal_timing::Reentry::default());
@@ -14160,6 +14180,7 @@ impl Runtime {
         let rt = Runtime { lua, shared, callbacks };
         rustudio_core::load_trace::mark("runtime: hooks");
         rt.install(actor).map_err(|e| describe_error(&e))?;
+        rt.lua.set_compiler(crate::bytecode_cache::compiler());
         rustudio_core::load_trace::mark("runtime: installed");
         Ok(rt)
     }
@@ -16336,13 +16357,14 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         g.set(
             "__rs_particles",
             lua.create_function(|lua, (inst, n): (LInst, f64)| {
-                let Some(id) = world(lua)?.doc.as_ref().map(|d| d.id) else {
+                let mut w = world(lua)?;
+                let Some(id) = w.doc.as_ref().map(|d| d.id) else {
                     return Ok(());
                 };
-                if n < 0.0 {
-                    rustudio_render::effects::clear(id, inst.0);
-                } else {
-                    rustudio_render::effects::emit(id, inst.0, n.min(100_000.0) as u32);
+                let call = (n >= 0.0).then(|| n.min(100_000.0) as u32);
+                particle_call(id, inst.0, call);
+                if w.side == Side::Server {
+                    w.record(RepOp::Particles(inst.0, call));
                 }
                 Ok(())
             })?,
@@ -16953,11 +16975,28 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         if let Ok(mut w) = world(&self.lua) {
             w.core_scripts = installed;
         }
-        match start_core_script(&self.lua, "StarterScript", Ref::none()) {
+        // Their first run makes a heap that nearly all stays: collecting while
+        // it grows walked the same live objects over and over (a seventh of
+        // the run). The frames after it collect as always.
+        self.set_collecting(false);
+        let started = start_core_script(&self.lua, "StarterScript", Ref::none());
+        self.set_collecting(true);
+        match started {
             Ok(Some(_)) => Ok(()),
             Ok(None) => Err("the data model patch has no StarterScript".into()),
             Err(e) => Err(describe_error(&e)),
         }
+    }
+
+    /// Stops this VM's garbage collection, or lets it go on from here.
+    fn set_collecting(&self, on: bool) {
+        let what = if on { mlua::ffi::LUA_GCRESTART } else { mlua::ffi::LUA_GCSTOP };
+        // SAFETY: lua_gc takes this VM's own state and touches no stack slot.
+        let _ = unsafe {
+            self.lua.exec_raw::<()>((), |state| {
+                mlua::ffi::lua_gc(state, what, 0);
+            })
+        };
     }
 
     /// Initial replication completion is a one-way transition per client.
@@ -16991,6 +17030,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         for script in pending {
             self.start_collected(script);
         }
+        rustudio_core::load_trace::mark("session: place's client scripts started");
     }
 
     /// Starts a script Play collected, if it is still somewhere it runs, as
@@ -17116,6 +17156,11 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
     /// the first script query.
     pub fn warm_queries(&self) {
         ext::warm_queries(&self.lua);
+    }
+
+    /// `warm_queries` with the parts made elsewhere.
+    pub fn set_query_parts(&self, made: ext::QueryParts) {
+        ext::set_query_parts(&self.lua, made);
     }
 
     pub fn fire(&self, r: Ref, name: &str, args: Vec<Value>) {
@@ -18183,6 +18228,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 w.destroyed.remove(x);
                 w.velocities.remove(x);
                 w.humanoid_states.remove(x);
+                w.died_told.remove(x);
                 w.states_disabled.remove(x);
                 w.desc_rig.remove(x);
                 w.listening.remove(x);
@@ -20670,10 +20716,11 @@ impl Runtime {
     }
 
     fn apply_prop_opts(&self, r: Ref, name: &str, v: Variant, pose_joints: bool) {
-        // A Humanoid's Health from the server fires HealthChanged here, and
-        // a player's character's Died when it reaches 0 (another Humanoid's
-        // Died comes with its Dead state: REE tools/parity/expected/loopback/
-        // humanoid_replication.txt, "rootless" never dies).
+        // A Humanoid's Health from the server fires HealthChanged here. Died
+        // comes with the Dead state (REE
+        // tools/parity/expected/loopback/humanoid_replication.txt, "rootless"
+        // never dies), except for a player's character the session doesn't
+        // step, whose Died fires here.
         let health = (name == "Health")
             .then(|| {
                 let w = world(&self.lua).ok()?;
@@ -20788,7 +20835,7 @@ impl Runtime {
         if let (Some((old, new, character)), Ok(mut w)) = (health, world(&self.lua)) {
             if new != old {
                 w.fire(r, "HealthChanged", vec![Value::Number(new as f64)]);
-                if character && new <= 0.0 && old > 0.0 {
+                if character && new <= 0.0 && old > 0.0 && !domains::anim::session_steps(&self.lua, r) {
                     w.fire(r, "Died", vec![]);
                 }
             }
@@ -20858,6 +20905,14 @@ impl Runtime {
             if let (Ok(s), Ok(mut w)) = (lua.create_string("Name"), world(lua)) {
                 w.property_changed(r, "Name", Value::String(s));
             }
+        }
+    }
+
+    /// Repeats a server script's Emit or Clear on a guest's copy
+    /// (`RepOp::Particles`).
+    pub fn apply_particles(&self, r: Ref, call: Option<u32>) {
+        if let Some(id) = self.world_mut().and_then(|w| w.doc.as_ref().map(|d| d.id)) {
+            particle_call(id, r, call);
         }
     }
 
@@ -24437,6 +24492,133 @@ mod legacy_tests {
     }
 
     #[test]
+    fn surface_appearance_properties_roundtrip_and_security() {
+        // 1. Game script (identity 2): R/W for public properties, security gates
+        //    for PluginSecurity (*Map / *Content writes) and TexturePack*.
+        let out = run(r#"
+            local sa = Instance.new("SurfaceAppearance")
+            assert(sa.ResampleMode == Enum.ResamplerMode.Default, "default ResampleMode")
+            sa.ResampleMode = Enum.ResamplerMode.Pixelated
+            assert(sa.ResampleMode == Enum.ResamplerMode.Pixelated, "set ResampleMode")
+
+            assert(sa.AlphaMode == Enum.AlphaMode.Overlay, "default AlphaMode")
+            for _, mode in { Enum.AlphaMode.Transparency, Enum.AlphaMode.TintMask, Enum.AlphaMode.Opaque, Enum.AlphaMode.Overlay } do
+                sa.AlphaMode = mode
+                assert(sa.AlphaMode == mode, "AlphaMode " .. tostring(mode))
+            end
+
+            sa.Color = Color3.new(2, -1, 0.25)
+            assert(sa.Color.R == 1 and sa.Color.G == 0 and math.abs(sa.Color.B - 0.25) < 1e-5, "Color clamp")
+            sa.Color = Color3.new(0/0, 0.5, 1)
+            assert(sa.Color.R == 0, "Color NaN clamp")
+
+            sa.EmissiveStrength = -3
+            assert(sa.EmissiveStrength == 0, "EmissiveStrength negative clamp")
+            sa.EmissiveStrength = 0/0
+            assert(sa.EmissiveStrength == 0, "EmissiveStrength NaN clamp")
+            sa.EmissiveStrength = 4.5
+            assert(math.abs(sa.EmissiveStrength - 4.5) < 1e-5, "EmissiveStrength set")
+
+            sa.EmissiveTint = Color3.new(3, -2, 0.5)
+            assert(sa.EmissiveTint.R == 1 and sa.EmissiveTint.G == 0 and math.abs(sa.EmissiveTint.B - 0.5) < 1e-5, "EmissiveTint clamp")
+            sa.EmissiveTint = Color3.new(0/0, 0.25, 0.75)
+            assert(sa.EmissiveTint.R == 0, "EmissiveTint NaN clamp")
+
+            -- Legacy ContentId maps: read & write need PluginSecurity.
+            for _, prop in { "ColorMap", "NormalMap", "MetalnessMap", "RoughnessMap" } do
+                local ok_r = pcall(function() return sa[prop] end)
+                local ok_w = pcall(function() sa[prop] = "rbxassetid://123" end)
+                assert(not ok_r, prop .. " read should require PluginSecurity")
+                assert(not ok_w, prop .. " write should require PluginSecurity")
+            end
+            -- *Content maps: script-readable, write needs PluginSecurity.
+            for _, prop in { "ColorMapContent", "NormalMapContent", "MetalnessMapContent", "RoughnessMapContent", "EmissiveMaskContent" } do
+                local ok_r, v = pcall(function() return sa[prop] end)
+                assert(ok_r and typeof(v) == "Content", prop .. " should be script-readable Content")
+                local ok_w = pcall(function() sa[prop] = Content.fromUri("rbxassetid://123") end)
+                assert(not ok_w, prop .. " write should require PluginSecurity")
+            end
+            -- TexturePack / TexturePackContent: not accessible to game scripts.
+            for _, prop in { "TexturePack", "TexturePackContent" } do
+                local ok_r = pcall(function() return sa[prop] end)
+                local ok_w = pcall(function() sa[prop] = "rbxassetid://123" end)
+                assert(not ok_r and not ok_w, prop .. " should be denied to scripts")
+            end
+            print("sa_game_ok")
+        "#);
+        assert!(out.iter().any(|(_, t)| t.starts_with("sa_game_ok")), "game script check failed: {out:?}");
+
+        // 2. Plugin identity (5): *Map and *MapContent are one value, and writing
+        //    an EditableImage Content clears legacy ContentId so it isn't shadowed.
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let part = doc.insert(ws, InstanceBuilder::new("MeshPart").with_name("SAHost"));
+        let _sa = doc.insert(part, InstanceBuilder::new("SurfaceAppearance").with_name("SA"));
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(doc, RunMode::Edit);
+        w.side = Side::Server;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        security::set_current(&rt.lua, security::PLUGIN_IDENT);
+        let res = rt.lua.load(r#"
+            local sa = workspace.SAHost.SA
+            sa.ColorMap = "rbxassetid://1111"
+            assert(sa.ColorMap == "rbxassetid://1111")
+            assert(sa.ColorMapContent.Uri == "rbxassetid://1111")
+            sa.NormalMapContent = Content.fromUri("rbxassetid://2222")
+            assert(sa.NormalMap == "rbxassetid://2222")
+            assert(sa.NormalMapContent.Uri == "rbxassetid://2222")
+
+            local img = game:GetService("AssetService"):CreateEditableImage({ Size = Vector2.new(2, 2) })
+            sa.ColorMapContent = Content.fromObject(img)
+            assert(sa.ColorMapContent.Object == img)
+            assert(sa.ColorMap == "", "object Content should clear legacy ColorMap, got " .. tostring(sa.ColorMap))
+            img:DrawRectangle(Vector2.new(0, 0), Vector2.new(2, 2), Color3.new(1, 0, 0), 0, Enum.ImageCombineType.Overwrite)
+
+            -- TexturePack still denied to plugins (RobloxScriptSecurity / RobloxSecurity).
+            local ok_tp_r = pcall(function() return sa.TexturePack end)
+            local ok_tp_w = pcall(function() sa.TexturePack = "rbxassetid://999" end)
+            assert(not ok_tp_r and not ok_tp_w, "TexturePack must stay engine-only")
+            return true
+        "#).eval::<bool>();
+        assert_eq!(res.unwrap(), true);
+
+        // 3. Load / save XML round-trip (including ResampleMode, Emissive*, TexturePack).
+        let mut save_doc = Document::new_place();
+        let ws2 = save_doc.default_parent();
+        let host2 = save_doc.insert(ws2, InstanceBuilder::new("MeshPart").with_name("PackHost"));
+        save_doc.insert(
+            host2,
+            InstanceBuilder::new("SurfaceAppearance")
+                .with_name("SavedSA")
+                .with_property("ResampleMode", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)))
+                .with_property("AlphaMode", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(3)))
+                .with_property("Color", Variant::Color3(Color3::new(0.2, 0.4, 0.6)))
+                .with_property("EmissiveStrength", Variant::Float32(3.5))
+                .with_property("EmissiveTint", Variant::Color3(Color3::new(0.8, 0.5, 0.1)))
+                .with_property("EmissiveMaskContent", Variant::Content(rbx_dom_weak::types::Content::from_uri("rbxassetid://5555")))
+                .with_property("TexturePack", Variant::ContentId(ContentId::from("rbxassetid://7777"))),
+        );
+        let mut xml = Vec::new();
+        rbx_xml::to_writer_default(&mut xml, &save_doc.dom, save_doc.dom.root().children()).unwrap();
+        let loaded = Document::from_place_bytes(&xml, "sa".into()).unwrap();
+        let ws_l = loaded.find_child(loaded.dom.root_ref(), "Workspace").unwrap();
+        let host_l = loaded.find_child(ws_l, "MeshPart").unwrap();
+        let sa_l = loaded.find_child(host_l, "SurfaceAppearance").unwrap();
+        assert_eq!(rustudio_render::scene::enum_u32(loaded.prop(sa_l, "ResampleMode")), Some(1));
+        assert_eq!(rustudio_render::scene::enum_u32(loaded.prop(sa_l, "AlphaMode")), Some(3));
+        assert_eq!(rustudio_core::doc::f32_of(loaded.prop(sa_l, "EmissiveStrength")), Some(3.5));
+        assert_eq!(
+            rustudio_core::doc::content_string(loaded.prop(sa_l, "EmissiveMaskContent")).as_deref(),
+            Some("rbxassetid://5555"),
+        );
+        assert_eq!(
+            rustudio_core::doc::content_string(loaded.prop(sa_l, "TexturePack")).as_deref(),
+            Some("rbxassetid://7777"),
+        );
+    }
+
+    #[test]
     fn clear_all_children_last_first_and_destroy_detaches_all() {
         let out = run("local f = Instance.new('Folder', workspace)\n\
             for _, n in {'A', 'B', 'C'} do local x = Instance.new('Folder') x.Name = n x.Parent = f end\n\
@@ -24833,6 +25015,44 @@ mod weld_offset_tests {
             print("SUSPENSION", "ok")
         "#);
         assert_eq!(line(&out, "SUSPENSION"), "ok");
+    }
+
+    /// A Weld added between two parts that a Motor6D already joins holds them
+    /// from then on (`body::outranked_joint`), whether or not more parts hang
+    /// on the one that moves. The assembly keeps its root, which is not the
+    /// Massless part.
+    #[test]
+    fn a_weld_takes_over_from_the_motor_between_its_parts() {
+        let out = run(|_| {}, r#"
+            for _, hung in {false, true} do
+                local function part(name)
+                    local p = Instance.new("Part")
+                    p.Name, p.Size, p.CFrame = name, Vector3.new(2, 2, 1), CFrame.new(0, 100, 0)
+                    p.Parent = workspace
+                    return p
+                end
+                local function join(kind, a, b, c0)
+                    local w = Instance.new(kind)
+                    w.C0 = c0
+                    w.Part0, w.Part1 = a, b
+                    w.Parent = a
+                    return w
+                end
+                local root, torso = part("HumanoidRootPart"), part("Torso")
+                root.Massless = true
+                local motor = join("Motor6D", root, torso, CFrame.new(0, -3, 0))
+                if hung then
+                    join("Weld", root, part("Hung"), CFrame.new(0, 1, 0))
+                end
+                local at = torso.CFrame
+                assert((root.Position - torso.Position - Vector3.new(0, 3, 0)).Magnitude < 0.001, "joined by the motor")
+                join("Weld", torso, root, CFrame.new())
+                assert(torso.CFrame == at, "the torso moved")
+                assert((root.Position - torso.Position).Magnitude < 0.001, tostring(hung) .. " " .. tostring(root.Position))
+            end
+            print("WELD", "ok")
+        "#);
+        assert_eq!(line(&out, "WELD"), "ok");
     }
 
     /// Studio 0.747 (a Studio server): a

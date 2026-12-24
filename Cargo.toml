@@ -179,6 +179,7 @@ parry3d = { path = "vendor/parry3d" }
 # IntoLua::push_into_stack overrides. Lua::userdata_type_at /
 # userdata_copy_of: typed property writes (runtime_routes.rs). AppData keeps
 # its 8 most recent entries in front of the map (types/app_data.rs).
+# Compiler::set_memo (chunk.rs): the same source compiles once for every VM.
 mlua = { path = "vendor/mlua" }
 # egui 0.36.2 patched (text_selection/, scroll_area.rs): double/
 # triple click select on the press, not the release, like Studio. Its
@@ -218,7 +219,7 @@ epaint = { path = "vendor/epaint" }
 # show_pop_out_button / on_pop_out, marked rustudio): src/panels.rs.
 egui_dock = { path = "vendor/egui_dock" }
 # rbx_dom_weak 4.2.0 + detach_children / detach_descendants, COW PropMap,
-# and streaming PropTemplate helpers for low-peak-RSS decoding and Play.
+# PropTemplate, COW delta storage, copy_tree_from, and find (PATCHES.md).
 rbx_dom_weak = { path = "vendor/rbx_dom_weak" }
 # rbx_binary 3.0.1 + streaming class-level PropTemplate sharing during
 # deserialization (avoids allocating ~4–5 GiB of duplicate property vectors

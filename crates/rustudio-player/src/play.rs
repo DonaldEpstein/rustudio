@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use glam::{Mat3, Vec3};
 use mlua::Value;
 use rbx_dom_weak::types::{Ref, Variant};
-use rbx_dom_weak::{ustr, InstanceBuilder};
+use rbx_dom_weak::{ustr, InstanceBuilder, TreeOrder};
 
 use crate::editor_edits::{apply_doc_edits, take_doc_edits, EditorEdit};
 use crate::game::{Game, GameHost};
@@ -34,6 +34,8 @@ use rustudio_core::body::State;
 use rustudio_engine::runtime::PlayTouch;
 use rustudio_engine::rig::{self, Rig, RigType};
 use rustudio_engine::runtime::signal_timing::SignalMode;
+use rustudio_engine::runtime::domains::world::part as world_part;
+use rustudio_engine::runtime::ext::QueryParts;
 use rustudio_engine::runtime::{PlayerSignal, RemoteKind, RepOp, RunMode, Runtime, Side, World};
 use rustudio_render::scene::f32_of;
 
@@ -562,8 +564,25 @@ impl HumPhaseEvents {
                     .and_then(|i| rustudio_engine::ltypes::enum_value(&rt.lua, i).ok())
                     .unwrap_or(Value::Nil)
             };
+            // A player's Humanoid dies once on each side, whichever side
+            // noticed first (its owner, or the server when a script sets Health
+            // = 0). It already reads Dead in Died, which fires just before
+            // StateChanged (measured in Studio Play 2026-12-22: "HealthChanged
+            // 0, Died state=Dead, StateChanged Running>Dead" on the server and
+            // the client, for a script's Health on either side, ChangeState and
+            // a fall).
+            if new == State::Dead {
+                let first = rt.world_mut().is_some_and(|mut w| {
+                    w.humanoid_states.insert(h, new.enum_name());
+                    w.died_told.insert(h)
+                });
+                if !first {
+                    continue;
+                }
+            }
             for (s, on) in [(old, false), (new, true)] {
                 match s {
+                    State::Dead if on => rt.fire(h, "Died", vec![]),
                     State::Jumping => rt.fire(h, "Jumping", vec![Value::Boolean(on)]),
                     State::Freefall => rt.fire(h, "FreeFalling", vec![Value::Boolean(on)]),
                     // The (active) events of held states: true on entering,
@@ -1090,6 +1109,8 @@ pub struct PlaySession {
     /// The close finished (every BindToClose returned, or the shutdown
     /// deadline passed): the session can be torn down.
     pub(crate) close_done: bool,
+    /// When its DataModels are next looked at for `Game::own_tables`.
+    own_tables_at: Option<rustudio_core::time::Instant>,
     /// The settings this session plays with: Workspace.AuthorityMode Server
     /// forces its five on (rustudio_core::authority), set once at Play start.
     pub authority: rustudio_core::authority::Effective,
@@ -1228,6 +1249,10 @@ pub struct PlaySession {
     /// part is simulated, so a LocalScript's clones (a pot lid and
     /// ingredients) touch on their client.
     client_touches: Vec<(Ref, Ref, bool)>,
+    /// Deaths from `kill_character` (a server script's Health = 0, a fall, an
+    /// explosion) that no state step has reported yet. They go out with the
+    /// next frame's events.
+    deaths: Vec<HumPhaseEvents>,
     /// Humanoid state transitions so far (shown in Output, read by the self-test).
     pub state_log: Vec<String>,
     /// Clicks, chat, tools, sounds and other in-game interaction.
@@ -1385,6 +1410,7 @@ impl PlaySession {
         Self {
             npcs: Default::default(),
             own_client: Default::default(),
+            own_tables_at: None,
             gui_character: None,
             owner_sent: HashMap::new(),
             mode,
@@ -1457,6 +1483,7 @@ impl PlaySession {
             client_sim: Default::default(),
             client_sim_stepped_pre: false,
             client_touches: Vec::new(),
+            deaths: Vec::new(),
             state_log: Vec::new(),
             game: Default::default(),
             mouse_delta: glam::Vec2::ZERO,
@@ -2018,6 +2045,105 @@ fn post_simulation_dt(sim_frames: Option<u32>, dt: f32) -> Option<f64> {
         Some(0) => None,
         Some(k) => Some(f64::from(k) / rustudio_core::mech::SIM_HZ),
     }
+}
+
+/// Runs the three at once when it `is_worth` two threads, else one by one.
+fn at_once<A: Send, B: Send, C>(
+    is_worth: bool,
+    a: impl FnOnce() -> A + Send,
+    b: impl FnOnce() -> B + Send,
+    here: impl FnOnce() -> C,
+) -> (A, B, C) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = is_worth;
+        (a(), b(), here())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if !is_worth {
+            return (a(), b(), here());
+        }
+        std::thread::scope(|scope| {
+            let (a, b) = (scope.spawn(a), scope.spawn(b));
+            let here = here();
+            fn made<T>(by: std::thread::ScopedJoinHandle<'_, T>) -> T {
+                by.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            }
+            (made(a), made(b), here)
+        })
+    }
+}
+
+/// What the GUI and the scripts share about a session, as it starts and ends.
+pub(crate) fn reset_gui_share() {
+    let mut sh = rustudio_engine::gui::share();
+    sh.core_menu_open = false;
+    sh.selection_visible = false;
+    sh.ui_nav_toggle_disabled = false;
+    sh.fullscreen_req = None;
+    sh.microprofiler_req = None;
+    sh.saved_quality = None;
+}
+
+/// The ids a session's DataModel has. A place opened from Roblox plays with
+/// its real ones, as in Studio (an unpublished one keeps 0: runtime_ext's
+/// DataModel defaults).
+pub(crate) fn set_place_ids(doc: &mut Document, live_ids: Option<(u64, u64)>) {
+    use rbx_dom_weak::types::Enum;
+    let cloud = doc.cloud.clone();
+    let root = doc.dom.root_ref();
+    let Some(i) = doc.dom.get_by_ref_mut(root) else { return };
+    if let Some(o) = cloud {
+        i.properties.insert(ustr("PlaceId"), Variant::Int64(o.place_id as i64));
+        i.properties.insert(ustr("GameId"), Variant::Int64(o.universe_id as i64));
+        i.properties.insert(ustr("CreatorId"), Variant::Int64(o.creator_id as i64));
+        i.properties.insert(
+            ustr("CreatorType"),
+            Variant::Enum(Enum::from_u32(o.creator_type.enum_value())),
+        );
+        i.properties.insert(ustr("PlaceVersion"), Variant::Int32(o.version as i32));
+    }
+    // Direct live joins have no REST CloudOrigin. Their session still
+    // supplies the published identity required by game initialization.
+    if let Some((universe, place)) = live_ids {
+        i.properties.insert(ustr("PlaceId"), Variant::Int64(place as i64));
+        i.properties.insert(ustr("GameId"), Variant::Int64(universe as i64));
+    }
+}
+
+/// A Player of a session on `doc`'s place, with nothing in it. `account`:
+/// the signed-in account it is, when it is one.
+fn new_player(doc: &Document, name: String, display_name: String, user_id: i64, account: Option<u64>) -> InstanceBuilder {
+    let mut player = InstanceBuilder::new("Player")
+        .with_name(name)
+        .with_property("DisplayName", display_name)
+        .with_property("UserId", user_id);
+    // Signed in (single-client Play): the account's AccountAge, verified badge and membership,
+    // as a signed-in Studio's Play gives its local player (players_chat).
+    if let Some(uid) = account.map(|uid| uid as i64) {
+        let id = rustudio_engine::runtime::domains::players_chat::account_identity(uid, std::time::Duration::ZERO);
+        if let Some(id) = id {
+            player = player
+                .with_property("AccountAge", Variant::Int32(id.account_age))
+                .with_property("HasVerifiedBadge", id.verified)
+                // Enum.MembershipType: None 0, Premium 4.
+                .with_property(
+                    "MembershipType",
+                    Variant::Enum(rbx_dom_weak::types::Enum::from_u32(if id.premium { 4 } else { 0 })),
+                )
+                .with_property("CharacterAppearanceId", Variant::Int64(uid));
+        }
+    }
+    // The Player takes StarterPlayer's camera and control settings (Roblox docs, StarterPlayer).
+    if let Some(sp) = doc.find_child(doc.dom.root_ref(), "StarterPlayer") {
+        for (from, to) in mech::STARTER_PLAYER_TO_PLAYER {
+            if let Some(v) = doc.prop(sp, from) {
+                player = player.with_property(*to, v);
+            }
+        }
+    }
+    player
 }
 
 fn new_side(mode: RunMode, side: Side, peer: bool, signal_mode: SignalMode) -> Result<SideState, String> {
@@ -2725,14 +2851,10 @@ impl Game {
             return;
         }
         self.edit_audio.stop_playback();
-        {
-            let mut sh = rustudio_engine::gui::share();
-            sh.core_menu_open = false;
-            sh.selection_visible = false;
-            sh.ui_nav_toggle_disabled = false;
-            sh.fullscreen_req = None;
-            sh.microprofiler_req = None;
-            sh.saved_quality = None;
+        // (a hosted start's clients are on their way already, with what their
+        // saved settings put here: `spawn_play_worker_common` reset it)
+        if announced_clients.is_none() {
+            reset_gui_share();
         }
         // Enable (or disable) disk-persisted UserGameSettings BEFORE creating
         // the Server/Client runtimes so `domains::services::install` hydrates
@@ -2922,31 +3044,7 @@ impl Game {
                 server_doc.dom.destroy(c);
             }
         }
-        // A place opened from Roblox plays with its real ids, as in Studio
-        // (an unpublished one keeps 0: runtime_ext's DataModel defaults).
-        if let Some(o) = server_doc.cloud.clone() {
-            let root = server_doc.dom.root_ref();
-            if let Some(i) = server_doc.dom.get_by_ref_mut(root) {
-                use rbx_dom_weak::{types::Enum, ustr};
-                i.properties.insert(ustr("PlaceId"), Variant::Int64(o.place_id as i64));
-                i.properties.insert(ustr("GameId"), Variant::Int64(o.universe_id as i64));
-                i.properties.insert(ustr("CreatorId"), Variant::Int64(o.creator_id as i64));
-                i.properties.insert(
-                    ustr("CreatorType"),
-                    Variant::Enum(Enum::from_u32(o.creator_type.enum_value())),
-                );
-                i.properties.insert(ustr("PlaceVersion"), Variant::Int32(o.version as i32));
-            }
-        }
-        // Direct live joins have no REST CloudOrigin. Their session still
-        // supplies the published identity required by game initialization.
-        if let Some((universe, place)) = live_ids {
-            let root = server_doc.dom.root_ref();
-            if let Some(i) = server_doc.dom.get_by_ref_mut(root) {
-                i.properties.insert(ustr("PlaceId"), Variant::Int64(place as i64));
-                i.properties.insert(ustr("GameId"), Variant::Int64(universe as i64));
-            }
-        }
+        set_place_ids(&mut server_doc, live_ids);
         rustudio_core::load_trace::mark("play: server DataModel copied");
         let mut defaults = if two && self.default_player_scripts {
             match rustudio_core::default_scripts::insert_player_scripts(&mut server_doc) {
@@ -3015,8 +3113,9 @@ impl Game {
             Vec::new()
         };
         rustudio_engine::runtime::domains::world::part::make_explicit_surface_joints_in_doc(&mut server_doc);
-        let streaming_index = (two && replicate::streaming_enabled(&server_doc))
-            .then(|| replicate::StreamingIndex::shared(&server_doc));
+        let streams = two && replicate::streaming_enabled(&server_doc);
+        let mut streaming_index =
+            (streams && client_count > 0).then(|| replicate::StreamingIndex::shared(&server_doc));
         let mut client_docs: Vec<(Document, RepMap, CoreScriptsLoad)> = Vec::with_capacity(client_count);
         for idx in 0..client_count {
             let tag = if multi_client {
@@ -3051,7 +3150,28 @@ impl Game {
         let saved_sel = std::mem::take(&mut edit_doc.as_mut().unwrap_or(&mut self.doc).selection);
         let saved_doc = std::mem::replace(&mut self.doc, server_doc);
         let saved_doc = edit_doc.take().unwrap_or(saved_doc);
-        let mut physics = Physics::new(&mut self.doc);
+        let (mut physics, query_parts) = {
+            // (what changes from here on is read after)
+            self.doc.discard_marks_for(doc::Reader::Query);
+            let _ = self.doc.take_graph_marks_slice();
+            let read_only = || Document::from_play_dom(self.doc.dom.clone(), String::new());
+            let (for_joints, for_queries) = (read_only(), read_only());
+            let needs_index = streams && streaming_index.is_none();
+            let (joints, query_parts, physics) = at_once(
+                self.doc.dom.len() >= mech::PLAY_BUILDS_APART,
+                move || {
+                    let graph = world_part::joint_graph(&for_joints);
+                    let index = needs_index.then(|| replicate::StreamingIndex::shared_with_joints(&for_joints, &graph));
+                    (graph, index)
+                },
+                move || QueryParts::of(&for_queries),
+                || Physics::new(&mut self.doc),
+            );
+            let (graph, index) = joints;
+            world_part::adopt_graph(&self.doc, graph);
+            streaming_index = streaming_index.or(index);
+            (physics, query_parts)
+        };
         physics.set_terrain_focus(Some(self.play_here.unwrap_or(self.cam.pos)));
         rustudio_core::load_trace::mark("play: physics built");
         self.info(format!("Physics solver: {}", solver.name()));
@@ -3278,7 +3398,10 @@ impl Game {
             self.with_side(Side::Client, |rt, _, _| host.load_plugins(rt));
         }
         self.swap_client(0);
-        self.with_side(Side::Server, |rt, _, _| rt.warm_queries());
+        self.with_side(Side::Server, |rt, _, _| {
+            rt.set_query_parts(query_parts);
+            rt.warm_queries();
+        });
         rustudio_core::load_trace::mark("play: server queries warmed");
         // Server scripts start first, as on a real server; the player joins
         // after (so Players:GetPlayers() is empty when they start).
@@ -4351,6 +4474,7 @@ impl Game {
         if !self.is_playing() {
             return;
         }
+        rustudio_core::load_trace::mark("session: Stop asked");
         if self.is_closing() || self.teleport_to.is_some() || self.fixed_dt.is_some() {
             return self.stop_play_now(host);
         }
@@ -4400,12 +4524,14 @@ impl Game {
         #[cfg(target_arch = "wasm32")]
         crate::game_view::web_release_any_pointer_lock();
         self.cancel_play_start();
+        rustudio_core::load_trace::mark("session: ending");
         // (a teleport ends this session to start the destination's)
         let teleporting = self.teleport_to.is_some() || std::mem::take(&mut self.quiet_stop);
         if teleporting {
             self.quiet_stop = true;
         }
         self.stop_play_worker();
+        rustudio_core::load_trace::mark("session: server stopped");
         self.quiet_stop = false;
         if let (Some(r), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
             if let Some(s) = self.play.as_mut() {
@@ -4442,14 +4568,10 @@ impl Game {
         }
         rustudio_core::telemetry::flush();
         self.stop_all_sounds();
-        {
-            let mut sh = rustudio_engine::gui::share();
-            sh.core_menu_open = false;
-            sh.selection_visible = false;
-            sh.ui_nav_toggle_disabled = false;
-            sh.fullscreen_req = None;
-            sh.microprofiler_req = None;
-            sh.saved_quality = None;
+        // (a worker's session may end after the next one has begun: whoever
+        // stopped it, or starts another, does this)
+        if !self.is_play_worker_game {
+            reset_gui_share();
         }
         self.cam.basis = None;
         let Some(mut s) = self.play.take() else {
@@ -4483,7 +4605,13 @@ impl Game {
         };
         // Drop Play's Server/Client DataModels, Luau VMs, and Physics FIRST so
         // RAM is freed before restoring spilled edit blobs on iOS.
-        drop(s);
+        if self.is_play_worker_game {
+            s._scripts_running = None;
+            self.ended_play = Some(Box::new(s));
+        } else {
+            egui_wgpu::prewarm::drop_later(s.client_windows.drain(..).map(|win| win.doc).collect::<Vec<_>>());
+            drop(s);
+        }
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             rustudio_physics::physics::clear_all_caches();
@@ -4511,6 +4639,7 @@ impl Game {
             self.scene = rustudio_render::scene::Scene::default();
             host.document_changed(&self.doc);
         }
+        rustudio_core::load_trace::mark("session: edit state back");
         if !teleporting {
             rustudio_engine::play_teleport::clear_request();
             rustudio_engine::play_teleport::set_in_flight(false);
@@ -4528,36 +4657,29 @@ impl Game {
     fn server_scripts(&self, under: Option<Ref>) -> Vec<Ref> {
         let d = &self.doc;
         let root = d.dom.root_ref();
-        let roots: Vec<Ref> = match under {
-            Some(u) => vec![u],
-            None => ["Workspace", "ServerScriptService"]
-                .iter()
-                .filter_map(|s| d.find_child(root, s))
-                .collect(),
-        };
-        let mut out = Vec::new();
-        for s in &roots {
-            for i in d.dom.descendants_of(*s) {
-                let client = rustudio_render::scene::enum_u32(d.prop(i.referent(), "RunContext")) == Some(2);
-                if i.class == "Script" && !client && script_enabled(d, i.referent()) {
-                    out.push(i.referent());
-                }
+        let run_context = |r: Ref| rustudio_render::scene::enum_u32(d.prop(r, "RunContext"));
+        let runs_here = |r: &Ref| run_context(*r) != Some(2) && script_enabled(d, *r);
+        if let Some(under) = under {
+            let scripts = d.dom.descendants_of(under).filter(|i| i.class == "Script").map(|i| i.referent());
+            return scripts.filter(runs_here).collect();
+        }
+        // The scripts of each service, in the order of its descendants.
+        let mut by_service: HashMap<Ref, Vec<Ref>> = HashMap::new();
+        for r in d.dom.find_classes(root, TreeOrder::ByLevel, &[], |class| class == "Script") {
+            if let Some(service) = d.dom.ancestors_of(r).find(|i| i.parent() == root) {
+                by_service.entry(service.referent()).or_default().push(r);
             }
+        }
+        let mut of_service = |name: &str| d.find_child(root, name).and_then(|s| by_service.remove(&s)).unwrap_or_default();
+        let mut out = Vec::new();
+        for name in ["Workspace", "ServerScriptService"] {
+            out.extend(of_service(name).into_iter().filter(runs_here));
         }
         // RunContext Server Scripts run wherever they are (Studio's own
         // StarterPlayer.PlayerModule.InputSetup; a game's in ReplicatedStorage),
         // but not as templates in a container that copies them to players.
-        if under.is_none() {
-            for name in ["ReplicatedStorage", "ReplicatedFirst", "StarterPlayer", "StarterGui", "StarterPack", "ServerStorage", "Lighting", "SoundService", "Teams", "Chat", "TextChatService", "Players"] {
-                let Some(svc) = d.find_child(root, name) else { continue };
-                for i in d.dom.descendants_of(svc) {
-                    let r = i.referent();
-                    if i.class != "Script" || rustudio_render::scene::enum_u32(d.prop(r, "RunContext")) != Some(1) || !script_enabled(d, r) {
-                        continue;
-                    }
-                    out.push(r);
-                }
-            }
+        for name in ["ReplicatedStorage", "ReplicatedFirst", "StarterPlayer", "StarterGui", "StarterPack", "ServerStorage", "Lighting", "SoundService", "Teams", "Chat", "TextChatService", "Players"] {
+            out.extend(of_service(name).into_iter().filter(|&r| run_context(r) == Some(1) && script_enabled(d, r)));
         }
         out
     }
@@ -4587,6 +4709,20 @@ impl Game {
                 .unwrap_or(-(s.active_client as i64 + 1));
         }
         self.account.user_id().unwrap_or(1) as i64
+    }
+
+    /// What client `idx` of a session on the edit document's place starts on
+    /// before the server has it (`network::EarlyPlace`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn early_place(&self, idx: usize, is_solo: bool, live_ids: Option<(u64, u64)>) -> Option<network::EarlyPlace> {
+        let player = if is_solo {
+            let account = self.account.user_id();
+            new_player(&self.doc, self.player_name(), self.player_display_name(), self.player_user_id(), account)
+        } else {
+            let name = format!("Player{}", idx + 1);
+            new_player(&self.doc, name.clone(), name, -(idx as i64 + 1), None)
+        };
+        network::EarlyPlace::new(&self.doc, live_ids, player)
     }
 
     /// A player's connection opens on the server before its Player is made:
@@ -4674,40 +4810,9 @@ impl Game {
                 .dom
                 .insert(root, InstanceBuilder::new("Players").with_name("Players")),
         };
-        let player = self.doc.dom.insert(
-            players,
-            InstanceBuilder::new("Player")
-                .with_name(self.player_name())
-                .with_property("DisplayName", self.player_display_name())
-                .with_property("UserId", self.player_user_id()),
-        );
-        // Signed in (single-client Play): the account's AccountAge, verified badge and membership,
-        // as a signed-in Studio's Play gives its local player (players_chat).
-        if !multi {
-            if let Some(uid) = self.account.user_id() {
-                let id = rustudio_engine::runtime::domains::players_chat::account_identity(uid as i64, std::time::Duration::ZERO);
-                if let (Some(id), Some(inst)) = (id, self.doc.dom.get_by_ref_mut(player)) {
-                    inst.properties.insert(ustr("AccountAge"), Variant::Int32(id.account_age));
-                    inst.properties.insert(ustr("HasVerifiedBadge"), Variant::Bool(id.verified));
-                    // Enum.MembershipType: None 0, Premium 4.
-                    inst.properties.insert(
-                        ustr("MembershipType"),
-                        Variant::Enum(rbx_dom_weak::types::Enum::from_u32(if id.premium { 4 } else { 0 })),
-                    );
-                    inst.properties.insert(ustr("CharacterAppearanceId"), Variant::Int64(uid as i64));
-                }
-            }
-        }
-        // The Player takes StarterPlayer's camera and control settings (Roblox docs, StarterPlayer).
-        if let Some(sp) = self.doc.find_child(root, "StarterPlayer") {
-            for (from, to) in mech::STARTER_PLAYER_TO_PLAYER {
-                if let Some(v) = self.doc.prop(sp, from) {
-                    if let Some(inst) = self.doc.dom.get_by_ref_mut(player) {
-                        inst.properties.insert(ustr(to), v);
-                    }
-                }
-            }
-        }
+        let account = self.account.user_id().filter(|_| !multi);
+        let player = new_player(&self.doc, self.player_name(), self.player_display_name(), self.player_user_id(), account);
+        let player = self.doc.dom.insert(players, player);
         // (StarterGear first: a spawn's new Backpack comes last, REE
         // loopback/character_respawn "listed [StarterGear PlayerGui Backpack]")
         self.doc.dom.insert(player, InstanceBuilder::new("StarterGear"));
@@ -6089,6 +6194,7 @@ impl Game {
             self.warn("No character: the place has no Workspace to spawn it in");
             return;
         };
+        let appearance = self.takes_appearance(player);
         let (mut rig_type, colors, scales) = self.character_look();
         // StarterPlayer.StarterCharacter: a Model with a Humanoid is cloned
         // as every player's character, without their avatar (as on Roblox).
@@ -6191,12 +6297,14 @@ impl Game {
                         "(or says what failed); stop and press Play again after it.",
                     ));
                 }
-                self.dress_character(m);
+                if appearance {
+                    self.dress_character(m);
+                }
                 // (a load without the appearance has no Body Colors and no
                 // OriginalPosition on the root's RootAttachment: both come
                 // with the appearance; REE rigs.luau R15 body and Dress,
                 // loopback/character_r15, character_r15_motors)
-                if !self.takes_appearance(player) {
+                if !appearance {
                     let colors = self.doc.find_child(m, "BodyColors");
                     let original = named_child(&self.doc, m, "HumanoidRootPart")
                         .and_then(|r| named_child(&self.doc, r, "RootAttachment"))
@@ -6210,7 +6318,7 @@ impl Game {
                 if let Some(look) = self
                     .account
                     .avatar()
-                    .filter(|l| !l.emotes.is_empty() || l.spawn_effect.is_some())
+                    .filter(|l| appearance && (!l.emotes.is_empty() || l.spawn_effect.is_some()))
                     .cloned()
                 {
                     if let Some(h) = self.doc.dom.descendants_of(m).find(|i| i.class == "Humanoid").map(|i| i.referent()) {
@@ -6255,7 +6363,7 @@ impl Game {
         if rig_type == RigType::R15 && starter.is_none() {
             let rules = rustudio_engine::game_avatar::rules(&self.doc);
             let client = self.account.shared_client();
-            let mut packs = if rules.player_packs {
+            let mut packs = if rules.player_packs && appearance {
                 self.account.avatar().map(|l| l.animations.clone()).unwrap_or_default()
             } else {
                 Vec::new()
@@ -6673,6 +6781,7 @@ impl Game {
         // A server CharacterAdded listener or StarterCharacterScript may have
         // already replaced `Player.Character` synchronously during spawn.
         self.sync_script_character_active();
+        rustudio_core::load_trace::mark("session: character spawned");
     }
 
     fn reset_character_control_state(s: &mut PlaySession) {
@@ -7150,7 +7259,10 @@ impl Game {
             let colors = rig::BodyColors { head: yellow, torso: blue, left_arm: yellow, right_arm: yellow, left_leg: green, right_leg: green };
             return (rig, colors, rig::Scales::default());
         }
-        match self.account.avatar() {
+        // (a load without the appearance is all Medium stone grey: Studio,
+        // LoadCharacterAppearance off, R6 and R15)
+        let plain = !self.takes_appearance(player);
+        match self.account.avatar().filter(|_| !plain) {
             Some(a) => (
                 rig,
                 a.colors,
@@ -7162,7 +7274,7 @@ impl Game {
             ),
             None => (
                 rig,
-                if rig == RigType::R15 {
+                if rig == RigType::R15 || plain {
                     rig::BodyColors {
                         head: [163, 162, 165],
                         torso: [163, 162, 165],
@@ -7305,6 +7417,7 @@ impl Game {
         let respawn_in = self.respawn_time();
         let (model, humanoid, parts) = {
             let Some(s) = self.play.as_mut() else { return };
+            let client_idx = s.active_client;
             let Some(ch) = s.character.as_mut() else {
                 return;
             };
@@ -7312,6 +7425,18 @@ impl Game {
                 return;
             }
             ch.dead = true;
+            if ch.state != State::Dead {
+                s.deaths.push(HumPhaseEvents {
+                    client_idx,
+                    state_changes: vec![(ch.state, State::Dead)],
+                    seat_change: None,
+                    move_event: None,
+                    running_speed: None,
+                    floor_notifications: Vec::new(),
+                    humanoid_server: Some(ch.humanoid),
+                    seat_server: None,
+                });
+            }
             ch.state = State::Dead;
             s.respawn_at = auto.then(|| s.time + respawn_in as f64);
             let mut parts: Vec<Ref> = self
@@ -7376,6 +7501,12 @@ impl Game {
             }
         }
         for r in &parts {
+            // (With BreakJointsOnDeath off, the root part keeps its own
+            // CanCollide: in Studio an R6 root's stays false while its limbs'
+            // turn true. With it on, both turn true.)
+            if !break_joints && self.doc.dom.get_by_ref(*r).is_some_and(|i| i.name == "HumanoidRootPart") {
+                continue;
+            }
             if let Some(inst) = self.doc.dom.get_by_ref_mut(*r) {
                 inst.properties
                     .insert(ustr("CanCollide"), Variant::Bool(true));
@@ -7675,6 +7806,17 @@ impl Game {
                 continue;
             };
             let owner = Xform::from_cframe(&cf);
+            // Its joints on the client changed, for example because a script replaced the
+            // limbs' Motor6Ds. All its parts take the server's pose of this frame together and
+            // hold it. (In Studio they hold the pose their client last showed. This copy only
+            // has the buffered limb poses, which are behind what the Animator showed on the
+            // player's screen.)
+            let joined = s.other_doc.as_ref().is_some_and(|d| {
+                h.joined(rustudio_engine::runtime::domains::world::part::with_graph(d, |g| g.assembly(c)))
+            });
+            if joined {
+                writes.push((c, owner));
+            }
             let (v, w) = s.physics.part_motion(*r).unwrap_or((Vec3::ZERO, Vec3::ZERO));
             let shown = s
                 .other_doc
@@ -8456,9 +8598,30 @@ impl Game {
         }
     }
 
+    /// Once a session has gone on for `after` seconds, its DataModels stop
+    /// sharing their instances (`Document::own_table_meanwhile`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn own_tables(&mut self, after: f32) {
+        const AGAIN: std::time::Duration = std::time::Duration::from_secs(1);
+        let Some(s) = self.play.as_mut() else { return };
+        let now = rustudio_core::time::Instant::now();
+        let at = *s.own_tables_at.get_or_insert_with(|| now + std::time::Duration::from_secs_f32(after));
+        if now < at {
+            return;
+        }
+        s.own_tables_at = Some(now + AGAIN);
+        let slots = s.client_slots.iter_mut().flatten().filter_map(|slot| slot.doc.as_mut());
+        let windows = s.client_windows.iter_mut().map(|win| &mut win.doc);
+        for doc in std::iter::once(&mut self.doc).chain(&mut s.other_doc).chain(slots).chain(windows) {
+            doc.own_table_meanwhile();
+        }
+    }
+
     /// One frame of the play session.
     pub fn play_tick(&mut self, ctx: &egui::Context, dt: f32, host: &mut dyn GameHost, no_ui: bool, shift: bool) {
         rustudio_core::load_trace::play_frame();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.own_tables(mech::OWN_TABLE_AFTER_S[0]);
         let mut keyboard = PlayKeyboard::read(ctx, self.gui.focus.is_some(), no_ui, shift);
         if self.play_thread.is_some() {
             self.threaded_step(keyboard, dt, host);
@@ -9430,6 +9593,8 @@ impl Game {
                     && !self.play.as_ref().is_some_and(|s| s.map.gameplay_paused())
                 {
                     hum_outs.push((idx, self.hum_pre(dt)));
+                } else {
+                    self.hold_dead_health();
                 }
             }
         }
@@ -9680,6 +9845,9 @@ impl Game {
                 humanoid_server: o.humanoid.is_some().then_some(o.humanoid),
                 seat_server,
             });
+        }
+        if let Some(s) = self.play.as_mut() {
+            hum_events.append(&mut s.deaths);
         }
         if let Some(v) = self.play.as_ref().map(|s| s.viewed_client) {
             self.swap_client(v);
@@ -11680,13 +11848,16 @@ pub fn prefetch_for_play() {
 /// What `load_core_scripts` made for the client, carried to the join.
 type CoreScriptsLoad = Option<Result<(rustudio_core::core_scripts::Installed, String), String>>;
 
+/// Whether Play's clients run Roblox's CoreScripts.
+pub(crate) fn runs_core_scripts() -> bool {
+    use rustudio_core::{core_scripts, rustudio_settings};
+    rustudio_settings::core_scripts() && (core_scripts::patch_path().is_some() || rustudio_settings::core_scripts_forced())
+}
+
 /// Puts Studio's data model patch in the client's DataModel
 /// (core_scripts::install). Returns what to start and a line for Output.
 fn init_client_core_scripts(cdoc: &mut Document) -> CoreScriptsLoad {
-    if rustudio_core::rustudio_settings::core_scripts()
-        && (rustudio_core::core_scripts::patch_path().is_some()
-            || rustudio_core::rustudio_settings::core_scripts_forced())
-    {
+    if runs_core_scripts() {
         // Populate Stats.PerformanceStats with native StatsItem children
         // (not creatable via Instance.new) for DevConsole & PerformanceStats.
         let root = cdoc.dom.root_ref();
@@ -13901,6 +14072,64 @@ mod client_start_order_tests {
             assert(table.concat(_G.ready, ",") == "add=false,ready=true", table.concat(_G.ready, ","))
         "#), None);
         assert_eq!(game.run_luau(Side::Client, "assert(game.Players.LocalPlayer:HasAppearanceLoaded())"), None);
+    }
+
+    /// With `StarterPlayer.LoadCharacterAppearance` or the player's
+    /// `CanLoadCharacterAppearance` off, the character is the plain grey body
+    /// and nothing of the signed-in avatar is on it.
+    #[test]
+    fn a_character_without_the_appearance_is_plain_grey() {
+        use rbx_dom_weak::{types::Variant, ustr};
+        use rustudio_engine::rig::{BodyColors, RigType};
+        for rig in [RigType::R6, RigType::R15] {
+            let mut game = Game::new(None);
+            game.play_rig = Some(rig);
+            let red = [200, 20, 20];
+            game.account.set_test_avatar(rustudio_engine::avatar::AvatarLook {
+                user_id: 1,
+                r15: rig == RigType::R15,
+                colors: BodyColors { head: red, torso: red, left_arm: red, right_arm: red, left_leg: red, right_leg: red },
+                shirt: Some("rbxassetid://1".into()),
+                pants: Some("rbxassetid://2".into()),
+                emotes: vec![("Wave".into(), 3, 1)],
+                ..Default::default()
+            });
+            game.doc.ensure_services();
+            let root = game.doc.dom.root_ref();
+            let sp = game.doc.find_child(root, "StarterPlayer").unwrap();
+            game.doc
+                .dom
+                .get_by_ref_mut(sp)
+                .unwrap()
+                .properties
+                .insert(ustr("LoadCharacterAppearance"), Variant::Bool(false));
+            game.start_play_joined();
+            tick(&mut game, 30);
+            let look = |game: &mut Game, setup: &str, plain: bool| {
+                assert_eq!(game.run_luau(Side::Server, &format!("{setup}\ngame.Players:GetPlayers()[1]:LoadCharacter()")), None);
+                tick(game, 30);
+                let check = format!(
+                    r#"
+                        local plain, c = {plain}, game:GetService("Players"):GetPlayers()[1].Character
+                        local color = plain and Color3.fromRGB(163, 162, 165) or Color3.fromRGB(200, 20, 20)
+                        for _, v in c:GetChildren() do
+                            if v:IsA("BasePart") and v.Name ~= "HumanoidRootPart" then
+                                assert(v.Color == color, v.Name .. " is " .. v.Color:ToHex())
+                            end
+                        end
+                        for _, class in {{"Shirt", "Pants", "BodyColors"}} do
+                            assert((c:FindFirstChildOfClass(class) == nil) == plain, class)
+                        end
+                        assert((c.Humanoid:FindFirstChildOfClass("HumanoidDescription") == nil) == plain, "description")
+                    "#
+                );
+                assert_eq!(game.run_luau(Side::Server, &check), None, "{rig:?} server, {setup}");
+                assert_eq!(game.run_luau(Side::Client, &check), None, "{rig:?} client, {setup}");
+            };
+            look(&mut game, "", true);
+            look(&mut game, "game.StarterPlayer.LoadCharacterAppearance = true", false);
+            look(&mut game, "game.Players:GetPlayers()[1].CanLoadCharacterAppearance = false", true);
+        }
     }
 
     #[test]

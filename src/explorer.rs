@@ -267,8 +267,14 @@ impl ExplorerState {
 
     /// Starts an inline rename of `r`, expanding its ancestors, scrolling it
     /// into view, and marking the rename field to focus + select all text.
+    /// A singleton (Terrain) keeps its name, so it opens no field.
     pub fn start_rename(&mut self, doc: &Document, r: Ref) -> bool {
-        let Some(name) = doc.dom.get_by_ref(r).map(|i| i.name.clone()) else {
+        let Some(name) = doc
+            .dom
+            .get_by_ref(r)
+            .filter(|i| !rustudio_core::doc::is_singleton(&i.class))
+            .map(|i| i.name.clone())
+        else {
             return false;
         };
         self.expand_ancestors(doc, r);
@@ -1293,6 +1299,9 @@ impl Editor {
             let label_min_end = text_pos.x + min_label_w + 6.0;
             let avail_w = (right_edge - label_min_end).max(0.0);
             let mut plan = plan_touch_row_actions(avail_w, depth, btn_sz, btn_step, grip_sz.x, grip_gap);
+            if rustudio_core::doc::is_singleton(&class) {
+                plan.rename = false;
+            }
             if !plan.more && right_edge - btn_sz >= icon_rect.max.x + 12.0 {
                 plan.more = true;
             }
@@ -1710,7 +1719,7 @@ impl Editor {
                 actions.push(RowAction::Action("delete"));
                 ui.close();
             }
-            if item(ui, "Rename", true) {
+            if item(ui, "Rename", !rustudio_core::doc::is_singleton(&class)) {
                 actions.push(RowAction::StartRename(r));
                 ui.close();
             }
@@ -2276,6 +2285,16 @@ mod tests {
         st.filter = "SearchCountTest".into();
         let (_, _, matches) = flatten(&doc, &st);
         assert_eq!(matches, HashSet::from([hit]));
+    }
+
+    #[test]
+    fn terrain_opens_no_rename_field() {
+        let doc = Document::new_place();
+        let ws = doc.default_parent();
+        let terrain = doc.find_child(ws, "Terrain").unwrap();
+        let mut st = ExplorerState::default();
+        assert!(!st.start_rename(&doc, terrain));
+        assert!(st.renaming.is_none());
     }
 
     #[test]

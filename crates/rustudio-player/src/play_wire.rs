@@ -375,6 +375,9 @@ pub(super) enum Change {
     /// `CharacterWrite`) recorded on the server: the guest's copy handles it
     /// ahead of property writes in the same publication (`RepOp::Event`).
     Event(Ref, String),
+    /// A server script's ParticleEmitter:Emit or :Clear
+    /// (`RepOp::Particles`).
+    Particles(Ref, Option<u32>),
     Terrain(
         Ref,
         Vec<[i32; 3]>,
@@ -1123,6 +1126,11 @@ pub(super) fn apply(d: &mut Document, changes: Vec<Change>, terrain: &mut Terrai
                 }
             }
             Change::Departure(event) => departures.push(event),
+            Change::Particles(id, call) => {
+                if d.dom.get_by_ref(id).is_some() {
+                    ops.push(RepOp::Particles(id, call));
+                }
+            }
             Change::Event(id, name) => {
                 let Some(&event) = PLAY_EVENTS.iter().find(|e| **e == name) else {
                     return Err("Invalid Play event".into());

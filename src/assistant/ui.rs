@@ -953,7 +953,9 @@ impl Editor {
         let item_spacing_y = ui.spacing().item_spacing.y;
         let outer_pad_h = if compact_ime { 4.0 } else { 12.0 };
         let card_pad_h = if compact_ime { 12.0 } else { 18.0 };
-        let card_chrome_h = card_pad_h + item_spacing_y * 2.0 + 6.0 + 28.0 + 2.0;
+        let input_wrap_w = (panel_rect.width() - if compact_ime { 36.0 } else { 48.0 }).max(88.0);
+        let actions_h = composer_actions_height(input_wrap_w);
+        let card_chrome_h = card_pad_h + item_spacing_y * 2.0 + 6.0 + actions_h + 2.0;
         let hide_footer_caption = compact_ime || ime_open;
         let has_footer_caption =
             !hide_footer_caption && self.assistant_footer_caption().is_some();
@@ -969,7 +971,6 @@ impl Editor {
         let avail_h = ui.available_height();
         let max_input_h = ((max_lines as f32) * row_h)
             .min((avail_h - non_input_footer_h).max(row_h));
-        let input_wrap_w = (panel_rect.width() - if compact_ime { 34.0 } else { 46.0 }).max(80.0);
         let composer_input_h = estimate_composer_input_height(
             ui,
             &self.assistant.input,
@@ -1368,7 +1369,7 @@ impl Editor {
         // ── 6. Unified rounded bottom composer (Studio-style) ────────────────
         self.assistant_composer_ui(
             ui,
-            panel_rect.width(),
+            input_wrap_w,
             compact_ime,
             transcript_h >= 30.0,
             composer_input_h,
@@ -1444,6 +1445,7 @@ impl Editor {
                 .max_rect(inner)
                 .layout(Layout::left_to_right(Align::Center)),
         );
+        child.spacing_mut().item_spacing.x = 4.0;
 
         let active_title = self
             .assistant
@@ -1452,13 +1454,14 @@ impl Editor {
             .unwrap_or_else(|| "New chat".into());
 
         // Left: "New chat ▾" thread picker button
-        let title_display = truncate_label(&active_title, 26);
-        let title_galley = child.painter().layout_no_wrap(
-            title_display,
+        let title_galley = layout_ellipsized_single_line(
+            child.painter(),
+            &active_title,
             FontId::proportional(13.5),
             text_bright(),
+            (inner.width() - 94.0 - 28.0).max(13.0),
         );
-        let btn_w = (title_galley.size().x + 28.0).min((inner.width() - 90.0).max(90.0));
+        let btn_w = title_galley.size().x + 28.0;
         let (tr, tresp) = child.allocate_exact_size(Vec2::new(btn_w, 28.0), Sense::click());
         if tresp.hovered() {
             child.painter().rect_filled(tr, 6.0, pill_bg());
@@ -2428,7 +2431,7 @@ impl Editor {
     fn assistant_composer_ui(
         &mut self,
         ui: &mut egui::Ui,
-        panel_w: f32,
+        card_inner_w: f32,
         compact_ime: bool,
         show_floating_strip: bool,
         input_max_h: f32,
@@ -2440,10 +2443,6 @@ impl Editor {
         let focus_id = ui.id().with("assistant_input_focused");
         let was_focused = ui.data(|d| d.get_temp::<bool>(focus_id).unwrap_or(false));
 
-        let side_pad = if compact_ime { 6.0 } else { 12.0 };
-        let outer_w = (panel_w - side_pad * 2.0).max(120.0);
-        let card_inner_w = (outer_w - 22.0).max(80.0);
-
         let mut card_rect = Rect::NOTHING;
         Frame::new()
             .inner_margin(Margin {
@@ -2453,9 +2452,6 @@ impl Editor {
                 bottom: if compact_ime { 2 } else { 8 },
             })
             .show(ui, |ui| {
-                ui.set_width(outer_w);
-                ui.set_max_width(outer_w);
-
                 let border_col = if was_focused {
                     composer_border_focus()
                 } else {
@@ -2660,7 +2656,11 @@ impl Editor {
                                         .desired_width(f32::INFINITY)
                                         .desired_rows(1)
                                         .hint_text(
-                                            RichText::new("Ask Assistant (or type / to generate 3D assets)")
+                                            RichText::new(if card_inner_w < 280.0 {
+                                                "Ask Assistant…"
+                                            } else {
+                                                "Ask Assistant (or type / to generate 3D assets)"
+                                            })
                                                 .color(text_faint())
                                                 .size(13.0),
                                         ),
@@ -2721,8 +2721,25 @@ impl Editor {
 
                         ui.add_space(6.0);
 
-                        // Bottom action bar inside the composer card
-                        ui.horizontal(|ui| {
+                        // Keep quick actions and Send on the bottom row. Reserve the
+                        // same space here and above the transcript for wrapped pills.
+                        let actions_h = composer_actions_height(card_inner_w);
+                        let (bar, _) = ui.allocate_exact_size(
+                            Vec2::new(card_inner_w, actions_h), Sense::hover(),
+                        );
+                        let row = |index: f32| {
+                            let bottom = bar.bottom() - index * 32.0;
+                            Rect::from_min_max(
+                                Pos2::new(bar.left(), bottom - 28.0),
+                                Pos2::new(bar.right(), bottom),
+                            )
+                        };
+                        let rtl = |rect| egui::UiBuilder::new()
+                            .max_rect(rect)
+                            .layout(Layout::right_to_left(Align::Center));
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(row(0.0))
+                            .layout(Layout::left_to_right(Align::Center)), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
                             // Left: "+" quick-context menu & sliders auto-approve toggle
                             let plus_resp =
                                 icon_circle_btn(ui, "plus", 14.0, 26.0, pill_bg(), theme::text(), "Quick actions");
@@ -2755,7 +2772,6 @@ impl Editor {
                                     }
                                 });
 
-                            ui.add_space(2.0);
                             let auto_on = self.assistant.auto_approve;
                             let auto_bg = if auto_on {
                                 Color32::from_rgb(35, 52, 92)
@@ -2820,14 +2836,22 @@ impl Editor {
                                     }
                                 }
 
-                                ui.add_space(6.0);
+                                let mut choices = ui.new_child(rtl(if actions_h > 28.0 {
+                                    row(1.0)
+                                } else {
+                                    ui.available_rect_before_wrap()
+                                }));
+                                let ui = &mut choices;
+                                let half_row = (card_inner_w - 4.0) * 0.5;
 
                                 // "Agent ▾" / "Plan ▾" pill dropdown
                                 let mode_lbl = self.assistant.mode.label();
-                                let mg = ui.painter().layout_no_wrap(
-                                    mode_lbl.into(),
+                                let mg = layout_ellipsized_single_line(
+                                    ui.painter(),
+                                    mode_lbl,
                                     FontId::proportional(12.0),
                                     theme::text(),
+                                    (half_row - 28.0).min(36.0),
                                 );
                                 let (mr, mresp) = ui.allocate_exact_size(
                                     Vec2::new(mg.size().x + 28.0, 26.0),
@@ -2904,8 +2928,6 @@ impl Editor {
                                     }
                                 }
 
-                                ui.add_space(4.0);
-
                                 // Reasoning effort pill dropdown ("Effort ▾" or active level)
                                 let cur_effort = self.assistant.byok.reasoning_effort;
                                 let effort_custom = cur_effort != ReasoningEffort::Auto;
@@ -2919,10 +2941,12 @@ impl Editor {
                                 } else {
                                     text_muted()
                                 };
-                                let eg = ui.painter().layout_no_wrap(
-                                    effort_lbl.into(),
+                                let eg = layout_ellipsized_single_line(
+                                    ui.painter(),
+                                    effort_lbl,
                                     FontId::proportional(11.5),
                                     effort_col,
+                                    (half_row - 24.0).min(34.0),
                                 );
                                 let (er, eresp) = ui.allocate_exact_size(
                                     Vec2::new(eg.size().x + 24.0, 26.0),
@@ -3027,53 +3051,31 @@ impl Editor {
                                     self.assistant.byok.save();
                                 }
 
-                                ui.add_space(4.0);
-
-                                // Model picker pill dropdown ("Roblox ▾" or active BYOK model),
-                                // clamped to the remaining horizontal space so it never overlaps
-                                // the left action buttons on narrow panels.
-                                let max_pill_w = (ui.available_width() - 4.0).max(52.0);
+                                let mut model = ui.new_child(rtl(if actions_h > 60.0 {
+                                    row(2.0)
+                                } else {
+                                    ui.available_rect_before_wrap()
+                                }));
+                                let ui = &mut model;
                                 let pill_col = if self.assistant.byok.provider.is_byok() {
                                     text_bright()
                                 } else {
                                     text_muted()
                                 };
                                 let raw_lbl = self.assistant.byok.short_pill_label();
-                                let mut pg = ui.painter().layout_no_wrap(
-                                    raw_lbl.clone(),
+                                let pg = layout_ellipsized_single_line(
+                                    ui.painter(),
+                                    &raw_lbl,
                                     FontId::proportional(11.5),
                                     pill_col,
+                                    ui.available_width() - 24.0,
                                 );
-                                if pg.size().x + 24.0 > max_pill_w {
-                                    let max_text_w = (max_pill_w - 24.0).max(16.0);
-                                    let chars: Vec<char> = raw_lbl.chars().collect();
-                                    let mut trimmed = String::from("…");
-                                    for n in (1..chars.len()).rev() {
-                                        let cand = format!("{}…", chars[..n].iter().collect::<String>());
-                                        let g = ui.painter().layout_no_wrap(
-                                            cand.clone(),
-                                            FontId::proportional(11.5),
-                                            pill_col,
-                                        );
-                                        if g.size().x <= max_text_w {
-                                            trimmed = cand;
-                                            pg = g;
-                                            break;
-                                        }
-                                    }
-                                    if trimmed == "…" {
-                                        pg = ui.painter().layout_no_wrap(
-                                            trimmed,
-                                            FontId::proportional(11.5),
-                                            pill_col,
-                                        );
-                                    }
-                                }
-                                let pill_w = (pg.size().x + 24.0).min(max_pill_w);
+                                let pill_w = pg.size().x + 24.0;
                                 let (pr, presp) = ui.allocate_exact_size(
                                     Vec2::new(pill_w, 26.0),
                                     Sense::click(),
                                 );
+                                let presp = presp.on_hover_text(raw_lbl);
                                 ui.painter().rect_filled(
                                     pr,
                                     13.0,
@@ -7196,6 +7198,19 @@ fn roblox_conn_status_dot(
     }
 }
 
+fn composer_actions_height(width: f32) -> f32 {
+    // Mode (64), effort (58), model (at least 52), and 4-point gaps.
+    const PILLS: f32 = 64.0 + 58.0 + 52.0 + 2.0 * 4.0;
+    const BUTTONS: f32 = 26.0 + 26.0 + 28.0 + 3.0 * 4.0;
+    if width >= BUTTONS + PILLS {
+        28.0
+    } else if width >= PILLS {
+        60.0
+    } else {
+        92.0
+    }
+}
+
 fn estimate_composer_input_height(
     ui: &egui::Ui,
     text: &str,
@@ -7310,6 +7325,41 @@ fn model_picker_placement(
 #[cfg(test)]
 mod model_picker_tests {
     use super::{model_picker_placement, AssistantProvider};
+
+    #[test]
+    fn composer_controls_fit_narrow_and_wide_docks() {
+        let ctx = egui::Context::default();
+        rustudio_engine::theme::apply(&ctx);
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        app.ed.assistant.byok.provider = AssistantProvider::OpenAI;
+        app.ed.assistant.byok.openai_model = "a-very-long-model-name-for-testing".into();
+        app.ed.assistant.auto_approve = true;
+        for width in [168.0, 230.0, 260.0, 322.0, 400.0] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 600.0));
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            }, |ui| app.ed.assistant_ui(ui));
+            out.textures_delta.clear();
+            let mut controls = Vec::new();
+            for shape in out.shapes {
+                let r = match shape.shape {
+                    egui::Shape::Rect(r) if r.rect.height() == 26.0 => r.rect,
+                    egui::Shape::Circle(c) if c.radius == 13.0 || c.radius == 14.0 =>
+                        egui::Rect::from_center_size(c.center, egui::Vec2::splat(c.radius * 2.0)),
+                    _ => continue,
+                };
+                if r.center().y < 450.0 { continue; }
+                assert!(screen.contains_rect(r), "{width}: clipped {r:?}");
+                assert!(controls.iter().all(|&other| !r.intersects(other)), "{width}: {r:?} overlaps {controls:?}");
+                controls.push(r);
+            }
+            assert_eq!(controls.len(), 6, "{width}: {controls:?}");
+        }
+    }
 
     #[test]
     fn model_picker_stays_above_android_overlay_keyboard_in_landscape() {

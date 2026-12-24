@@ -193,25 +193,9 @@ fn works_in_joints_service(class: &str) -> bool {
     doc::is_a(class, "JointInstance")
 }
 
-/// Joint class priority for multi-anchor claiming and spanning-tree selection
-/// (adapted from roblox-engine-emulator src/world/joints.rs). The JointInstance
-/// welds share one rank: the later-made one wins between them (REE
-/// tools/parity/expected/assembly_roots.txt "k Weld-ManualWeld U=B").
-fn union_rank(class: &str) -> u8 {
-    match class {
-        "Weld" | "ManualWeld" | "Snap" | "Glue" | "ManualGlue" => 0,
-        "RigidConstraint" => 1,
-        "WeldConstraint" => 2,
-        "Motor" => 3,
-        "Motor6D" => 4,
-        "AnimationConstraint" => 5,
-        _ => 6,
-    }
-}
-
 /// What joint `r` (of `kind` 2 or 3, inside a WorldRoot or JointsService) adds now.
 fn joint_rec(d: &Document, wr: Ref, r: Ref, kind: u8, class: &str) -> JointRec {
-    let mut rec = JointRec { rank: union_rank(class), ..Default::default() };
+    let mut rec = JointRec { rank: rustudio_core::body::union_rank(class), ..Default::default() };
     let single = kind == 3 && one_ended(d, r, class);
     let pair = if kind == 2 {
         (refp(d, r, "Part0"), refp(d, r, "Part1"))
@@ -1311,6 +1295,24 @@ pub fn with_graph<R>(d: &Document, f: impl FnOnce(&Graph) -> R) -> R {
     })
 }
 
+/// The joint graph of `d`, made on any thread for `adopt_graph`.
+pub fn joint_graph(d: &Document) -> Graph {
+    build(d)
+}
+
+/// `with_graph` goes on from `graph`, made from `d` as it was when its marks
+/// for the graph were last taken.
+pub fn adopt_graph(d: &Document, graph: Graph) {
+    GRAPHS.with(|gs| {
+        let mut gs = gs.borrow_mut();
+        gs.retain(|(id, _)| *id != d.id);
+        if gs.len() >= 16 {
+            gs.remove(0);
+        }
+        gs.push((d.id, graph));
+    });
+}
+
 /// RUSTUDIO_GRAPH_CHECK=1: compare every incremental update with a full build.
 fn graph_check() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1318,6 +1320,17 @@ fn graph_check() -> bool {
 }
 
 impl Graph {
+    /// Whether another rigid joint at `part` holds `joint`'s two parts instead
+    /// of it (`rustudio_core::body::outranked_joint`, read from the graph's
+    /// records).
+    fn outranked(&self, joint: Ref, part: Ref) -> bool {
+        let Some((rank, Some((a, b)))) = self.recs.get(&joint).map(|rec| (rec.rank, rec.edge)) else { return false };
+        rank > 0
+            && self.joints.get(&part).into_iter().flatten().filter(|j| **j != joint).any(|j| {
+                self.recs.get(j).is_some_and(|o| o.rank < rank && matches!(o.edge, Some(e) if e == (a, b) || e == (b, a)))
+            })
+    }
+
     /// The parts rigidly joined with `r` (itself included).
     pub fn assembly(&self, r: Ref) -> Vec<Ref> {
         match self.group.get(&r) {
@@ -1791,7 +1804,7 @@ fn pose_walk(
             }
             if posed.contains(&child) || g.joints.get(&child).is_some_and(|links| {
                 rustudio_core::body::redundant_manual_weld(d, *j, child, links, |p| posed.contains(&p))
-            }) {
+            }) || g.outranked(*j, child) {
                 continue;
             }
             posed.insert(child);
@@ -3438,6 +3451,15 @@ fn surface_joint_spec(sb: u32, sa: u32) -> Option<(&'static str, bool)> {
 pub fn make_explicit_surface_joints_in_doc(d: &mut Document) {
     let Some(ws) = d.workspace() else { return };
     let is_joinable = |s: u32| !matches!(s, 0 | 10);
+    // (nearly every place since 2020: nothing to join)
+    let surfaces: [rbx_dom_weak::Ustr; 6] = std::array::from_fn(|f| ustr(surface_prop(f)));
+    let joins = |i: &rbx_dom_weak::Instance| {
+        doc::is_a(&i.class, "BasePart")
+            && surfaces.iter().any(|s| is_joinable(rustudio_render::scene::enum_u32(d.prop_key(i.referent(), *s)).unwrap_or(0)))
+    };
+    if !d.dom.instances().any(joins) {
+        return;
+    }
     let mut all_parts: Vec<(Ref, (Xform, Vec3), Vec3, Vec3, [u32; 6], bool)> = Vec::new();
     let mut existing: HashSet<(Ref, Ref)> = HashSet::new();
     for inst in d.dom.descendants_of(ws) {

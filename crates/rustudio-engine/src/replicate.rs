@@ -19,6 +19,10 @@ use crate::replicate_streaming::{self, Streaming};
 mod peer;
 pub use peer::Departure;
 
+#[path = "replicate_arrival.rs"]
+mod arrival;
+pub use arrival::{place_arrives, services_of};
+
 pub use crate::replicate_streaming::{
     enabled as streaming_enabled, pauses_at_join, sample_stream_pressure, SharedStreamingIndex,
     StreamRequest, StreamingIndex,
@@ -1142,6 +1146,18 @@ fn builder_of(dom: &WeakDom, r: Ref, streaming: bool) -> Option<InstanceBuilder>
     }
     Some(InstanceBuilder::empty().with_class(i.class).with_name(i.name.clone()).with_prop_map(props))
 }
+
+/// A client's own instance of the server's `service`, without what is in it.
+/// A server-only one never replicates, so nothing of it is told: no
+/// attribute, tag or property.
+fn service_of(server: &WeakDom, service: Ref) -> Option<InstanceBuilder> {
+    let i = server.get_by_ref(service)?;
+    if SERVER_ONLY.contains(&i.class.as_str()) {
+        return Some(InstanceBuilder::new(i.class).with_name(i.name.clone()));
+    }
+    builder_of(server, service, false)
+}
+
 /// Copies a server subtree into the client DOM (parent `parent`, may be
 /// none), recording the pairs. Returns the client root of the copy.
 fn copy_subtree(
@@ -1771,7 +1787,7 @@ fn initial_copy(
             .map(|i| i.class.to_string())
             .unwrap_or_default();
         if SERVER_ONLY.contains(&class.as_str()) || !REPLICATED_SERVICES.contains(&class.as_str()) {
-            if let Some(b) = builder_of(&server.dom, child, false) {
+            if let Some(b) = service_of(&server.dom, child) {
                 let c = dom.insert(croot, b);
                 map.link_with_index(child, c, idx_guard.as_deref());
             }
@@ -3142,6 +3158,16 @@ fn apply_op(
             }
         }
         RepOp::Persistence(_, _, _) | RepOp::ReplicationFocus(_, _, _) => {}
+        RepOp::Particles(r, call) => {
+            // (a networked guest gets this from its replica,
+            // PlayPeer::particles. For a client in this process the viewport
+            // shows the server's own particles, `effects::FrameIn::server`.)
+            if let (Some(c), Some(mut w)) = (map.s2c.get(&r).copied(), client.world_mut()) {
+                if w.play_peer.is_some() && replicated_for_opts(server, r, map.for_player, !map.joined) {
+                    w.record(RepOp::Particles(c, call));
+                }
+            }
+        }
         RepOp::Event(r, name) => {
             if !replicated_for_opts(server, r, map.for_player, !map.joined) {
                 return;

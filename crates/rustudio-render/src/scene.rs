@@ -130,7 +130,7 @@ pub fn surface_maps(doc: &Document, r: Ref) -> Option<[Option<String>; 3]> {
     let sa = inst.children().iter().copied().find(|c| doc.class_of(*c).is_some_and(|k| k == "SurfaceAppearance"))?;
     if sa_unloaded(doc, sa) { return None; }
     let maps = ["NormalMap", "RoughnessMap", "MetalnessMap"].map(|n|
-        content_string(doc.prop(sa, n)).or_else(|| content_string(doc.prop(sa, &format!("{n}Content")))));
+        content_string(doc.prop(sa, &format!("{n}Content"))).or_else(|| content_string(doc.prop(sa, n))));
     maps.iter().any(Option::is_some).then_some(maps)
 }
 
@@ -164,6 +164,46 @@ pub fn surface_appearance_pack(doc: &Document, part: Ref) -> Option<u64> {
     pack
 }
 
+fn sa_emissive_factor(doc: &Document, sa: Ref) -> Option<[f32; 3]> {
+    let raw = f32_of(doc.prop(sa, "EmissiveStrength")).unwrap_or(1.0);
+    let strength = if raw.is_nan() {
+        0.0
+    } else {
+        raw.clamp(0.0, mech::SURFACE_EMISSIVE_STRENGTH_MAX)
+    };
+    if strength <= 0.0 {
+        return None;
+    }
+    let tint = match doc.prop(sa, "EmissiveTint") {
+        Some(Variant::Color3(c)) => [c.r, c.g, c.b].map(|v| {
+            let s = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+            s * s
+        }),
+        Some(Variant::Color3uint8(c)) => [
+            srgb_to_linear(c.r),
+            srgb_to_linear(c.g),
+            srgb_to_linear(c.b),
+        ],
+        _ => [1.0; 3],
+    };
+    Some([tint[0] * strength, tint[1] * strength, tint[2] * strength])
+}
+
+/// Linear emission factor (`EmissiveTint² × clamp(EmissiveStrength, 0, 255)`)
+/// for a part's SurfaceAppearance, used when a TexturePack supplies `<emissive>`.
+pub fn surface_emissive_factor(doc: &Document, part: Ref) -> Option<[f32; 3]> {
+    let inst = doc.dom.get_by_ref(part)?;
+    let sa = inst
+        .children()
+        .iter()
+        .copied()
+        .find(|c| doc.class_of(*c).is_some_and(|k| k == "SurfaceAppearance"))?;
+    if sa_unloaded(doc, sa) {
+        return None;
+    }
+    sa_emissive_factor(doc, sa)
+}
+
 /// A SurfaceAppearance's emission: EmissiveMaskContent with
 /// EmissiveTint (squared) × EmissiveStrength.
 fn surface_emissive(doc: &Document, inst: &Instance) -> Option<(String, [f32; 3])> {
@@ -177,19 +217,19 @@ fn surface_emissive(doc: &Document, inst: &Instance) -> Option<(String, [f32; 3]
     }
     let mask = content_string(doc.prop(sa, "EmissiveMaskContent"))
         .or_else(|| content_string(doc.prop(sa, "EmissiveMask")))?;
-    let strength = f32_of(doc.prop(sa, "EmissiveStrength")).unwrap_or(1.0);
-    if strength <= 0.0 {
-        return None;
+    let factor = sa_emissive_factor(doc, sa)?;
+    Some((mask, factor))
+}
+
+/// Whether a part's active SurfaceAppearance uses `ResampleMode = Pixelated`.
+fn surface_pixelated(doc: &Document, inst: &Instance) -> bool {
+    let mut pixelated = false;
+    for c in inst.children() {
+        if doc.class_of(*c).is_some_and(|k| k == "SurfaceAppearance") && !sa_unloaded(doc, *c) {
+            pixelated = enum_u32(doc.prop(*c, "ResampleMode")) == Some(1);
+        }
     }
-    let tint = color_of(doc.prop(sa, "EmissiveTint")).unwrap_or([255, 255, 255]);
-    Some((
-        mask,
-        [
-            srgb_to_linear(tint[0]) * strength,
-            srgb_to_linear(tint[1]) * strength,
-            srgb_to_linear(tint[2]) * strength,
-        ],
-    ))
+    pixelated
 }
 
 /// A SurfaceAppearance's Color as its shader takes it: sRGB, each channel
@@ -210,8 +250,8 @@ fn part_surface_tint(doc: &Document, part: Ref) -> Option<[f32; 3]> {
     let mut tint = None;
     for c in doc.dom.get_by_ref(part)?.children() {
         if doc.class_of(*c).is_some_and(|k| k == "SurfaceAppearance") && !sa_unloaded(doc, *c) {
-            let has_color = content_string(doc.prop(*c, "ColorMap")).is_some()
-                || content_string(doc.prop(*c, "ColorMapContent")).is_some();
+            let has_color = content_string(doc.prop(*c, "ColorMapContent")).is_some()
+                || content_string(doc.prop(*c, "ColorMap")).is_some();
             let has_pack = sa_pack_id(doc, *c).is_some();
             tint = (has_color || has_pack).then(|| surface_tint(doc, *c));
         }
@@ -236,17 +276,18 @@ fn surface_details(
             "SurfaceAppearance" if sa_unloaded(doc, *c) => {}
             "SurfaceAppearance" => {
                 // AlphaMode: Overlay 0 (alpha blends over Color), Transparency 1,
-                // TintMask 2 (alpha says where Color tints).
+                // TintMask 2 (alpha says where Color tints), Opaque 3 (alpha ignored).
                 let kind = match enum_u32(doc.prop(*c, "AlphaMode")) {
                     Some(1) => crate::render::TexMode::Cutout,
                     Some(2) => crate::render::TexMode::TintMask,
+                    Some(3) => crate::render::TexMode::Opaque,
                     _ => crate::render::TexMode::Over,
                 };
                 // Without a ColorMap or TexturePack the SurfaceAppearance
                 // changes nothing: its Color tints neither TextureID nor the
                 // part .
-                let color_map = content_string(doc.prop(*c, "ColorMap"))
-                    .or_else(|| content_string(doc.prop(*c, "ColorMapContent")));
+                let color_map = content_string(doc.prop(*c, "ColorMapContent"))
+                    .or_else(|| content_string(doc.prop(*c, "ColorMap")));
                 let has_pack = sa_pack_id(doc, *c).is_some();
                 texture = (color_map.is_some() || has_pack)
                     .then(|| (color_map, kind, surface_tint(doc, *c)));
@@ -3059,6 +3100,7 @@ fn part_draw_with_ctx(
     let (sa_texture, mut decals) = surface_details(doc, inst);
     let sa_emissive = surface_emissive(doc, inst);
     let has_active_sa = sa_texture.is_some() || sa_emissive.is_some() || surface_maps(doc, r).is_some();
+    let tex_pixelated = has_active_sa && surface_pixelated(doc, inst);
     // Studio's shader dispatch picks SurfaceAppearanceFS whenever a MeshPart
     // has an active SurfaceAppearance, overriding Material (Neon / Glass /
     // ForceField) and using the part's raw Color in VARYING2 without the
@@ -3588,6 +3630,7 @@ fn part_draw_with_ctx(
             material_id,
             mat_layer: -1,
             surface_tint,
+            tex_pixelated,
             cast_shadow,
         },
     })
@@ -4336,6 +4379,47 @@ mod tests {
         scene.sync(&mut doc);
         let c = scene.take_changes();
         assert_eq!(c.changed, vec![head]);
+    }
+
+    #[test]
+    fn surface_appearance_resample_opaque_and_emissive_clamp() {
+        use rbx_dom_weak::types::{Color3, Content, ContentId, Enum};
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let host = doc.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_name("SAHost")
+                .with_property("MeshId", ContentId::from("rbxassetid://111")),
+        );
+        let sa = doc.insert(
+            host,
+            InstanceBuilder::new("SurfaceAppearance")
+                .with_property("ColorMapContent", Variant::Content(Content::from_uri("rbxassetid://222")))
+                .with_property("ResampleMode", Variant::Enum(Enum::from_u32(1)))
+                .with_property("AlphaMode", Variant::Enum(Enum::from_u32(3)))
+                .with_property("Color", Variant::Color3(Color3::new(0.5, 0.25, 0.75)))
+                .with_property("EmissiveMaskContent", Variant::Content(Content::from_uri("rbxassetid://333")))
+                .with_property("EmissiveStrength", Variant::Float32(500.0))
+                .with_property("EmissiveTint", Variant::Color3(Color3::new(0.5, 1.0, 2.0))),
+        );
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        let p = scene.get(host).expect("host in scene");
+        assert!(p.draw.tex_pixelated, "ResampleMode=Pixelated must set tex_pixelated");
+        assert_eq!(p.tex_kind, crate::render::TexMode::Opaque, "AlphaMode=Opaque must map to TexMode::Opaque");
+        assert_eq!(p.draw.surface_tint, Some([0.5, 0.25, 0.75]));
+        let (mask, em) = p.emissive.as_ref().expect("emissive active");
+        assert_eq!(mask, "rbxassetid://333");
+        // EmissiveStrength clamped to 255.0; EmissiveTint clamped to 0..1 and squared.
+        assert!((em[0] - 0.25 * 255.0).abs() < 1e-3, "em={em:?}");
+        assert!((em[1] - 1.0 * 255.0).abs() < 1e-3, "em={em:?}");
+        assert!((em[2] - 1.0 * 255.0).abs() < 1e-3, "em={em:?}");
+
+        // Live toggle back to ResampleMode=Default updates the part.
+        doc.set_prop_live(sa, rbx_dom_weak::ustr("ResampleMode"), Variant::Enum(Enum::from_u32(0)));
+        scene.sync(&mut doc);
+        assert!(!scene.get(host).unwrap().draw.tex_pixelated);
     }
 
     #[test]

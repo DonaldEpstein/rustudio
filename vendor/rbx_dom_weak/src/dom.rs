@@ -1,5 +1,4 @@
-use std::collections::{HashMap, VecDeque};
-use std::hash::{BuildHasherDefault, Hasher};
+use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
 
 use ahash::{AHashMap, AHashSet};
@@ -7,6 +6,7 @@ use rbx_types::{Ref, UniqueId, Variant};
 use ustr::{ustr, Ustr};
 
 use crate::instance::{Instance, InstanceBuilder};
+use crate::instances::Instances;
 
 #[inline]
 fn unique_id_key() -> Ustr {
@@ -14,62 +14,12 @@ fn unique_id_key() -> Ustr {
     *KEY.get_or_init(|| ustr("UniqueId"))
 }
 
-/// Fast non-cryptographic hasher tuned for 128-bit `rbx_types::Ref` keys.
-/// On `wasm32` (no hardware AES-NI), `ahash` falls back to slower multi-round
-/// software mixing; `Ref` values are already unique 128-bit IDs, so folding
-/// high/low halves with a single 64-bit golden-ratio multiply gives strong
-/// hash distribution at a fraction of the cost.
-#[derive(Default)]
-struct RefHasher(u64);
-
-impl Hasher for RefHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.0;
-        let mut chunks = bytes.chunks_exact(8);
-        for c in &mut chunks {
-            let v = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-            h = (h.rotate_left(5) ^ v).wrapping_mul(0x517cc1b727220a95);
-        }
-        for &b in chunks.remainder() {
-            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517cc1b727220a95);
-        }
-        self.0 = h;
-    }
-
-    #[inline]
-    fn write_u8(&mut self, i: u8) {
-        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517cc1b727220a95);
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
-    }
-
-    #[inline]
-    fn write_u128(&mut self, i: u128) {
-        let lo = i as u64;
-        let hi = (i >> 64) as u64;
-        self.0 = (self.0 ^ lo ^ hi.rotate_left(32)).wrapping_mul(0x517cc1b727220a95);
-    }
-}
-
-type RefMap<V> = HashMap<Ref, V, BuildHasherDefault<RefHasher>>;
-
 #[derive(Debug, Clone)]
 struct WeakDomInner {
-    instances: RefMap<Instance>,
+    instances: Instances,
     root_ref: Ref,
-    unique_ids: AHashSet<UniqueId>,
-    /// True if any instance was inserted or mutably accessed since the last
-    /// `share_properties()` pass.
-    props_shared_dirty: bool,
+    /// (Its own `Arc`: most writes change none of them.)
+    unique_ids: Arc<AHashSet<UniqueId>>,
     /// Monotonic counter bumped only when instances are removed from this DOM
     /// (`destroy`, `transfer`, or delta removal), never on `transfer_within`.
     remove_revision: u64,
@@ -83,12 +33,13 @@ struct WeakDomInner {
 /// When constructing instances, you'll want to create [`InstanceBuilder`]
 /// objects and insert them into the tree.
 ///
-/// Backing storage is reference-counted copy-on-write (`Arc`), so cloning a
-/// DOM (e.g. handing an edit snapshot to the Play worker on the UI thread) is
-/// O(1) and defers any deep copy to the first mutation on the worker thread.
+/// Copies of a DOM share their instances until one writes to them, so cloning
+/// one (e.g. handing an edit snapshot to the Play worker on the UI thread)
+/// costs what it had changed itself, and a write copies the one instance it
+/// changes (`instances.rs`).
 #[derive(Debug, Clone)]
 pub struct WeakDom {
-    inner: Arc<WeakDomInner>,
+    inner: WeakDomInner,
     // Only the snapshot source subscribes. A departure can change a sibling's
     // slot even if that sibling has no journal mark of its own.
     departures: Option<Vec<(Ref, usize)>>,
@@ -97,119 +48,97 @@ pub struct WeakDom {
 impl WeakDom {
     #[inline]
     fn inner_mut(&mut self) -> &mut WeakDomInner {
-        Arc::make_mut(&mut self.inner)
+        &mut self.inner
     }
 
-    /// O(1) pointer identity check for copy-on-write DOM clones.
+    /// O(1) identity check for copy-on-write DOM clones: neither has been
+    /// written to since.
     #[inline]
     pub fn ptr_eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner)
+        self.inner.instances.ptr_eq(&other.inner.instances)
+    }
+
+    /// rustudio: while this DOM shares its instances with copies of it, reads
+    /// also look at what it changed. Run on any thread, the result makes it a
+    /// table of its own, which it goes on with from the first write or call of
+    /// this after. None when it has one, or one is being made.
+    pub fn own_table(&mut self) -> Option<impl FnOnce() + Send + 'static> {
+        self.inner.instances.own_table()
     }
 
     /// Clones this DOM while omitting all descendants of top-level services
     /// whose class is in `skip_children_of_classes` (keeping the service node
-    /// itself with an empty child list). Avoids allocating and immediately
-    /// dropping tens of thousands of non-rendered nodes (e.g. `CorePackages`).
+    /// itself with an empty child list), and detached instances with them.
+    /// Avoids handing on tens of thousands of non-rendered nodes (e.g.
+    /// `CorePackages`).
     pub fn clone_skipping_children_of(&self, skip_children_of_classes: &[&str]) -> WeakDom {
-        let src = &self.inner;
-        let root_ref = src.root_ref;
-        let Some(root) = src.instances.get(&root_ref) else {
-            return self.clone();
+        let is_skipped = |r: &Ref| {
+            let service = self.get_by_ref(*r);
+            service.is_some_and(|i| !i.children.is_empty() && skip_children_of_classes.contains(&i.class.as_str()))
         };
-        let has_skip = root.children.iter().any(|c| {
-            src.instances.get(c).is_some_and(|i| {
-                !i.children.is_empty() && skip_children_of_classes.contains(&i.class.as_str())
-            })
-        });
-        if !has_skip {
+        let Some(root) = self.get_by_ref(self.root_ref()) else { return self.clone() };
+        let skipped: Vec<Ref> = root.children.iter().copied().filter(is_skipped).collect();
+        if skipped.is_empty() {
             return self.clone();
         }
-
-        // Fast BFS/DFS copy from root, skipping children of matched root services.
-        let mut instances = RefMap::with_capacity_and_hasher(src.instances.len() / 2, Default::default());
-        let mut unique_ids = AHashSet::new();
-        let uid_key = unique_id_key();
-        let mut stack: Vec<Ref> = Vec::with_capacity(1024);
-
-        let root_copy = root.clone();
-        let root_kids = root_copy.children.clone();
-        if let Some(Variant::UniqueId(id)) = root_copy.properties.get(&uid_key) {
-            unique_ids.insert(*id);
-        }
-        instances.insert(root_ref, root_copy);
-
-        for &svc_ref in &root_kids {
-            let Some(svc) = src.instances.get(&svc_ref) else {
-                continue;
-            };
-            let mut svc_copy = svc.clone();
-            if let Some(Variant::UniqueId(id)) = svc_copy.properties.get(&uid_key) {
-                unique_ids.insert(*id);
-            }
-            if skip_children_of_classes.contains(&svc.class.as_str()) {
-                svc_copy.children.clear();
-            } else {
-                stack.extend_from_slice(&svc.children);
-            }
-            instances.insert(svc_ref, svc_copy);
-        }
-
-        while let Some(r) = stack.pop() {
-            let Some(inst) = src.instances.get(&r) else {
-                continue;
-            };
-            if let Some(Variant::UniqueId(id)) = inst.properties.get(&uid_key) {
-                unique_ids.insert(*id);
-            }
-            stack.extend_from_slice(&inst.children);
-            instances.insert(r, inst.clone());
-        }
-
-        WeakDom {
-            departures: None,
-            inner: Arc::new(WeakDomInner {
-                instances,
-                root_ref,
-                unique_ids,
-                props_shared_dirty: src.props_shared_dirty,
-                remove_revision: src.remove_revision,
-            }),
-        }
+        self.clone_without_children_of(&skipped)
     }
 
     /// Clones only instances reachable from `root_ref()`, omitting detached
     /// orphans (`parent == Ref::none()`) and their subtrees while keeping
     /// copy-on-write shared property maps intact.
     pub fn clone_reachable(&self) -> WeakDom {
-        let src = &self.inner;
-        let root_ref = src.root_ref;
-        let mut instances = RefMap::with_capacity_and_hasher(src.instances.len(), Default::default());
-        let mut unique_ids = AHashSet::new();
-        let uid_key = unique_id_key();
-        let mut stack: Vec<Ref> = Vec::with_capacity(256);
-        stack.push(root_ref);
+        self.clone_without_children_of(&[])
+    }
 
-        while let Some(r) = stack.pop() {
-            let Some(inst) = src.instances.get(&r) else {
-                continue;
-            };
-            if let Some(Variant::UniqueId(id)) = inst.properties.get(&uid_key) {
-                unique_ids.insert(*id);
+    fn clone_without_children_of(&self, emptied: &[Ref]) -> WeakDom {
+        // A few instances are copied; of many, the rest is taken out of a
+        // copy that shares them.
+        const FEW: usize = 20_000;
+        let mut kept = vec![self.root_ref()];
+        let mut at = 0;
+        while at < kept.len() && kept.len() <= FEW {
+            if let Some(i) = self.get_by_ref(kept[at]).filter(|_| !emptied.contains(&kept[at])) {
+                kept.extend_from_slice(&i.children);
             }
-            stack.extend_from_slice(&inst.children);
-            instances.insert(r, inst.clone());
+            at += 1;
         }
-
-        WeakDom {
-            departures: None,
-            inner: Arc::new(WeakDomInner {
-                instances,
-                root_ref,
-                unique_ids,
-                props_shared_dirty: src.props_shared_dirty,
-                remove_revision: src.remove_revision,
-            }),
+        let uid_key = unique_id_key();
+        let id_of = |i: &Instance| match i.properties.get(&uid_key) {
+            Some(Variant::UniqueId(id)) => Some(*id),
+            _ => None,
+        };
+        if kept.len() <= FEW {
+            let copies = kept.iter().filter_map(|r| Some((*r, self.get_by_ref(*r)?.clone())));
+            let mut instances: Instances = copies.collect();
+            for service in emptied {
+                instances.get_mut(service).expect("its parent is kept").children.clear();
+            }
+            return WeakDom {
+                departures: None,
+                inner: WeakDomInner {
+                    unique_ids: Arc::new(instances.values().filter_map(id_of).collect()),
+                    instances,
+                    root_ref: self.root_ref(),
+                    remove_revision: self.remove_revision(),
+                },
+            };
         }
+        let mut copy = WeakDom { departures: None, inner: self.inner.clone() };
+        let instances = &mut copy.inner.instances;
+        let is_orphan = |i: &&Instance| i.parent.is_none() && i.referent != self.root_ref();
+        let mut gone: Vec<Ref> = self.inner.instances.values().filter(is_orphan).map(|i| i.referent).collect();
+        for service in emptied {
+            gone.append(&mut instances.get_mut(service).expect("a child of the root").children);
+        }
+        while let Some(r) = gone.pop() {
+            let Some(i) = instances.remove(&r) else { continue };
+            if let Some(id) = id_of(&i) {
+                Arc::make_mut(&mut copy.inner.unique_ids).remove(&id);
+            }
+            gone.extend(i.children);
+        }
+        copy
     }
 
     /// Subscribe to changes in sibling positions. A missing batch calls for
@@ -265,7 +194,6 @@ impl WeakDom {
         }
 
         let inner = self.inner_mut();
-        inner.props_shared_dirty = true;
         if !removed.is_empty() {
             inner.remove_revision = inner.remove_revision.wrapping_add(1);
         }
@@ -273,13 +201,13 @@ impl WeakDom {
             if inner.instances.contains_key(&r) {
                 let instance = inner.instances.remove(&r).unwrap();
                 if let Some(Variant::UniqueId(unique_id)) = instance.properties.get(&uid_key) {
-                    inner.unique_ids.remove(unique_id);
+                    Arc::make_mut(&mut inner.unique_ids).remove(unique_id);
                 }
             }
         }
         for (r, i) in records {
             if let Some(Variant::UniqueId(id)) = i.properties.get(&uid_key) {
-                inner.unique_ids.insert(*id);
+                Arc::make_mut(&mut inner.unique_ids).insert(*id);
             }
             inner.instances.insert(r, i);
         }
@@ -290,13 +218,12 @@ impl WeakDom {
     pub fn new(builder: InstanceBuilder) -> WeakDom {
         let mut dom = WeakDom {
             departures: None,
-            inner: Arc::new(WeakDomInner {
-                instances: RefMap::default(),
+            inner: WeakDomInner {
+                instances: Instances::default(),
                 root_ref: builder.referent,
-                unique_ids: AHashSet::new(),
-                props_shared_dirty: true,
+                unique_ids: Default::default(),
                 remove_revision: 0,
-            }),
+            },
         };
 
         dom.insert(Ref::none(), builder);
@@ -310,24 +237,22 @@ impl WeakDom {
     /// again (after a load, for a copy made for Play) is cheap. Returns how
     /// many instances started sharing.
     pub fn share_properties(&mut self) -> usize {
-        if !self.inner.props_shared_dirty {
+        if !self.inner.instances.has_own_props() {
             return 0;
         }
-        let inner = self.inner_mut();
-        let mut by_class: ustr::UstrMap<Vec<&mut crate::props::PropMap>> = Default::default();
-        for inst in inner.instances.values_mut() {
-            if !inst.properties.is_shared() {
-                by_class.entry(inst.class).or_default().push(&mut inst.properties);
-            }
-        }
         let mut shared = 0;
-        for (_, mut maps) in by_class {
-            if maps.len() >= 8 {
-                crate::props::share(&mut maps);
-                shared += maps.iter().filter(|m| m.is_shared()).count();
+        self.inner_mut().instances.with_own_props(|own| {
+            let mut by_class: ustr::UstrMap<Vec<&mut crate::props::PropMap>> = Default::default();
+            for (class, props) in own {
+                by_class.entry(class).or_default().push(props);
             }
-        }
-        inner.props_shared_dirty = false;
+            for (_, mut maps) in by_class {
+                if maps.len() >= 8 {
+                    crate::props::share(&mut maps);
+                    shared += maps.iter().filter(|m| m.is_shared()).count();
+                }
+            }
+        });
         shared
     }
 
@@ -371,17 +296,16 @@ impl WeakDom {
             }
         }
 
-        let instances: RefMap<Instance> = instances.into_iter().collect();
+        let instances: Instances = instances.into_iter().collect();
 
         WeakDom {
             departures: None,
-            inner: Arc::new(WeakDomInner {
+            inner: WeakDomInner {
                 instances,
                 root_ref,
-                unique_ids,
-                props_shared_dirty: true,
+                unique_ids: Arc::new(unique_ids),
                 remove_revision: 0,
-            }),
+            },
         }
     }
 
@@ -404,17 +328,21 @@ impl WeakDom {
         self.inner.instances.len()
     }
 
+    /// Every instance stored, detached ones too, in no order.
+    pub fn instances(&self) -> impl Iterator<Item = &Instance> {
+        self.inner.instances.values()
+    }
+
     /// Returns `true` if the `WeakDom` contains no instances.
     pub fn is_empty(&self) -> bool {
-        self.inner.instances.is_empty()
+        self.len() == 0
     }
 
     /// Consumes the WeakDom, returning its underlying root ref and backing
     /// storage. This method is useful when tree-preserving operations are too
     /// slow.
     pub fn into_raw(self) -> (Ref, AHashMap<Ref, Instance>) {
-        let inner = Arc::unwrap_or_clone(self.inner);
-        (inner.root_ref, inner.instances.into_iter().collect())
+        (self.inner.root_ref, self.inner.instances.into_map())
     }
 
     /// Returns the referent of the root instance of the `WeakDom`.
@@ -430,7 +358,6 @@ impl WeakDom {
     /// Returns a _mutable_ reference to the root instance of the `WeakDom`.
     pub fn root_mut(&mut self) -> &mut Instance {
         let inner = self.inner_mut();
-        inner.props_shared_dirty = true;
         let root_ref = inner.root_ref;
         inner.instances.get_mut(&root_ref).unwrap()
     }
@@ -446,9 +373,7 @@ impl WeakDom {
     /// it is not found.
     #[inline]
     pub fn get_by_ref_mut(&mut self, referent: Ref) -> Option<&mut Instance> {
-        let inner = self.inner_mut();
-        inner.props_shared_dirty = true;
-        inner.instances.get_mut(&referent)
+        self.inner_mut().instances.get_mut(&referent)
     }
 
     /// Returns the [`UniqueId`] for the Instance with the provided referent, if it
@@ -601,9 +526,8 @@ impl WeakDom {
     /// conversion, `UniqueId` checks, and per-call ChaCha12 RNG (`Ref::new()`).
     #[inline]
     pub fn insert_leaf(&mut self, parent_ref: Ref, class: crate::Ustr, name: String) -> Ref {
-        let referent = next_fast_ref();
+        let referent = crate::next_ref();
         let inner = self.inner_mut();
-        inner.props_shared_dirty = true;
         let child_index = if parent_ref.is_some() {
             let p = inner
                 .instances
@@ -698,7 +622,7 @@ impl WeakDom {
                 .remove(&referent)
                 .unwrap_or_else(|| panic!("cannot remove an instance that does not exist"));
             if let Some(Variant::UniqueId(unique_id)) = instance.properties.get(&uid_key) {
-                inner.unique_ids.remove(unique_id);
+                Arc::make_mut(&mut inner.unique_ids).remove(unique_id);
             }
             to_remove.extend(instance.children);
         }
@@ -935,6 +859,39 @@ impl WeakDom {
         root_ref
     }
 
+    /// rustudio: puts a copy of `src`'s tree under `referent` below `parent_ref`,
+    /// each instance keeping the referent (and so every Ref property) it has in
+    /// `src`. For trees many DOMs hold a copy of: no referents to make or remap.
+    ///
+    /// # Panics
+    /// If `parent_ref` is not here, or an instance of the tree already is.
+    pub fn copy_tree_from(&mut self, src: &WeakDom, referent: Ref, parent_ref: Ref) {
+        let uid_key = unique_id_key();
+        let mut stack = vec![(referent, parent_ref)];
+        while let Some((r, parent)) = stack.pop() {
+            let Some(instance) = src.get_by_ref(r) else { continue };
+            assert!(!self.inner.instances.contains_key(&r), "the tree is already in this WeakDom");
+            let mut copy = instance.clone();
+            copy.parent = parent;
+            stack.extend(copy.children.iter().map(|&c| (c, r)));
+            if copy.properties.contains_key(&uid_key) {
+                self.inner_insert(r, copy);
+            } else {
+                self.inner_mut().instances.insert(r, copy);
+            }
+        }
+        let parent = self
+            .inner_mut()
+            .instances
+            .get_mut(&parent_ref)
+            .expect("the parent of the copied tree must be in this WeakDom");
+        let at = parent.children.len() as u32;
+        parent.children.push(referent);
+        if let Some(top) = self.inner_mut().instances.get_mut(&referent) {
+            top.child_index = at;
+        }
+    }
+
     /// Similar to `clone_into_external`, but clones multiple subtrees all at once. This
     /// method will preserve Ref properties that point across the cloned subtrees.
     pub fn clone_multiple_into_external(&self, referents: &[Ref], dest: &mut WeakDom) -> Vec<Ref> {
@@ -968,8 +925,11 @@ impl WeakDom {
     fn inner_insert(&mut self, referent: Ref, instance: Instance) {
         let uid_key = unique_id_key();
         let inner = self.inner_mut();
-        inner.props_shared_dirty = true;
+        let has_id = instance.properties.contains_key(&uid_key);
         inner.instances.insert(referent, instance);
+        if !has_id {
+            return;
+        }
 
         // We need to ensure that the value of the Instance.UniqueId property does
         // not collide with another instance. If it does, we must regenerate
@@ -999,12 +959,12 @@ impl WeakDom {
                     }
                 };
 
-                inner.unique_ids.insert(new_unique_id);
+                Arc::make_mut(&mut inner.unique_ids).insert(new_unique_id);
                 instance
                     .properties
                     .insert(uid_key, Variant::UniqueId(new_unique_id));
             } else {
-                inner.unique_ids.insert(*unique_id);
+                Arc::make_mut(&mut inner.unique_ids).insert(*unique_id);
             };
         }
     }
@@ -1019,7 +979,7 @@ impl WeakDom {
             .unwrap_or_else(|| panic!("cannot remove an instance that does not exist"));
 
         if let Some(Variant::UniqueId(unique_id)) = instance.properties.get(&uid_key) {
-            inner.unique_ids.remove(unique_id);
+            Arc::make_mut(&mut inner.unique_ids).remove(unique_id);
         }
 
         instance
@@ -1053,13 +1013,12 @@ impl Default for WeakDom {
     fn default() -> WeakDom {
         WeakDom {
             departures: None,
-            inner: Arc::new(WeakDomInner {
-                instances: RefMap::default(),
+            inner: WeakDomInner {
+                instances: Instances::default(),
                 root_ref: Ref::none(),
-                unique_ids: AHashSet::new(),
-                props_shared_dirty: false,
+                unique_ids: Default::default(),
                 remove_revision: 0,
-            }),
+            },
         }
     }
 }
@@ -1647,34 +1606,9 @@ mod test {
     }
 }
 
-#[inline]
-fn next_fast_ref() -> Ref {
-    thread_local! {
-        static FAST_REF_STATE: std::cell::Cell<(u64, u64)> = std::cell::Cell::new((0, 0));
-    }
-    FAST_REF_STATE.with(|c| {
-        let (mut hi, mut lo) = c.get();
-        if hi == 0 {
-            // Seed per-thread high 64 bits once from Ref::new() so refs stay
-            // globally collision-free across threads, DOMs, and loaded files.
-            let seed = Ref::new();
-            let bits: u128 = unsafe { std::mem::transmute(seed) };
-            hi = ((bits >> 64) as u64) | 1;
-            lo = 1;
-        } else {
-            lo = lo.wrapping_add(1);
-            if lo == 0 {
-                hi = hi.wrapping_add(1).max(1);
-            }
-        }
-        c.set((hi, lo));
-        Ref::some(((hi as u128) << 64) | (lo as u128))
-    })
-}
-
 /// Refreshes `child_index` hints for a small parent (`<= 20` children) after a
 /// shift-removing operation.
-fn refresh_child_indices(instances: &mut RefMap<Instance>, parent_ref: Ref) {
+fn refresh_child_indices(instances: &mut Instances, parent_ref: Ref) {
     let mut buf = [Ref::none(); 20];
     let n = {
         let Some(p) = instances.get(&parent_ref) else { return };
@@ -1698,7 +1632,7 @@ fn refresh_child_indices(instances: &mut RefMap<Instance>, parent_ref: Ref) {
 /// shift-remove preserves order. Uses `hint` (`Instance::child_index`) for O(1)
 /// lookup on large containers, verifying before removal and falling back to a
 /// reverse linear scan if stale.
-fn remove_child_indexed(instances: &mut RefMap<Instance>, parent_ref: Ref, referent: Ref, hint: u32) -> usize {
+fn remove_child_indexed(instances: &mut Instances, parent_ref: Ref, referent: Ref, hint: u32) -> usize {
     let (swapped, changed) = {
         let Some(parent) = instances.get_mut(&parent_ref) else { return usize::MAX };
         let i = if parent.children.get(hint as usize) == Some(&referent) {

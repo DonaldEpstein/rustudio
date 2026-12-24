@@ -7,7 +7,7 @@ use crate::time::{Duration, Instant};
 
 use glam::Vec3;
 use rbx_dom_weak::types::{CFrame, Color3uint8, Enum, Ref, Variant, Vector3};
-use rbx_dom_weak::{ustr, InstanceBuilder, Ustr, WeakDom};
+use rbx_dom_weak::{ustr, InstanceBuilder, TreeOrder, Ustr, WeakDom};
 use rbx_reflection::ClassTag;
 
 use crate::mech;
@@ -969,6 +969,27 @@ fn needs_solid_mesh_upgrade(inst: &rbx_dom_weak::Instance) -> bool {
     legacy_no_tangent_mesh_data2(inst).is_some()
 }
 
+/// The text a binary file's read left as bytes: it can't tell the two apart
+/// for a property the reflection database doesn't know, and XML writes them
+/// differently (base64 for bytes). The API dump says which are text.
+fn untyped_text(inst: &rbx_dom_weak::Instance) -> Vec<(Ustr, Variant)> {
+    let Some(api) = crate::api::get() else { return Vec::new() };
+    let text = |(name, value): (&Ustr, &Variant)| {
+        let Variant::BinaryString(bytes) = value else { return None };
+        // Even printable bytes can be a real BinaryString. Only the schema
+        // can tell us when a binary place stored a string in this field.
+        let (_, member) = api.lookup(&inst.class, name)?;
+        let ty = member.value_type.as_ref()?.1.as_str();
+        let value = match ty {
+            "string" | "ProtectedString" => Variant::String(std::str::from_utf8(bytes.as_ref()).ok()?.into()),
+            "ContentId" => Variant::ContentId(std::str::from_utf8(bytes.as_ref()).ok()?.into()),
+            _ => return None,
+        };
+        Some((*name, value))
+    };
+    inst.properties.iter().filter_map(text).collect()
+}
+
 fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(WeakDom, Vec<Ref>)> {
     static KEYS: std::sync::OnceLock<[Ustr; 4]> = std::sync::OnceLock::new();
     let keys = *KEYS.get_or_init(|| DECAL_VIEWS.map(ustr));
@@ -976,6 +997,9 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
     let texture = crate::ukey!("Texture");
     let mut decals = Vec::new();
     let mut upgrade_unions = Vec::new();
+    let mut texts = Vec::new();
+    let packages = crate::ukey!("Packages");
+    let mut nested_packages = Vec::new();
     let mut colors = false;
     let mut skipped_roots = false;
     let mut non_archivable_descendants = Vec::new();
@@ -1006,8 +1030,19 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
                     decals.push(cur);
                 }
             }
+            // Older project imports inferred the Packages service from a folder
+            // name. Studio locks that service to game and rejects a nested one.
+            if inst.class == packages && inst.parent() != dom.root_ref() {
+                nested_packages.push(cur);
+            }
             if needs_solid_mesh_upgrade(inst) {
                 upgrade_unions.push(cur);
+            }
+            if xml {
+                let found = untyped_text(inst);
+                if !found.is_empty() {
+                    texts.push((cur, found));
+                }
             }
             colors = colors || has_legacy_color(inst);
             for &child in inst.children().iter().rev() {
@@ -1019,7 +1054,9 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
         && non_archivable_descendants.is_empty()
         && !colors
         && decals.is_empty()
+        && nested_packages.is_empty()
         && upgrade_unions.is_empty()
+        && texts.is_empty()
     {
         return None;
     }
@@ -1030,6 +1067,11 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
         .collect();
     let mut clean = WeakDom::new(InstanceBuilder::new("DataModel"));
     let (roots, map) = dom.clone_multiple_into_external_mapped(&keep_roots, &mut clean);
+    for r in nested_packages {
+        if let Some(inst) = map.get(&r).and_then(|&id| clean.get_by_ref_mut(id)) {
+            inst.class = crate::ukey!("Folder");
+        }
+    }
     for r in non_archivable_descendants {
         if let Some(&mapped) = map.get(&r) {
             if clean.get_by_ref(mapped).is_some() {
@@ -1039,6 +1081,13 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
     }
     if colors {
         normalize_color3_types_for_refs(&mut clean, &roots);
+    }
+    for (r, values) in texts {
+        if let Some(inst) = map.get(&r).and_then(|&mapped| clean.get_by_ref_mut(mapped)) {
+            for (name, value) in values {
+                inst.properties.insert(name, value);
+            }
+        }
     }
     for r in decals {
         if let Some(&mapped) = map.get(&r) {
@@ -1286,7 +1335,11 @@ pub fn xml_to_writer<W: std::io::Write>(
     refs: &[Ref],
     out: W,
 ) -> Result<(), String> {
-    let options = rbx_xml::EncodeOptions::new().reflection_database(serialize_db());
+    // Studio is ahead of the reflection database: what it doesn't know is
+    // written as it was read, as the binary writer does, not dropped.
+    let options = rbx_xml::EncodeOptions::new()
+        .reflection_database(serialize_db())
+        .property_behavior(rbx_xml::EncodePropertyBehavior::WriteUnknown);
     if let Some((clean, roots)) = serialization_snapshot(dom, refs, true) {
         return rbx_xml::to_writer(out, &clean, &roots, options).map_err(|e| e.to_string());
     }
@@ -2035,19 +2088,31 @@ pub fn new_part(
 }
 
 impl Document {
-    fn from_dom(mut dom: WeakDom, kind: DocKind, path: Option<PathBuf>, title: String) -> Self {
+    fn from_dom(dom: WeakDom, kind: DocKind, path: Option<PathBuf>, title: String) -> Self {
+        let is_place = dom.len() >= 10_000;
+        let doc = Self::from_copy(dom, kind, path, title);
+        if is_place && cfg!(not(any(target_os = "ios", target_os = "android"))) {
+            // (a place's worth: the full-size maps / decode scratch buffers
+            // are free now, and go back to the system)
+            crate::heap::trim();
+        }
+        doc
+    }
+
+    /// `from_dom` for a DataModel copied from one in memory, which leaves
+    /// little to hand back to the system: with a big place open that took
+    /// longer than the copy, and Play makes several. (A phone wants even that.)
+    fn from_copy(mut dom: WeakDom, kind: DocKind, path: Option<PathBuf>, title: String) -> Self {
         // Instances of a class share their common property values from here
         // on (rbx_dom_weak's PropMap): ~1 GB less on a 180 000 instance place.
         // RUSTUDIO_NO_SHARE_PROPS=1 leaves every instance with its own
         // values, to rule the sharing in or out of a property bug.
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*OFF.get_or_init(|| std::env::var_os("RUSTUDIO_NO_SHARE_PROPS").is_some()) {
-            // (a place's worth: the full-size maps / decode scratch buffers
-            // are free now, and go back to the system)
-            let shared = dom.share_properties();
-            if shared >= 10_000 || dom.len() >= 10_000 {
-                crate::heap::trim();
-            }
+            dom.share_properties();
+        }
+        if cfg!(any(target_os = "ios", target_os = "android")) && dom.len() >= 10_000 {
+            crate::heap::trim();
         }
         Document {
             dom,
@@ -2834,7 +2899,21 @@ impl Document {
     /// A throwaway document (used while the real one is lent to Lua).
     /// Wraps a DOM built for a play session (the client's copy).
     pub fn from_play_dom(dom: WeakDom, title: String) -> Self {
-        Self::from_dom(dom, DocKind::Place, None, title)
+        Self::from_copy(dom, DocKind::Place, None, title)
+    }
+
+    /// Gives a document that shares its instances with copies of it a table of
+    /// its own, made on another thread, so that reading it costs no more than
+    /// before it was copied. Not a very big one: its table is memory again.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn own_table_meanwhile(&mut self) {
+        if self.dom.len() > mech::OWN_TABLE_MOST {
+            return;
+        }
+        if let Some(make) = self.dom.own_table() {
+            // (without a thread it goes on sharing)
+            let _ = std::thread::Builder::new().name("rustudio-dom".into()).spawn(make);
+        }
     }
 
     /// A placeholder while the real document is lent to a script world: its two
@@ -2883,7 +2962,7 @@ impl Document {
         let mut map = rustc_hash::FxHashMap::with_capacity_and_hasher(raw_map.len() + 1, Default::default());
         map.insert(root.referent(), new_root);
         map.extend(raw_map);
-        let mut doc = Self::from_dom(dom, DocKind::Place, self.path.clone(), title);
+        let mut doc = Self::from_copy(dom, DocKind::Place, self.path.clone(), title);
         doc.cloud = self.cloud.clone();
         (doc, map)
     }
@@ -2909,7 +2988,7 @@ impl Document {
         }
         let path = self.path.take();
         let cloud = self.cloud.take();
-        let mut doc = Self::from_dom(self.dom, DocKind::Place, path, title);
+        let mut doc = Self::from_copy(self.dom, DocKind::Place, path, title);
         doc.cloud = cloud;
         doc
     }
@@ -3800,11 +3879,14 @@ impl Document {
             || head.starts_with(b"<?xml");
         let mut dom = if xml {
             let clean = strip_invalid_xml_char_refs(head);
-            match rbx_xml::from_reader(Cursor::new(clean.as_ref()), rbx_xml::DecodeOptions::new().reflection_database(db())) {
+            let options = rbx_xml::DecodeOptions::new()
+                .reflection_database(db())
+                .property_behavior(rbx_xml::DecodePropertyBehavior::ReadUnknown);
+            match rbx_xml::from_reader(Cursor::new(clean.as_ref()), options.clone()) {
                 Ok(dom) => dom,
                 Err(first_err) => {
                     if let Some(fixed) = normalize_xml_struct_properties(clean.as_ref()) {
-                        match rbx_xml::from_reader(Cursor::new(&fixed), rbx_xml::DecodeOptions::new().reflection_database(db())) {
+                        match rbx_xml::from_reader(Cursor::new(&fixed), options) {
                             Ok(dom) => dom,
                             Err(retry_err) => {
                                 return Err(format!("{retry_err} (original: {first_err})"));
@@ -5143,11 +5225,13 @@ impl Document {
         }
     }
 
+    /// Renames an instance. A singleton keeps its class's name: Studio ignores
+    /// writes to `Terrain.Name` (no error, no Changed).
     pub fn rename(&mut self, r: Ref, name: &str) {
         let Some(inst) = self.dom.get_by_ref_mut(r) else {
             return;
         };
-        if inst.name == name {
+        if inst.name == name || (is_singleton(&inst.class) && name != inst.class.as_str()) {
             return;
         }
         let old = std::mem::replace(&mut inst.name, name.to_string());
@@ -6902,12 +6986,19 @@ fn property_aliases(
             }
         }
     }
-    // Content -> Legacy ContentId twin (skip object-backed EditableImage/EditableMesh Content).
+    // Content -> Legacy ContentId twin. SurfaceAppearance clears its legacy
+    // ContentId when assigned an object-backed Content (EditableImage) so the
+    // legacy property reads back empty; other classes leave the legacy slot
+    // untouched so legacy-only readers keep resolving EditableMesh/EditableImage
+    // via doc.prop's twin fallback.
     if name.ends_with("Content")
         && class_has_prop_type(class, name, rbx_dom_weak::types::VariantType::Content)
     {
         let uri = match value {
-            Variant::Content(c) if c.as_object().is_none() => Some(c.as_uri().unwrap_or("").to_string()),
+            Variant::Content(c) if c.as_object().is_some() => {
+                (class == "SurfaceAppearance").then(String::new)
+            }
+            Variant::Content(c) => Some(c.as_uri().unwrap_or("").to_string()),
             Variant::String(s) => Some(s.clone()),
             _ => None,
         };
@@ -7088,12 +7179,7 @@ impl ClassIndex {
         let marks = match marks {
             Marks::Some(m) if self.doc_id == d.id => m,
             _ => {
-                let list: Vec<Ref> = d
-                    .dom
-                    .descendants()
-                    .filter(|i| want(i.class.as_str()))
-                    .map(|i| i.referent())
-                    .collect();
+                let list = d.dom.find_classes(d.dom.root_ref(), TreeOrder::ByLevel, &[], &want);
                 let changed = list != self.list || self.doc_id != d.id;
                 self.doc_id = d.id;
                 self.destroy_rev = cur_destroy;
@@ -7776,6 +7862,33 @@ mod studio_defaults_tests {
             Some(Variant::ContentId(rbx_dom_weak::types::ContentId::from("rbxassetid://1523514".to_string())))
         );
         assert_eq!(content_legacy_names("TextureContent"), vec!["TextureID", "TextureId", "Texture", "Graphic"]);
+    }
+
+    #[test]
+    fn save_repairs_nested_packages_only() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let service = dom.insert(root, InstanceBuilder::new("Packages"));
+        let storage = dom.insert(root, InstanceBuilder::new("ReplicatedStorage"));
+        let folder = dom.insert(storage, InstanceBuilder::new("Packages"));
+        dom.insert(folder, InstanceBuilder::new("ModuleScript").with_name("Dependency"));
+
+        for xml in [false, true] {
+            let mut bytes = Vec::new();
+            local_to_writer(&dom, &[service, storage], xml, &mut bytes).unwrap();
+            let saved = Document::decode(&bytes).unwrap();
+            let child = |parent: Ref, name: &str| {
+                saved.get_by_ref(parent).unwrap().children().iter()
+                    .map(|&id| saved.get_by_ref(id).unwrap())
+                    .find(|i| i.name == name).unwrap()
+            };
+            assert_eq!(child(saved.root_ref(), "Packages").class.as_str(), "Packages");
+            let rs = child(saved.root_ref(), "ReplicatedStorage");
+            let pkg = child(rs.referent(), "Packages");
+            assert_eq!(pkg.class.as_str(), "Folder");
+            assert_eq!(child(pkg.referent(), "Dependency").class.as_str(), "ModuleScript");
+            assert_eq!(dom.get_by_ref(folder).unwrap().class.as_str(), "Packages");
+        }
     }
 
     #[test]
@@ -9763,6 +9876,22 @@ mod spill_tests {
     }
 
     #[test]
+    fn terrain_singleton_keeps_its_name() {
+        let mut doc = Document::new_place();
+        let ws = doc.find_child(doc.dom.root_ref(), "Workspace").unwrap();
+        let terrain = doc.find_child(ws, "Terrain").unwrap();
+        let undo = doc.undo_len();
+        doc.rename(terrain, "Ground");
+        assert_eq!(doc.dom.get_by_ref(terrain).unwrap().name, "Terrain");
+        assert_eq!(doc.undo_len(), undo);
+
+        // A place saved with a renamed Terrain can still be put right.
+        doc.dom.get_by_ref_mut(terrain).unwrap().name = "Ground".into();
+        doc.rename(terrain, "Terrain");
+        assert_eq!(doc.dom.get_by_ref(terrain).unwrap().name, "Terrain");
+    }
+
+    #[test]
     fn model_paste_skips_non_deserializable_and_service_classes() {
         let mut doc = Document::new_place();
         let ws = doc.find_child(doc.dom.root_ref(), "Workspace").unwrap();
@@ -10722,6 +10851,60 @@ mod spill_tests {
         xml_to_writer(&doc.dom, &roots, &mut xml_bytes).expect("xml encode with NetAssetRef");
         let xml_str = String::from_utf8(xml_bytes).expect("utf8 xml");
         assert!(xml_str.contains("SolidMeshHolder"), "XML should serialize upgraded SolidMeshHolder");
+    }
+
+    #[test]
+    fn unknown_printable_binary_string_stays_binary_on_xml_round_trip() {
+        let xml = br#"<roblox version="4"><Item class="Folder" referent="RBX1">
+            <Properties><BinaryString name="FutureBlob">QUJD</BinaryString></Properties>
+        </Item></roblox>"#;
+        let dom = Document::decode(xml).unwrap();
+        let mut saved = Vec::new();
+        xml_to_writer(&dom, dom.root().children(), &mut saved).unwrap();
+        let back = Document::decode(&saved).unwrap();
+        let folder = back.descendants().find(|i| i.class == "Folder").unwrap();
+        assert_eq!(
+            folder.properties.get(&ustr("FutureBlob")),
+            Some(&Variant::BinaryString(b"ABC".to_vec().into())),
+        );
+    }
+
+    #[test]
+    fn xml_keeps_what_the_reflection_database_does_not_know() {
+        // Studio is ahead of rbx_reflection_database: a property added since,
+        // and a whole class, with what a binary file's read leaves on it.
+        let tags = rbx_dom_weak::types::BinaryString::from(b"kept".to_vec());
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let known = dom.insert(
+            root,
+            InstanceBuilder::new("ParticleEmitter").with_property("WarpEnabled", Variant::Bool(true)),
+        );
+        // In the API dump but not the reflection database, and in neither.
+        let bytes = |b: &[u8]| Variant::BinaryString(rbx_dom_weak::types::BinaryString::from(b.to_vec()));
+        let dumped = dom.insert(
+            root,
+            InstanceBuilder::new("ProximityPrompt").with_property("CollisionGroup", bytes(b"doors")),
+        );
+        let unknown = dom.insert(
+            root,
+            InstanceBuilder::new("PlayerRole")
+                .with_property("SomeBlob", bytes(&[0, 1, 2]))
+                .with_property("Text", Variant::String("role".into()))
+                .with_property("Tags", Variant::BinaryString(tags.clone())),
+        );
+        let mut xml = Vec::new();
+        xml_to_writer(&dom, &[known, dumped, unknown], &mut xml).unwrap();
+        let back = Document::decode(&xml).unwrap();
+        let prop = |class: &str, name: &str| {
+            let inst = back.descendants().find(|i| i.class == class).unwrap();
+            inst.properties.get(&ustr(name)).cloned()
+        };
+        assert_eq!(prop("ParticleEmitter", "WarpEnabled"), Some(Variant::Bool(true)));
+        assert_eq!(prop("PlayerRole", "Text"), Some(Variant::String("role".into())));
+        assert_eq!(prop("PlayerRole", "Tags"), Some(Variant::BinaryString(tags)));
+        assert_eq!(prop("PlayerRole", "SomeBlob"), Some(bytes(&[0, 1, 2])));
+        assert_eq!(prop("ProximityPrompt", "CollisionGroup"), Some(Variant::String("doors".into())));
     }
 
     #[test]

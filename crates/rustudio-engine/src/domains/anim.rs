@@ -29,6 +29,7 @@ use std::collections::HashMap;
 use glam::{Mat3, Vec3};
 use mlua::{Function, Lua, MultiValue, Value};
 use rbx_dom_weak::types::{Ref, Variant};
+use rbx_dom_weak::{Instance, TreeOrder};
 
 use crate::runtime::*;
 
@@ -553,6 +554,12 @@ pub fn set_physics_humanoids(lua: &Lua, hums: impl IntoIterator<Item = Ref>) {
         st.physics_hums.clear();
         st.physics_hums.extend(hums);
     });
+}
+
+/// Whether the session's physics controller steps `h`
+/// (`set_physics_humanoids`): its state changes come from there.
+pub fn session_steps(lua: &Lua, h: Ref) -> bool {
+    lua.app_data_ref::<HumStore>().is_some_and(|st| st.physics_hums.contains(&h))
 }
 
 /// Drops the state machine data of Humanoids the collector freed
@@ -1869,25 +1876,12 @@ fn sync_state(lua: &Lua) -> mlua::Result<()> {
         s.active_motor_set.clear();
         s.iks.clear();
         s.ik_set.clear();
-        for inst in d.dom.descendants() {
-            match inst.class.as_str() {
-                "Motor" | "Motor6D" => {
-                    if motor_wants_step(inst) {
-                        let r = inst.referent();
-                        if s.active_motor_set.insert(r) {
-                            s.active_motors.push(r);
-                        }
-                    }
-                }
-                "IKControl" => {
-                    let r = inst.referent();
-                    if s.ik_set.insert(r) {
-                        s.iks.push(r);
-                    }
-                }
-                _ => {}
-            }
-        }
+        let root = d.dom.root_ref();
+        let moves = |i: &Instance| matches!(i.class.as_str(), "Motor" | "Motor6D") && motor_wants_step(i);
+        s.active_motors = d.dom.find(root, TreeOrder::ByLevel, &[], moves);
+        s.active_motor_set.extend(&s.active_motors);
+        s.iks = d.dom.find_classes(root, TreeOrder::ByLevel, &[], |class| class == "IKControl");
+        s.ik_set.extend(&s.iks);
         s.iks = anim_ik::by_priority(d, &s.iks);
         let ik_set = &s.ik_set;
         s.ik.retain(|k, _| ik_set.contains(k));

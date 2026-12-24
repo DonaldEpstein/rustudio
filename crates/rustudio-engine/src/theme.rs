@@ -653,6 +653,9 @@ pub fn dock_style(style: &egui::Style) -> egui_dock::Style {
         s.overlay.overlay_type = egui_dock::OverlayType::HighlightedAreas;
         s.overlay.feel.center_drop_coverage = 0.56;
         s.overlay.feel.window_drop_coverage = 0.56;
+    } else {
+        // Any positive extra width also enables egui_dock's wide center touch target.
+        s.separator.extra_interact_width = 0.0;
     }
     s.separator.color_idle = divider();
     s.separator.color_hovered = accent();

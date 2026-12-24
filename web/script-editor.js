@@ -202,7 +202,7 @@
   width: 100%;
   height: 100%;
   margin: 0;
-  padding: 6px 24px 32px 10px;
+  padding: 6px 24px 46px 10px;
   border: 0;
   border-radius: 0;
   outline: none;
@@ -237,6 +237,38 @@
 .rsw-se-textarea::selection {
   background: var(--rsw-sel, rgba(59, 130, 246, 0.45));
   color: transparent;
+}
+.rsw-se-history {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  z-index: 4;
+  display: flex;
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid var(--rsw-border, rgba(255,255,255,0.12));
+  border-radius: 6px;
+  background: var(--rsw-popup-bg, rgba(37,39,46,0.94));
+}
+.rsw-se-history[hidden] { display: none; }
+.rsw-se-history button {
+  min-width: 48px;
+  padding: 4px 7px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--rsw-text, #e6edf3);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.rsw-se-history button:hover {
+  border-color: var(--rsw-border, rgba(255,255,255,0.2));
+  background: rgba(255,255,255,0.1);
+}
+.rsw-se-history button:focus-visible {
+  outline: 2px solid var(--rsw-caret, #ffffff);
+  outline-offset: 1px;
 }
 .rsw-se-tok-kw { color: var(--rsw-kw, #f97583); }
 .rsw-se-tok-bi { color: var(--rsw-bi, #79c0ff); }
@@ -709,11 +741,21 @@
     const ta = document.createElement("textarea");
     ta.className = "rsw-se-textarea";
     ta.setAttribute("wrap", "off");
+    ta.setAttribute("aria-label", "Script source");
     ta.setAttribute("spellcheck", "false");
     ta.setAttribute("autocorrect", "off");
     ta.setAttribute("autocapitalize", "off");
     ta.setAttribute("autocomplete", "off");
     ta.setAttribute("data-gramm", "false");
+
+    const history = document.createElement("div");
+    history.className = "rsw-se-history";
+    history.setAttribute("role", "toolbar");
+    history.setAttribute("aria-label", "Text history");
+    history.innerHTML = `
+      <button type="button" class="rsw-se-undo" aria-label="Undo" title="Undo">Undo</button>
+      <button type="button" class="rsw-se-redo" aria-label="Redo" title="Redo">Redo</button>
+    `;
 
     // Built-in Find & Replace bar (lives inside overlay so never hidden behind it).
     const findBar = document.createElement("div");
@@ -746,6 +788,7 @@
     stage.appendChild(activeLine);
     stage.appendChild(backdrop);
     stage.appendChild(ta);
+    stage.appendChild(history);
     stage.appendChild(findBar);
     stage.appendChild(acPopup);
     stage.appendChild(acDoc);
@@ -772,6 +815,15 @@
     const repRow = findBar.querySelector(".rsw-se-replace-row");
     const findCount = findBar.querySelector(".rsw-se-find-count");
     const findCaseBtn = findBar.querySelector(".rsw-se-find-case");
+
+    for (const [selector, command] of [[".rsw-se-undo", "undo"], [".rsw-se-redo", "redo"]]) {
+      const button = history.querySelector(selector);
+      button.addEventListener("pointerdown", (e) => e.preventDefault());
+      button.addEventListener("click", () => {
+        ta.focus({ preventScroll: true });
+        try { document.execCommand(command); } catch {}
+      });
+    }
 
     let scriptId = "";
     let lastExternalVersion = -1;
@@ -1014,12 +1066,14 @@
       }
     };
 
+    const autocompleteRowHeight = () => Math.max(20, Math.round(fontSizePx + 2.6));
+
     const positionAutocomplete = () => {
       if (!acOpen || acItems.length === 0) return;
       const { x, y } = measureCaretStagePos();
       const sw = stage.clientWidth || 300;
       const sh = stage.clientHeight || 200;
-      const rowH = Math.max(14, Math.round(fontSizePx + 2.6));
+      const rowH = autocompleteRowHeight();
       const visibleRows = Math.min(acItems.length, 5, Math.max(1, Math.floor((sh - 10) / rowH)));
       const pw = Math.min(Math.max(120, sw - 8), Math.round(20 * fontSizePx) + 2);
       const ph = visibleRows * rowH + 2;
@@ -1077,7 +1131,7 @@
         return;
       }
       message.hidden = true;
-      const rowH = Math.max(14, Math.round(fontSizePx + 2.6));
+      const rowH = autocompleteRowHeight();
       const iconPx = Math.max(10, Math.min(rowH - 2, Math.round(fontSizePx)));
       const frag = document.createDocumentFragment();
       for (let idx = 0; idx < acItems.length; idx++) {
@@ -1484,6 +1538,9 @@
         let start = pos;
         while (start > 0 && isIdentCont(ta.value.charCodeAt(start - 1))) start--;
         const typed = ta.value.slice(start, pos);
+        // A suggestion from the previous keystroke can still be visible
+        // when Enter finishes a block header. Let smart Enter indent it.
+        if (/^(then|do|else|repeat|end)$/.test(typed)) return false;
         if (typed === label) {
           const isDotMethod = item.kind === "M" && start > 0 && ta.value.charCodeAt(start - 1) === 46;
           if (!isDotMethod) return false;
@@ -1778,9 +1835,11 @@
         }
 
         ta.readOnly = !!cfg.readOnly;
+        history.hidden = ta.readOnly;
 
-        const switched = cfg.scriptId !== scriptId;
+        const lastScriptId = scriptId;
         scriptId = cfg.scriptId || "";
+        const switched = lastScriptId !== scriptId;
 
         // Update diagnostics map if changed.
         const nextDiagSig = cfg.diagSig || "";
@@ -1812,7 +1871,14 @@
         if (switched || extVer !== lastExternalVersion) {
           lastExternalVersion = extVer;
           const nextText = typeof cfg.text === "string" ? cfg.text : "";
-          if (ta.value !== nextText) {
+          // Detaching the editing host discards its native undo history.
+          // Assigning value alone can leave undo entries from another script.
+          const refocus = switched && document.activeElement === ta;
+          if (switched && lastScriptId) {
+            ta.remove();
+            stage.insertBefore(ta, history);
+          }
+          if (switched || ta.value !== nextText) {
             const prevScrollTop = ta.scrollTop;
             const prevScrollLeft = ta.scrollLeft;
             ta.value = nextText;
@@ -1824,6 +1890,7 @@
               ta.scrollLeft = 0;
             }
           }
+          if (refocus) ta.focus({ preventScroll: true });
           renderHighlight(true);
         } else if (diagsChanged) {
           renderHighlight(true);

@@ -845,7 +845,7 @@ struct PartOut {
     @location(3) p3: vec4<f32>, // xyz = objn, w = vcol_r
     @location(4) p4: vec4<f32>, // xy = vcol_gb (or oblique face_studs when oblique!=0), zw = mscale.zw
     @location(5) p5: vec4<f32>, // xyz = linear part color, w = part alpha (plain floats, never bit-packed)
-    @location(6) @interpolate(flat) f0: vec4<f32>, // x = emissive_albedo, y = tint(24b), z = unclamped refl (f32), w = code(13b)|decal_clamp(1b)|flags(7b) <= 2^21
+    @location(6) @interpolate(flat) f0: vec4<f32>, // x = emissive_albedo, y = tint(24b), z = unclamped refl (f32), w = code(13b)|decal_clamp(1b)|flags(7b)|pixelated(1b) <= 2^22
     @location(7) @interpolate(flat) f1: vec4<f32>, // x = packed(19b)|em_exp(5b), y = size.y, z = mscale.x, w = em_rgb(24b)
 };
 
@@ -865,6 +865,7 @@ struct PartData {
     oblique: u32,
     oblique_uv: vec2<f32>,
     decal_clamp: bool,
+    pixelated: bool,
     vtint: vec4<f32>,
     tint: vec4<f32>,
 };
@@ -884,6 +885,7 @@ fn unpack_part(in: PartOut) -> PartData {
     let code = f0w & 0x1FFFu;
     d.decal_clamp = ((f0w >> 13u) & 1u) != 0u;
     let flags = (f0w >> 14u) & 0x7Fu;
+    d.pixelated = ((f0w >> 21u) & 1u) != 0u;
     let mode = flags & 0xFu;
     let has_vtint = (flags >> 4u) & 1u;
     let tint_on = (flags >> 5u) & 1u;
@@ -948,6 +950,18 @@ fn wang_uv(uv: vec2<f32>) -> vec2<f32> {
     let index = ((h ^ (h >> 13u)) * 1274126177u) & 15u;
 //#endif
     return (vec2<f32>(f32(index & 3u), f32(index >> 2u)) + fract(tile)) / WANG_CELLS;
+}
+
+/// Snaps UVs to texel centers with a thin anti-aliased border between texels so
+/// pixelated surfaces stay crisp without shimmering in motion. Uses precomputed
+/// uniform-flow UV derivatives so it is uniformity-safe on every backend.
+fn pixelated_uv(uv: vec2<f32>, udx: vec2<f32>, udy: vec2<f32>, dims: vec2<u32>) -> vec2<f32> {
+    let sz = vec2<f32>(dims);
+    let tex_uv = uv * sz;
+    let fw = abs(udx * sz) + abs(udy * sz);
+    let k = vec2<f32>(0.5) / max(fw * SURFACE_PIXELATED_FILTER_WIDTH, vec2<f32>(1e-5));
+    let f = fract(tex_uv);
+    return (floor(tex_uv) + min(k * f, vec2<f32>(0.5)) + max(k * (f - vec2<f32>(1.0)) + vec2<f32>(0.5), vec2<f32>(0.0))) / sz;
 }
 
 /// A normal map texel (Roblox maps: X right, Y up the image) as (x, y, z).
@@ -1043,7 +1057,9 @@ fn part_out(v: PartIn) -> PartOut {
     let half = v.size.xyz * 0.5;
     let corner = local + half;
     let code = u32(v.extra.x + 0.5) & 0x1FFFu;
-    let packed = u32(v.extra.y + 0.5) & 0x7FFFFu;
+    let extra_y = u32(v.extra.y + 0.5);
+    let packed = extra_y & 0x7FFFFu;
+    let pixelated = (extra_y >> 20u) & 1u;
     let mode = u32(v.extra.w + 0.5) & 0xFu;
     let oblique = select(0u, 1u, v.projection.x == -99.0);
     let tint_on = select(0u, 1u, v.tint.w > 0.5);
@@ -1071,7 +1087,7 @@ fn part_out(v: PartIn) -> PartOut {
         v.emissive.w,
         pack3u8_f(v.tint.rgb),
         v.extra.z,
-        f32(code | (decal_clamp << 13u) | (flags_u7 << 14u)),
+        f32(code | (decal_clamp << 13u) | (flags_u7 << 14u) | (pixelated << 21u)),
     );
     o.f1 = vec4<f32>(
         f32(packed | (em_exp_u << 19u)),
@@ -1573,6 +1589,7 @@ struct LShadowCutoutOut {
     @location(0) lin: f32,
     @location(1) uv: vec2<f32>,
     @location(2) alpha: f32,
+    @location(3) @interpolate(flat) pixelated: f32,
 };
 
 @vertex
@@ -1595,7 +1612,9 @@ fn vs_light_shadow_cutout(v: PartIn) -> LShadowCutoutOut {
     o.lin = dot(part_rel(v, lface.pos.xyz), lface.axis.xyz) * lface.pos.w;
     o.uv = v.uv * v.uvt.xy + select(v.uvt.zw, vec2<f32>(0.0), v.uvt.w < 0.0);
     o.alpha = select(1.0, -v.vcol.a - 1.0, v.vcol.a < -0.5);
-    if (((u32(v.extra.y + 0.5) >> 19u) & 1u) == 1u) {
+    let extra_y = u32(v.extra.y + 0.5);
+    o.pixelated = f32((extra_y >> 20u) & 1u);
+    if (((extra_y >> 19u) & 1u) == 1u) {
         o.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
     }
     return o;
@@ -1608,7 +1627,10 @@ fn fs_light_shadow(i: LShadowOut) -> @location(0) f32 {
 
 @fragment
 fn fs_light_shadow_cutout(i: LShadowCutoutOut) -> @location(0) f32 {
-    if (textureSample(shadow_tex, shadow_tex_sampler, i.uv).a * i.alpha < 0.5) {
+    let udx = dpdx(i.uv);
+    let udy = dpdy(i.uv);
+    let suv = select(i.uv, pixelated_uv(i.uv, udx, udy, textureDimensions(shadow_tex)), i.pixelated > 0.5);
+    if (textureSampleGrad(shadow_tex, shadow_tex_sampler, suv, udx, udy).a * i.alpha < 0.5) {
         discard;
     }
     return clamp(i.lin, 0.0, 1.0);
@@ -1701,11 +1723,15 @@ fn fs_depth_prepass() -> @location(0) vec4<f32> {
 fn fs_decal_depth(in: PartOut) -> @location(0) vec4<f32> {
     let pd = unpack_part(in);
     let in_uv = pd.uv;
+    let udx = dpdx(in_uv);
+    let udy = dpdy(in_uv);
     let mode = u32(pd.extra.w + 0.5);
     let decal_clamp = pd.decal_clamp;
-    let edge_px = 0.5 / vec2<f32>(textureDimensions(tex));
-    let suv = select(in_uv, clamp(in_uv, edge_px, vec2<f32>(1.0) - edge_px), decal_clamp);
-    let ta = textureSample(tex, tex_sampler, suv).a;
+    let dims = textureDimensions(tex);
+    let edge_px = 0.5 / vec2<f32>(dims);
+    let base_uv = select(in_uv, pixelated_uv(in_uv, udx, udy, dims), pd.pixelated);
+    let suv = select(base_uv, clamp(base_uv, edge_px, vec2<f32>(1.0) - edge_px), decal_clamp);
+    let ta = textureSampleGrad(tex, tex_sampler, suv, udx, udy).a;
     if (mode == 2u) {
         if (ta * pd.color.a < 1.0) { discard; }
     } else if (mode == 4u && pd.color.a >= 0.999) {
@@ -1809,10 +1835,11 @@ fn placeholder_checker(base: vec3<f32>, objn: vec3<f32>, c: vec3<f32>, size_y: f
 /// Performance > Shading detail "Low": the sun (one shadow-map tap), its
 /// ambient and the fog. No material maps, sky reflection, light grid, local
 /// lights or specular. Called from part_shade after the box faces' surfaces.
-fn part_shade_low(in: PartOut, base: vec3<f32>, alpha: f32, kind: f32) -> vec4<f32> {
+fn part_shade_low(in: PartOut, base: vec3<f32>, alpha: f32, kind: f32, udx: vec2<f32>, udy: vec2<f32>) -> vec4<f32> {
     let pd = unpack_part(in);
     let in_world = pd.world;
     let in_normal = pd.normal;
+    let mode = u32(pd.extra.w + 0.5);
     var c: vec3<f32>;
     if (kind > 0.5 && kind < 1.5) {
         // Neon: its own colour, unlit (cheap and the same as the full path).
@@ -1837,6 +1864,13 @@ fn part_shade_low(in: PartOut, base: vec3<f32>, alpha: f32, kind: f32) -> vec4<f
             light += g.sun_color.rgb * g.sun_dir.w * ndl * shadow * sun_cover();
         }
         c = base * light;
+    }
+    if ((mode == 1u || mode >= 3u) && any(pd.emissive > vec3<f32>(0.0))) {
+        let cdims = textureDimensions(tex);
+        let edims = select(textureDimensions(emissive_tex), cdims, cdims.x > 1u || cdims.y > 1u);
+        let euv = select(pd.uv, pixelated_uv(pd.uv, udx, udy, edims), pd.pixelated);
+        let emask = textureSampleGrad(emissive_tex, tex_sampler, euv, udx, udy).r;
+        c += base * emask * pd.emissive;
     }
     let see_through_neon = kind > 0.5 && kind < 1.5 && alpha < 0.999;
     var visibility = 1.0;
@@ -1923,16 +1957,22 @@ fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
     let vertex_tint = sq(pd.vtint.rgb);
     var base = pd.color.rgb * vertex_tint;
     var is_plastic = mode == 0u && (kind == 2.0 || (kind == 0.0 && layer < 0));
+    let cdims_low = textureDimensions(tex);
+    let has_cmap_low = cdims_low.x > 1u || cdims_low.y > 1u;
+    let cmap_uv_low = select(in_uv, pixelated_uv(in_uv, uv_dx, uv_dy, cdims_low), pd.pixelated && has_cmap_low);
     if (mode != 0u) {
-        let sample = textureSampleGrad(tex, tex_sampler, in_uv, uv_dx, uv_dy);
+        let sample = textureSampleGrad(tex, tex_sampler, cmap_uv_low, uv_dx, uv_dy);
         let raw = select(1.055 * pow(sample.rgb, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055),
             12.92 * sample.rgb, sample.rgb <= vec3<f32>(0.0031308));
         let squared = raw * raw;
+        let sa_raw = raw * pd.tint.rgb * sqrt(max(in_emissive_albedo, 0.0));
         if (mode == 1u && pd.tint.w > 0.5) {
             let under = sqrt(max(pd.color.rgb, vec3<f32>(0.0))) * pd.vtint.rgb;
-            base = sq(mix(under, raw * pd.tint.rgb * sqrt(max(in_emissive_albedo, 0.0)), sample.a));
+            base = sq(mix(under, sa_raw, sample.a));
         } else if (mode == 1u) {
             base = mix(base, squared * in_emissive_albedo * vertex_tint, sample.a);
+        } else if (mode == 3u && pd.tint.w > 0.5) {
+            base = sa_raw * sa_raw;
         } else if (mode == 5u) {
             base *= squared;
         } else if (mode == 6u) {
@@ -1976,6 +2016,15 @@ fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
     let lobe = low_lobe(in_world, n);
     let ll = low_light(in_world, n, lobe.x, lobe.y, use_shadow_map);
     var color = select(base * ll.light + ll.highlight, base * base * NEON_GLOW, kind > 0.5 && kind < 1.5);
+    if ((mode == 1u || mode >= 3u) && any(pd.emissive > vec3<f32>(0.0))) {
+        let euv = select(
+            select(in_uv, pixelated_uv(in_uv, uv_dx, uv_dy, textureDimensions(emissive_tex)), pd.pixelated),
+            cmap_uv_low,
+            has_cmap_low,
+        );
+        let emask = textureSampleGrad(emissive_tex, tex_sampler, euv, uv_dx, uv_dy).r;
+        color += base * emask * pd.emissive;
+    }
     var pp_fog = 0.0;
     if (g.fog.z > 0.5) {
         pp_fog = fog_amount(length(in_world - g.cam_pos.xyz));
@@ -2140,12 +2189,18 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     // An untiled Decal clamps at the image's edges (a skinned mesh's
     // projection reaches past them: skin.rs decal_base); tiled Textures repeat.
     let mode = select(0u, u32(pd.extra.w + 0.5), SPEC_TEXTURED);
+    let cdims = textureDimensions(tex);
+    let has_cmap = cdims.x > 1u || cdims.y > 1u;
+    // Pixelated surfaces snap all maps to the ColorMap texel grid when a
+    // ColorMap is present; without one, each map falls back to snapping to its
+    // own dimensions (estimate).
+    let sa_uv = select(in_uv, pixelated_uv(in_uv, udx, udy, cdims), pd.pixelated && has_cmap);
     var t_raw = vec3<f32>(1.0);
     var t = vec4<f32>(1.0);
     if (mode != 0u) {
         let decal_clamp = SPEC_TEXTURED && pd.decal_clamp;
-        let edge_px = 0.5 / vec2<f32>(textureDimensions(tex));
-        let suv = select(in_uv, clamp(in_uv, edge_px, vec2<f32>(1.0) - edge_px), decal_clamp);
+        let edge_px = 0.5 / vec2<f32>(cdims);
+        let suv = select(sa_uv, clamp(sa_uv, edge_px, vec2<f32>(1.0) - edge_px), decal_clamp);
         let t_s = textureSampleGrad(tex, tex_sampler, suv, udx, udy);
         t_raw = select(1.055 * pow(max(t_s.rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055), 12.92 * t_s.rgb, t_s.rgb <= vec3<f32>(0.0031308));
         t = vec4<f32>(t_raw * t_raw, t_s.a);
@@ -2186,6 +2241,10 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     } else if (mode == 2u) {
         base = t.rgb * base;
         alpha = alpha * t.a;
+    } else if (mode == 3u && surface) {
+        // SurfaceAppearance AlphaMode=Opaque: tints ColorMap by SurfaceAppearance.Color
+        // and ignores texel alpha even when the part itself is translucent.
+        base = sa_raw * sa_raw;
     } else if (mode == 3u) {
         base = t.rgb * in_emissive_albedo * vtint;
         if (translucent) { alpha = alpha * t.a; }
@@ -2216,12 +2275,18 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         // Separate native-resolution PBR maps (Studio's
         // DefaultUnifiedSurfaceAppearanceEditableImageFS): each map is sampled
         // directly at its own resolution by hardware linear/anisotropic filtering.
-        let sep_pbr = textureDimensions(roughness_tex).x > 1u || textureDimensions(metalness_tex).x > 1u;
+        let rdims = textureDimensions(roughness_tex);
+        let mdims = textureDimensions(metalness_tex);
+        let sdims = textureDimensions(surface_tex);
+        let sep_pbr = rdims.x > 1u || mdims.x > 1u;
         if (sep_pbr) {
-            mat_rough = textureSampleGrad(roughness_tex, tex_sampler, in_uv, udx, udy).r;
-            mat_metal = textureSampleGrad(metalness_tex, tex_sampler, in_uv, udx, udy).r;
-            if (textureDimensions(surface_tex).x > 1u) {
-                let nm = textureSampleGrad(surface_tex, tex_sampler, in_uv, udx, udy);
+            let ruv = select(select(in_uv, pixelated_uv(in_uv, udx, udy, rdims), pd.pixelated), sa_uv, has_cmap);
+            let muv_pbr = select(select(in_uv, pixelated_uv(in_uv, udx, udy, mdims), pd.pixelated), sa_uv, has_cmap);
+            mat_rough = textureSampleGrad(roughness_tex, tex_sampler, ruv, udx, udy).r;
+            mat_metal = textureSampleGrad(metalness_tex, tex_sampler, muv_pbr, udx, udy).r;
+            if (sdims.x > 1u) {
+                let nuv = select(select(in_uv, pixelated_uv(in_uv, udx, udy, sdims), pd.pixelated), sa_uv, has_cmap);
+                let nm = textureSampleGrad(surface_tex, tex_sampler, nuv, udx, udy);
                 let det = udx.x * udy.y - udx.y * udy.x;
                 if (abs(det) > 1e-10) {
                     let tangent = (wdx * udy.y - wdy * udx.y) / det;
@@ -2241,7 +2306,8 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         } else
 //#endif
         if (textureDimensions(surface_tex).x > 1u) {
-            let sa = textureSampleGrad(surface_tex, tex_sampler, in_uv, udx, udy);
+            let suv_pbr = select(select(in_uv, pixelated_uv(in_uv, udx, udy, textureDimensions(surface_tex)), pd.pixelated), sa_uv, has_cmap);
+            let sa = textureSampleGrad(surface_tex, tex_sampler, suv_pbr, udx, udy);
             mat_rough = sa.b;
             mat_metal = sa.a;
             let det = udx.x * udy.y - udx.y * udy.x;
@@ -2468,7 +2534,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     // Performance > Shading detail Low: the box faces' surfaces above still
     // draw (one texel); the lighting below is what costs.
     if (low_part) {
-        return part_shade_low(in, base, alpha, kind);
+        return part_shade_low(in, base, alpha, kind, udx, udy);
     }
     if (spec_pred(8u, g.lamp1.w > 1.5)) {
         // A ViewportFrame (vf_render.rs): Ambient² + LightColor² × N·L
@@ -2477,7 +2543,12 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         // checks/viewport-frame-render/studio); no shadows, sky, fog or
         // local lights. The blit takes the square root.
         let lit = min(g.ambient.rgb + g.sun_color.rgb * max(dot(n, normalize(g.sun_dir.xyz)), 0.0), vec3<f32>(1.0));
-        return see_out(lit * base, alpha, alpha);
+        var vf_em = vec3<f32>(0.0);
+        if ((mode == 1u || mode >= 3u) && any(pd.emissive > vec3<f32>(0.0))) {
+            let euv = select(select(in_uv, pixelated_uv(in_uv, udx, udy, textureDimensions(emissive_tex)), pd.pixelated), sa_uv, has_cmap);
+            vf_em = textureSampleGrad(emissive_tex, tex_sampler, euv, udx, udy).r * pd.emissive;
+        }
+        return see_out((lit + vf_em) * base, alpha, alpha);
     }
     var c: vec3<f32>;
 //#if PIXEL_PROBE
@@ -2719,11 +2790,12 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         }
     }
     c += material_emission * base;
-    // SurfaceAppearance emission: ColorMap x EmissiveMask x EmissiveTint x
-    // EmissiveStrength, unlit.
+    // SurfaceAppearance emission: EmissiveMask x EmissiveTint^2 x EmissiveStrength
+    // added to lighting and multiplied by the final linear albedo (`base`).
     if ((mode == 1u || mode >= 3u) && any(pd.emissive > vec3<f32>(0.0))) {
-        let emask = textureSampleGrad(emissive_tex, tex_sampler, in_uv, udx, udy).r;
-        c += t.rgb * emask * pd.emissive;
+        let euv = select(select(in_uv, pixelated_uv(in_uv, udx, udy, textureDimensions(emissive_tex)), pd.pixelated), sa_uv, has_cmap);
+        let emask = textureSampleGrad(emissive_tex, tex_sampler, euv, udx, udy).r;
+        c += base * emask * pd.emissive;
     }
     // Debug views (RUSTUDIO_SHADE_DEBUG): world normal, or surface colour.
     if (!SPEC_DEBUG_VIEWS) {
@@ -3946,6 +4018,7 @@ struct ShadowCutoutOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) alpha: f32,
+    @location(2) @interpolate(flat) pixelated: f32,
 };
 
 // Whether an instance stays out of the sun's shadow: CastShadow false
@@ -3977,7 +4050,9 @@ fn vs_shadow_cutout(v: PartIn) -> ShadowCutoutOut {
     }
     o.uv = v.uv * v.uvt.xy + select(v.uvt.zw, vec2<f32>(0.0), v.uvt.w < 0.0);
     o.alpha = select(1.0, -v.vcol.a - 1.0, v.vcol.a < -0.5) * v.color.a;
-    if (((u32(v.extra.y + 0.5) >> 19u) & 1u) == 1u) {
+    let extra_y = u32(v.extra.y + 0.5);
+    o.pixelated = f32((extra_y >> 20u) & 1u);
+    if (((extra_y >> 19u) & 1u) == 1u) {
         o.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
     }
     return o;
@@ -3986,7 +4061,10 @@ fn vs_shadow_cutout(v: PartIn) -> ShadowCutoutOut {
 @fragment
 fn fs_shadow_cutout(i: ShadowCutoutOut) {
     // Discard where texture alpha * part alpha < SHADOW_CASTER_MIN_ALPHA.
-    if (textureSample(shadow_tex, shadow_tex_sampler, i.uv).a * i.alpha < SHADOW_CASTER_MIN_ALPHA) {
+    let udx = dpdx(i.uv);
+    let udy = dpdy(i.uv);
+    let suv = select(i.uv, pixelated_uv(i.uv, udx, udy, textureDimensions(shadow_tex)), i.pixelated > 0.5);
+    if (textureSampleGrad(shadow_tex, shadow_tex_sampler, suv, udx, udy).a * i.alpha < SHADOW_CASTER_MIN_ALPHA) {
         discard;
     }
 }

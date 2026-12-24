@@ -1273,6 +1273,27 @@ impl ClientJoints {
             st.keys.extend([(p0, StaticRead::Part), (p1, StaticRead::Part)]);
             st.edges.push(StaticEdge { joint: j, parts: [p0, p1], c0, c1, next: [usize::MAX; 2] });
         }
+        // Of several joints between two parts, only the one that holds them
+        // counts (`body::outranked_joint`), such as a Weld beside the
+        // RootJoint.
+        let ranks: Vec<u8> = st
+            .edges
+            .iter()
+            .map(|e| cd.class_of(e.joint).map_or(u8::MAX, |c| rustudio_core::body::union_rank(c.as_str())))
+            .collect();
+        let mut best: HashMap<[Ref; 2], u8> = HashMap::default();
+        for (e, &rank) in st.edges.iter().zip(&ranks) {
+            let [a, b] = e.parts;
+            let key = if best.contains_key(&[b, a]) { [b, a] } else { [a, b] };
+            best.entry(key).and_modify(|r| *r = rank.min(*r)).or_insert(rank);
+        }
+        if best.len() < st.edges.len() {
+            let mut ranks = ranks.iter();
+            st.edges.retain(|e| {
+                let [a, b] = e.parts;
+                ranks.next() == best.get(&[a, b]).or_else(|| best.get(&[b, a]))
+            });
+        }
         for (edge_index, edge) in st.edges.iter_mut().enumerate().rev() {
             // Encoding the side in the link also handles joints authored
             // in reverse order. Keep one link for a self-joint.
@@ -1711,6 +1732,47 @@ mod tests {
         d.mark_prop(joint, ustr("Transform"));
         joints.solve(&mut d, &replicated);
         assert_eq!(cframe(&d, limb, ukey!("CFrame")).unwrap().pos, Vec3::new(2.0, 5.0, 0.0));
+    }
+
+    /// A Weld beside the RootJoint holds the torso at the root on the client
+    /// too, whatever the RootJoint's Transform does (`body::outranked_joint`).
+    /// Once the Weld is gone the RootJoint holds it again.
+    #[test]
+    fn a_weld_beside_the_root_joint_holds_the_torso() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        d.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let part = |name: &str| InstanceBuilder::new("Part").with_name(name).with_property("CFrame", at(0.0, 5.0, 0.0));
+        let root = d.dom.insert(model, part("HumanoidRootPart"));
+        let torso = d.dom.insert(model, part("Torso"));
+        let motor = d.dom.insert(
+            root,
+            InstanceBuilder::new("Motor6D")
+                .with_property("Part0", root)
+                .with_property("Part1", torso)
+                .with_property("Transform", at(0.0, -2.0, 0.0)),
+        );
+        let replicated: rustudio_core::RefMap = [root, torso, motor].into_iter().map(|r| (r, r)).collect();
+        d.mark_all();
+        let mut joints = ClientJoints::default();
+        joints.solve(&mut d, &replicated);
+        let torso_at = |d: &Document| cframe(d, torso, ukey!("CFrame")).unwrap().pos;
+        assert_eq!(torso_at(&d), Vec3::new(0.0, 3.0, 0.0));
+
+        let weld = d.dom.insert(root, InstanceBuilder::new("Weld").with_property("Part0", torso).with_property("Part1", root));
+        d.mark_tree(weld);
+        joints.solve(&mut d, &replicated);
+        assert_eq!(torso_at(&d), Vec3::new(0.0, 5.0, 0.0));
+        d.dom.get_by_ref_mut(motor).unwrap().properties.insert(ustr("Transform"), Variant::CFrame(at(0.0, -1.0, 0.0)));
+        d.mark_prop(motor, ustr("Transform"));
+        joints.solve(&mut d, &replicated);
+        assert_eq!(torso_at(&d), Vec3::new(0.0, 5.0, 0.0));
+
+        d.dom.destroy(weld);
+        d.mark_tree(weld);
+        joints.solve(&mut d, &replicated);
+        assert_eq!(torso_at(&d), Vec3::new(0.0, 4.0, 0.0));
     }
 
     /// A rig posed again with the same reads (a Transform changed) takes its
