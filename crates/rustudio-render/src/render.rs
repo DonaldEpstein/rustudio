@@ -8118,6 +8118,8 @@ impl Renderer {
     }
 
     fn with_caps_inner(device: &wgpu::Device, queue: &wgpu::Queue, caps: &crate::gpu_caps::GpuCaps) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::render_thread::quiesce_at_exit();
         if crate::gpu_caps::single_context_backend(device) {
             crate::render_thread::set_inline(true);
             egui_wgpu::prewarm::set_single_thread_gpu(true);

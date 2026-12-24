@@ -394,8 +394,26 @@ fn bounds(d: &Document, r: Ref) -> Option<Bounds> {
 
 impl StreamingIndex {
     pub fn new(d: &Document) -> Self {
+        let mut idx = Self::empty(d);
+        idx.index(d);
+        idx
+    }
+
+    /// `shared` with `d`'s joint graph at hand.
+    pub fn shared_with_joints(
+        d: &Document,
+        graph: &crate::runtime::domains::world::part::Graph,
+    ) -> SharedStreamingIndex {
+        let mut idx = Self::empty(d);
+        idx.index_nodes(d);
+        idx.assemblies_of(graph);
+        idx.recompute_base_cache();
+        Arc::new(Mutex::new(idx))
+    }
+
+    fn empty(d: &Document) -> Self {
         let workspace = d.workspace().unwrap();
-        let mut idx = Self {
+        Self {
             workspace,
             epoch: 0,
             prev_epoch_ids: Vec::new(),
@@ -426,9 +444,7 @@ impl StreamingIndex {
             min_rings: (radius(d, workspace, "StreamingMinRadius", 64.0) / CELL) as i32,
             model_streaming_behavior: enum_property(d, workspace, "ModelStreamingBehavior"),
             settings_rev: 0,
-        };
-        idx.index(d);
-        idx
+        }
     }
 
     pub fn shared(d: &Document) -> SharedStreamingIndex {
@@ -532,6 +548,12 @@ impl StreamingIndex {
     }
 
     fn index(&mut self, d: &Document) {
+        self.index_nodes(d);
+        self.index_assemblies(d);
+        self.recompute_base_cache();
+    }
+
+    fn index_nodes(&mut self, d: &Document) {
         let _scope = rustudio_core::bench::scope("rep_stream_index");
         if !self.nodes.is_empty() {
             self.prev_epoch_ids = self.nodes.iter().map(|n| n.id).collect();
@@ -587,18 +609,23 @@ impl StreamingIndex {
                 self.insert_part_bounds(d, id);
             }
         }
-        self.index_assemblies(d);
-        self.recompute_base_cache();
     }
 
     fn index_assemblies(&mut self, d: &Document) {
+        use crate::runtime::domains::world::part::{with_graph, Graph};
+        if self.has_assembly_joints() {
+            with_graph(d, |graph| self.assemblies_of(graph));
+        } else {
+            self.assemblies_of(&Graph::default());
+        }
+    }
+
+    fn assemblies_of(&mut self, graph: &crate::runtime::domains::world::part::Graph) {
         self.assemblies_dirty = false;
         self.assemblies_rev += 1;
         self.assemblies.clear();
         if self.has_assembly_joints() {
-            crate::runtime::domains::world::part::with_graph(d, |graph| {
-                self.assemblies.extend(graph.ungrounded_assemblies().map(<[Ref]>::to_vec));
-            });
+            self.assemblies.extend(graph.ungrounded_assemblies().map(<[Ref]>::to_vec));
         }
     }
 

@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 /// (1 KB: a Play compiles most ModuleScripts twice, once a side; below
 /// this the hash costs what the compiler does.)
@@ -53,6 +53,15 @@ pub fn compiler_with_opt(opt_level: u8) -> mlua::chunk::Compiler {
 /// Runtime::new explains each).
 pub fn compiler() -> mlua::chunk::Compiler {
     compiler_with_opt(OPT_LEVEL)
+}
+
+/// The compiler while a VM's own library installs. That Luau is the same text
+/// in every VM (a Play makes three, and an Actor one each), and compiling it
+/// was most of what a VM cost to make: here it compiles once a run.
+pub fn library_compiler() -> mlua::chunk::Compiler {
+    static MEMO: LazyLock<mlua::chunk::BytecodeMemo> =
+        LazyLock::new(|| mlua::chunk::BytecodeMemo::new(rustudio_core::mech::LIBRARY_BYTECODE_LIMIT));
+    compiler().set_memo(MEMO.clone())
 }
 
 /// True when a compile error is Luau's per-function 200-local register limit.
@@ -373,5 +382,18 @@ mod tests {
             .unwrap();
         let _ = rt.leave();
     }
-}
 
+    #[test]
+    fn a_library_compiles_once_and_the_same() {
+        let memo = mlua::chunk::BytecodeMemo::new(4096);
+        let source = "local n = 0 return function() n += 1 return n end";
+        let plain = compiler().compile(source).unwrap();
+        for _ in 0..2 {
+            assert_eq!(compiler().set_memo(memo.clone()).compile(source).unwrap(), plain);
+        }
+        assert!(compiler().set_memo(memo.clone()).compile("local =").is_err());
+        // One too big for what is left still compiles.
+        let long = "a = 1\n".repeat(4096);
+        assert_eq!(compiler().set_memo(memo).compile(&long).unwrap(), compiler().compile(&long).unwrap());
+    }
+}

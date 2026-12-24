@@ -15,6 +15,9 @@ use std::sync::{
 mod bodies;
 #[path = "play_client_char.rs"]
 mod client_char;
+#[path = "play_network_early.rs"]
+mod early;
+pub(crate) use early::EarlyPlace;
 #[path = "play_network_input.rs"]
 pub(super) mod input;
 #[path = "play_network_prediction.rs"]
@@ -514,11 +517,16 @@ impl CoreStart {
         Self { since: now, calm_frames: 0, persistent_loaded: false }
     }
 
-    /// A frame ended at `now` that took `frame`; whether the start is over.
-    fn is_over(&mut self, now: Instant, frame: Duration, is_waiting: bool) -> bool {
+    /// A frame ended that took `frame`; whether the CoreScripts have started.
+    fn is_calm(&mut self, frame: Duration, is_waiting: bool) -> bool {
         let is_calm = !is_waiting && frame <= Self::CALM_FRAME;
         self.calm_frames = if is_calm { self.calm_frames + 1 } else { 0 };
-        self.calm_frames >= Self::CALM_FRAMES || now.saturating_duration_since(self.since) >= Self::LONGEST
+        self.calm_frames >= Self::CALM_FRAMES
+    }
+
+    /// `is_calm` at `now`, or the place has waited long enough.
+    fn is_over(&mut self, now: Instant, frame: Duration, is_waiting: bool) -> bool {
+        self.is_calm(frame, is_waiting) || now.saturating_duration_since(self.since) >= Self::LONGEST
     }
 }
 
@@ -906,6 +914,10 @@ pub(crate) struct Guest {
     low_memory: bool,
     client_tag: Option<String>,
     core_start: Option<CoreStart>,
+    /// The client runs and its place is still to come (early.rs).
+    early: Option<early::Early>,
+    /// Its CoreScripts had started before its place came.
+    is_core_done: bool,
     /// A chunked join snapshot arriving (the joining player and the DOM so far).
     bootstrap: Option<(Ref, wire::BootstrapAcc)>,
     /// The mirror's collider world was built. The guest neither simulates
@@ -1002,6 +1014,8 @@ impl Guest {
             streams: streams::Requests::default(),
             client_tag,
             core_start: None,
+            early: None,
+            is_core_done: false,
             bootstrap: None,
             physics_ready: false,
             last_char_state: None,
@@ -1576,6 +1590,7 @@ impl Peer {
             kicked,
         };
         if let Some(welcome_doc) = local_welcome_doc {
+            rustudio_core::load_trace::mark("session: join sent");
             self.link.send_welcome_doc(welcome_doc, player, update)
         } else {
             self.link.send_update(update)
@@ -2056,8 +2071,10 @@ impl Guest {
         if !mirror.class_of(player).is_some_and(|c| c == "Player") {
             return Err("Missing joining player".into());
         }
+        rustudio_core::load_trace::mark("session: join received");
         let scripts_running = rustudio_core::assets::ScriptsRunning::new();
         let (mut client, mut map) = replicate::initial_streamed_client_cow(&mut mirror, player);
+        rustudio_core::load_trace::mark("session: client copy made");
         let local = *map.s2c.get(&player).ok_or("Missing local player")?;
         let players = client
             .find_child(client.dom.root_ref(), "Players")
@@ -2074,6 +2091,7 @@ impl Guest {
                 Variant::Enum(rbx_dom_weak::types::Enum::from_u32(mech::CAMERA_TYPE_FIXED)),
             );
         }
+        rustudio_core::load_trace::mark("session: CoreScripts inserted");
         // Baseline `ClientPhysics` marks before any LocalScript starts so
         // one-shot frame-1 edits (CFrame/Size/CanCollide/Material/Parent) are
         // observed on the very first `collect_client_link_sync`.
@@ -2090,6 +2108,7 @@ impl Guest {
             w.guest_writes = Some(Default::default());
         }
         w.sim.fixed = authority.fixed_simulation;
+        rustudio_core::load_trace::mark("session: client VM made");
         // An empty collider world until one is needed (`Guest::ensure_physics`).
         let physics = Physics::new(&mut Document::placeholder());
         if mirror.path.is_none() {
@@ -2115,15 +2134,10 @@ impl Guest {
         })
         .ok_or("missing Play client")??;
         if let Some(host) = host {
-            game.with_side(Side::Client, |rt, _, _| host.load_plugins(rt));
-            if game.keep_game_settings {
-                let saved = rustudio_core::game_settings::load();
-                if let Some(s) = game.play.as_mut() {
-                    s.game.menu.lua.extend(saved.client_lua());
-                }
-            }
+            Self::load_editors_own(game, host);
         }
         game.sync_view_size();
+        rustudio_core::load_trace::mark("session: client VM bound");
         if let Some(core) = core {
             match core {
                 Ok((installed, note)) => {
@@ -2143,6 +2157,7 @@ impl Guest {
                 Err(e) => game.error(e),
             }
         }
+        rustudio_core::load_trace::mark("session: CoreScripts started");
         // Match `setup_client_player` (play.rs): RunContext=Client Scripts
         // (including IAS `StarterPlayer.PlayerModule.PlayerScriptsLoader`)
         // check `world.client_joined` in `runs_here`.
@@ -2154,6 +2169,18 @@ impl Guest {
         Ok(())
     }
 
+    /// The editor's plugins and saved game settings, in a client whose place
+    /// is there.
+    fn load_editors_own(game: &mut Game, host: &mut dyn GameHost) {
+        game.with_side(Side::Client, |rt, _, _| host.load_plugins(rt));
+        if game.keep_game_settings {
+            let saved = rustudio_core::game_settings::load();
+            if let Some(s) = game.play.as_mut() {
+                s.game.menu.lua.extend(saved.client_lua());
+            }
+        }
+    }
+
     fn deliver_msg(&mut self, game: &mut Game, host: &mut dyn GameHost, msg: HostMsg) -> Result<(), String> {
         match msg {
             HostMsg::WelcomeDoc {
@@ -2161,7 +2188,7 @@ impl Guest {
                 player,
                 mut update,
             } => {
-                if game.play.is_some() {
+                if game.play.is_some() && !self.is_early() {
                     return Err("Duplicate Play join".into());
                 }
                 for id in &update.streamed {
@@ -2170,7 +2197,7 @@ impl Guest {
                 wire::materialize_local_terrain(&mut doc, &mut self.terrain);
                 let local_host = self.link.is_local().then_some(host);
                 let avatar = self.link.is_local().then(|| self.local_avatar.clone()).flatten();
-                Self::join(game, doc, player, local_host, avatar)?;
+                self.place_reaches(game, doc, player, local_host, avatar)?;
                 if let (Some(tag), Some(s)) = (self.client_tag.as_ref(), game.play.as_mut()) {
                     s.client_tag.clone_from(tag);
                 }
@@ -2238,7 +2265,7 @@ impl Guest {
             }
             wire::Delta::default()
         } else {
-            if game.play.is_none() {
+            if game.play.is_none() || self.is_early() {
                 return Ok(());
             } // early unreliable datagram
             wire::apply(&mut game.doc, std::mem::take(&mut frame.changes), &mut self.terrain)?
@@ -2540,7 +2567,7 @@ impl Guest {
                 }
             }
             if joining {
-                if rt.world_mut().is_some_and(|w| w.core_starting) {
+                if !self.is_core_done && rt.world_mut().is_some_and(|w| w.core_starting) {
                     self.core_start = Some(CoreStart::new(Instant::now()));
                 } else {
                     rt.finish_client_loading();
@@ -2605,6 +2632,16 @@ impl Guest {
         Ok(())
     }
 
+    /// Whether the player has a character here and the place's scripts, which
+    /// move it and the camera, have started.
+    pub(crate) fn is_playable(&self, game: &Game) -> bool {
+        self.core_start.is_none()
+            && game.play.as_ref().is_some_and(|s| {
+                let client = if s.showing == Side::Client { Some(&game.doc) } else { s.other_doc.as_ref() };
+                client.is_some_and(|d| Self::local_character_root(d, &s.map.s2c, s.player).is_some())
+            })
+    }
+
     /// Starts the place's scripts once the CoreScripts have started, after a
     /// frame that began at `began`.
     fn start_place_after_core(&mut self, game: &mut Game, began: Instant) {
@@ -2617,6 +2654,7 @@ impl Guest {
             return;
         }
         let persistent_loaded = self.core_start.take().is_some_and(|s| s.persistent_loaded);
+        rustudio_core::load_trace::mark("session: CoreScripts settled");
         game.with_side(Side::Client, |rt, _, _| {
             rt.finish_client_loading();
             if persistent_loaded {
@@ -2822,6 +2860,10 @@ impl Guest {
         }
         self.last_recv_drain_ms = recv_start.elapsed().as_secs_f64() * 1000.0;
         self.last_host_msgs_drained = host_msgs_drained;
+        if self.is_early() {
+            self.tick_early(game, host, dt);
+            return Ok(false);
+        }
         if game.play.is_none() {
             return Ok(false);
         }
@@ -4560,6 +4602,16 @@ mod parallel_solo_parity_tests {
             Self { host, peers, guest_game, guest }
         }
 
+        /// Its client starts now, as Play does while the server loads:
+        /// before the host's welcome is read. `place`: what was open then.
+        fn start_early(&mut self, place: &Document) {
+            let account = self.host.player_user_id();
+            let player = InstanceBuilder::new("Player").with_name("Early").with_property("UserId", account);
+            let early = EarlyPlace::new(place, None, player).expect("a place has Players");
+            self.guest.start_early(&mut self.guest_game, early);
+            assert!(self.guest.is_early());
+        }
+
         /// A character that stands still: the place's own empty Animate stands
         /// in for the default one, whose idle animation loads when it loads
         /// and is picked at random.
@@ -4575,13 +4627,18 @@ mod parallel_solo_parity_tests {
         }
 
         fn step(&mut self, kb: &PlayKeyboard) {
+            self.step_in(&mut (), kb);
+        }
+
+        /// `step` with the client's thread in an editor.
+        fn step_in(&mut self, editor: &mut dyn GameHost, kb: &PlayKeyboard) {
             let dt = 1.0 / 60.0;
             receive_local_peers(&mut self.host, &mut self.peers, &mut ());
             self.host.step_play(dt, &mut (), &PlayKeyboard::unfocused(), false);
             publish_local_peers(&mut self.host, &mut self.peers, &mut ());
             let _ = self
                 .guest
-                .tick_with_keyboard(&mut self.guest_game, &mut (), kb, dt, true)
+                .tick_with_keyboard(&mut self.guest_game, editor, kb, dt, true)
                 .expect("guest tick");
         }
 
@@ -4643,6 +4700,214 @@ mod parallel_solo_parity_tests {
             assert_eq!(v.len(), 3, "client vector {expr}: {out}");
             Vec3::new(v[0], v[1], v[2])
         }
+    }
+
+    /// A place whose client scripts say when they run and what is there.
+    fn talking_place(doc: &mut Document) {
+        let root = doc.dom.root_ref();
+        let mut add = |service: &str, b: InstanceBuilder| {
+            let parent = doc.find_child(root, service).unwrap();
+            doc.dom.insert(parent, b)
+        };
+        let say = |name: &str, what: &str| {
+            InstanceBuilder::new("LocalScript").with_name(name).with_property(
+                "Source",
+                format!("print('{name}', game:IsLoaded(), workspace:FindFirstChild('Baseplate') ~= nil, {what})"),
+            )
+        };
+        add("ReplicatedFirst", say("First", "#game.Players:GetPlayers()"));
+        add(
+            "ReplicatedFirst",
+            InstanceBuilder::new("LocalScript").with_name("Waits").with_property(
+                "Source",
+                "local lp = game.Players.LocalPlayer\n\
+                 lp.CharacterAdded:Connect(function(c) print('CharAdded', c.Name) end)\n\
+                 if lp.Character then print('CharAlready', lp.Character.Name) end\n\
+                 game.Players.PlayerAdded:Connect(function(p) print('PlayerAdded', p.Name) end)\n\
+                 game.Loaded:Wait()\n\
+                 print('Loaded', lp.Name, #game.ReplicatedStorage:GetChildren(), workspace:GetAttribute('Round'), workspace:HasTag('Arena'))\n\
+                 print('ServerOnly', #game.ServerStorage:GetChildren(), #game.ServerScriptService:GetChildren())",
+            ),
+        );
+        add("ReplicatedStorage", InstanceBuilder::new("Folder").with_name("Shared"));
+        add("StarterGui", say("Gui", "script.Parent.ClassName"));
+        add("ServerStorage", InstanceBuilder::new("Folder").with_name("Secret"));
+        let storage = doc.find_child(root, "ServerStorage").unwrap();
+        let marked = Variant::Attributes(rbx_dom_weak::types::Attributes::new().with("Marked", Variant::Bool(true)));
+        doc.dom.get_by_ref_mut(storage).unwrap().properties.insert(ustr("Attributes"), marked);
+        let mut add = |service: &str, b: InstanceBuilder| {
+            let parent = doc.find_child(root, service).unwrap();
+            doc.dom.insert(parent, b)
+        };
+        add(
+            "ServerScriptService",
+            InstanceBuilder::new("Script").with_name("ServerSecretScript").with_property(
+                "Source",
+                "workspace.Gravity = 50\n\
+                 workspace:SetAttribute('Round', 7)\n\
+                 workspace:AddTag('Arena')\n\
+                 Instance.new('Folder', game.ReplicatedStorage).Name = 'Made'",
+            ),
+        );
+    }
+
+    /// The client's DataModel by path (but for what is in CoreGui and
+    /// CorePackages, whose generated style folders have random names), each
+    /// with its class and properties (not a character's: it blinks and
+    /// breathes), and what its scripts said.
+    fn client_has(pair: &LocalSoloPair) -> (Vec<String>, Vec<String>) {
+        let doc = &pair.guest_game.doc;
+        let path = |r: Ref| doc.dom.full_path_of(r, ".");
+        let mut tree: Vec<String> = doc
+            .dom
+            .descendants()
+            .filter(|i| !path(i.referent()).starts_with("CoreGui.") && !path(i.referent()).starts_with("CorePackages."))
+            .map(|i| {
+                if path(i.referent()).starts_with("Workspace.Player.") {
+                    return format!("{} {}", path(i.referent()), i.class);
+                }
+                let mut says: Vec<String> = i.properties.iter().map(|(k, v)| match v {
+                    Variant::Ref(r) if r.is_some() => format!("{k} -> {}", path(*r)),
+                    v => format!("{k} = {v:?}"),
+                }).collect();
+                says.sort();
+                format!("{} {} {says:?}", path(i.referent()), i.class)
+            })
+            .collect();
+        tree.sort();
+        let logs = pair
+            .guest_game
+            .log
+            .iter()
+            .filter(|l| l.text.starts_with("[Client]"))
+            .map(|l| l.text.clone())
+            .collect();
+        (tree, logs)
+    }
+
+    /// A client that ran before its place came has the same DataModel, and
+    /// runs the same scripts in the same order, as one that waited for it —
+    /// in both Immediate and Deferred SignalBehavior, with zero ServerStorage /
+    /// ServerScriptService leakage.
+    #[test]
+    fn an_early_client_joins_like_one_that_waited() {
+        for signal_behavior in [1u32, 2u32] {
+            let setup = |doc: &mut Document| {
+                let ws = doc.workspace().unwrap();
+                doc.dom.get_by_ref_mut(ws).unwrap().properties.insert(
+                    ustr("SignalBehavior"),
+                    Variant::Enum(rbx_dom_weak::types::Enum::from_u32(signal_behavior)),
+                );
+                talking_place(doc);
+            };
+            let mut waited = LocalSoloPair::new(setup);
+            let mut early = LocalSoloPair::new(setup);
+            let mut place = Document::new_place();
+            place.ensure_services();
+            let pws = place.workspace().unwrap();
+            place.dom.get_by_ref_mut(pws).unwrap().properties.insert(
+                ustr("SignalBehavior"),
+                Variant::Enum(rbx_dom_weak::types::Enum::from_u32(signal_behavior)),
+            );
+            early.start_early(&place);
+            assert_eq!(LocalSoloPair::eval(&mut early.guest_game, Side::Client, "#game.ReplicatedStorage:GetChildren()"), "0");
+            early.guest_game.run_luau(
+                Side::Client,
+                "_G.space = workspace _G.me = game.Players.LocalPlayer\n\
+                 _G.arrived = {}\n\
+                 game.ReplicatedStorage.ChildAdded:Connect(function(c) table.insert(_G.arrived, c.Name) end)",
+            );
+            for pair in [&mut waited, &mut early] {
+                pair.wait_character();
+            }
+            assert!(!early.guest.is_early());
+            let (early_tree, early_logs) = client_has(&early);
+            let (waited_tree, waited_logs) = client_has(&waited);
+            let differ = |a: &[String], b: &[String]| a.iter().filter(|i| !b.contains(i)).cloned().collect::<Vec<_>>();
+            assert_eq!(differ(&early_tree, &waited_tree), differ(&waited_tree, &early_tree), "signal_behavior={signal_behavior}");
+            assert_eq!(early_tree.len(), waited_tree.len());
+            assert_eq!(early_logs, waited_logs, "signal_behavior={signal_behavior}");
+            for tree in [&early_tree, &waited_tree] {
+                assert!(!tree.iter().any(|i| i.contains("Marked")), "an attribute of ServerStorage at a client");
+            }
+            assert!(
+                !early_tree.iter().any(|p| p.contains("Secret") || p.contains("ServerSecretScript")),
+                "server-only instances leaked into client DataModel: {early_tree:?}"
+            );
+            assert!(early_logs.iter().any(|l| l.contains("First false true 1")), "{early_logs:?}");
+            assert!(early_logs.iter().any(|l| l.contains("Loaded Player 2 7 true")), "{early_logs:?}");
+            assert!(early_logs.iter().any(|l| l.contains("ServerOnly 0 0")), "{early_logs:?}");
+            let arrived = LocalSoloPair::eval(
+                &mut early.guest_game,
+                Side::Client,
+                "(function() table.sort(_G.arrived) return table.concat(_G.arrived, ',') end)()",
+            );
+            assert_eq!(arrived, "Made,Shared", "early listener must hear place children arrive");
+            let same = "_G.space == workspace and _G.me == game.Players.LocalPlayer and _G.me.Parent == game.Players";
+            assert_eq!(LocalSoloPair::eval(&mut early.guest_game, Side::Client, same), "true");
+            for expr in [
+                "workspace.Gravity",
+                "workspace:GetAttribute('Round')",
+                "workspace:HasTag('Arena')",
+                "workspace.CurrentCamera.CameraSubject.ClassName",
+                "game.Players.LocalPlayer.UserId",
+            ] {
+                let [a, b] = [&mut waited, &mut early].map(|p| LocalSoloPair::eval(&mut p.guest_game, Side::Client, expr));
+                assert_eq!(a, b, "signal_behavior={signal_behavior} {expr}");
+            }
+        }
+    }
+
+    /// The place says how signals fire and who simulates: a client made for
+    /// another is made again.
+    #[test]
+    fn an_early_client_the_place_does_not_fit_starts_over() {
+        let mut pair = LocalSoloPair::new(talking_place);
+        let mut place = Document::new_place();
+        place.ensure_services();
+        let ws = place.workspace().unwrap();
+        let deferred = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(2));
+        place.dom.get_by_ref_mut(ws).unwrap().properties.insert(ustr("SignalBehavior"), deferred);
+        assert_ne!(SignalMode::of(&place), SignalMode::of(&pair.host.doc));
+        pair.start_early(&place);
+        pair.guest_game.run_luau(Side::Client, "_G.old = true");
+        pair.wait_character();
+        assert_eq!(LocalSoloPair::eval(&mut pair.guest_game, Side::Client, "_G.old"), "nil");
+        assert!(client_has(&pair).0.iter().any(|path| path.contains("ReplicatedStorage.Made")));
+    }
+
+    /// The editor's plugins load into a client once, with its place there.
+    #[test]
+    fn an_early_client_gets_its_plugins_with_its_place() {
+        #[derive(Default)]
+        struct Editor(Vec<bool>);
+        impl GameHost for Editor {
+            fn load_plugins(&mut self, client: &Runtime) {
+                let world = client.world_mut().unwrap();
+                self.0.push(world.d().find_named(world.d().dom.root_ref(), "Shared").is_some());
+            }
+        }
+        let mut pair = LocalSoloPair::new(talking_place);
+        let mut place = Document::new_place();
+        place.ensure_services();
+        pair.start_early(&place);
+        let mut editor = Editor::default();
+        for _ in 0..30 {
+            pair.step_in(&mut editor, &PlayKeyboard::unfocused());
+        }
+        assert!(!pair.guest.is_early());
+        assert_eq!(editor.0, [true]);
+    }
+
+    /// Stopping before the place comes leaves nothing running.
+    #[test]
+    fn an_early_client_stops_before_its_place() {
+        let mut pair = LocalSoloPair::new(talking_place);
+        let mut place = Document::new_place();
+        place.ensure_services();
+        pair.start_early(&place);
+        pair.guest_game.stop_play_now(&mut ());
+        assert!(!pair.guest_game.is_playing());
     }
 
     #[test]

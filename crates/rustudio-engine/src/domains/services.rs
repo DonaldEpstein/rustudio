@@ -5392,6 +5392,8 @@ mod offline_data_model_tests {
     #[test]
     fn coreui_settings_and_guistate_side_effects() {
         use crate::runtime::security;
+        // (a channel of its own: other tests' clicks are not for an open menu)
+        let _channel = crate::gui::share_channel(1);
         let runtime = Runtime::new().unwrap();
         let mut w = World::new(Document::new_place(), RunMode::Play);
         w.side = crate::runtime::Side::Client;

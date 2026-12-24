@@ -1311,6 +1311,24 @@ pub fn with_graph<R>(d: &Document, f: impl FnOnce(&Graph) -> R) -> R {
     })
 }
 
+/// The joint graph of `d`, made on any thread for `adopt_graph`.
+pub fn joint_graph(d: &Document) -> Graph {
+    build(d)
+}
+
+/// `with_graph` goes on from `graph`, made from `d` as it was when its marks
+/// for the graph were last taken.
+pub fn adopt_graph(d: &Document, graph: Graph) {
+    GRAPHS.with(|gs| {
+        let mut gs = gs.borrow_mut();
+        gs.retain(|(id, _)| *id != d.id);
+        if gs.len() >= 16 {
+            gs.remove(0);
+        }
+        gs.push((d.id, graph));
+    });
+}
+
 /// RUSTUDIO_GRAPH_CHECK=1: compare every incremental update with a full build.
 fn graph_check() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3438,6 +3456,15 @@ fn surface_joint_spec(sb: u32, sa: u32) -> Option<(&'static str, bool)> {
 pub fn make_explicit_surface_joints_in_doc(d: &mut Document) {
     let Some(ws) = d.workspace() else { return };
     let is_joinable = |s: u32| !matches!(s, 0 | 10);
+    // (nearly every place since 2020: nothing to join)
+    let surfaces: [rbx_dom_weak::Ustr; 6] = std::array::from_fn(|f| ustr(surface_prop(f)));
+    let joins = |i: &rbx_dom_weak::Instance| {
+        doc::is_a(&i.class, "BasePart")
+            && surfaces.iter().any(|s| is_joinable(rustudio_render::scene::enum_u32(d.prop_key(i.referent(), *s)).unwrap_or(0)))
+    };
+    if !d.dom.instances().any(joins) {
+        return;
+    }
     let mut all_parts: Vec<(Ref, (Xform, Vec3), Vec3, Vec3, [u32; 6], bool)> = Vec::new();
     let mut existing: HashSet<(Ref, Ref)> = HashSet::new();
     for inst in d.dom.descendants_of(ws) {

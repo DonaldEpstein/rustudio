@@ -19,6 +19,11 @@
 //!   program's view without rescaling either picture; A × B is the window's
 //!   inner size in points, for `--window` next time); `error …` if the window
 //!   manager won't let it get there.
+//! - `play`, `play run` or `play N` (Server & Clients with N clients) → `ok`
+//!   once Play is asked for, as its button does; `stop` → `ok`, as the Stop
+//!   button. With RUSTUDIO_LOAD_TRACE the steps of both go to stderr, to time
+//!   them the way a person sees them (a `--play` run starts Play in one
+//!   blocking step instead).
 //! - `quit` → `ok`, then rustudio closes.
 
 use std::io::{BufRead, BufReader, Write};
@@ -165,6 +170,30 @@ impl crate::app::Editor {
                             let _ = reply.send("error viewport wants W,H".into());
                         }
                     }
+                }
+                "play" => {
+                    use crate::studio_ui::RunType;
+                    let run = match (arg.trim(), arg.trim().parse::<u8>()) {
+                        ("", _) => Some(RunType::Test),
+                        ("run", _) => Some(RunType::Run),
+                        (_, Ok(n)) if n <= 8 => {
+                            self.ui.server_client_count = n;
+                            Some(RunType::ServerClients)
+                        }
+                        _ => None,
+                    };
+                    let _ = reply.send(match run {
+                        Some(_) if self.game.is_playing() || self.game.is_play_starting() => "error already playing".into(),
+                        Some(run) => {
+                            self.start_run(run);
+                            "ok".into()
+                        }
+                        None => "error play wants nothing, run or 0 to 8 clients".to_string(),
+                    });
+                }
+                "stop" => {
+                    self.request_stop();
+                    let _ = reply.send("ok".into());
                 }
                 "quit" => {
                     let _ = reply.send("ok".into());

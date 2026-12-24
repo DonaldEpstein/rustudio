@@ -50,6 +50,14 @@ pub struct PlayInput {
     pub ray_clicks: Vec<(Pointer, u8)>,
 }
 
+/// The Sounds that are to play as the session starts, in `doc`'s order.
+fn playing_sounds(doc: &Document) -> Vec<Ref> {
+    let is_playing = |i: &rbx_dom_weak::Instance| {
+        i.class == "Sound" && matches!(i.properties.get(&ustr("Playing")), Some(Variant::Bool(true)))
+    };
+    doc.dom.find(doc.dom.root_ref(), TreeOrder::ByLevel, &[], is_playing)
+}
+
 /// Mouse presses accepted by the 3D world. Their matching releases belong
 /// to it even if the pointer moves over a GUI or outside the viewport.
 #[derive(Default)]
@@ -4529,18 +4537,8 @@ impl Game {
             .unwrap_or_default();
         let ws = self.doc.workspace();
         let ss = self.doc.find_child(self.doc.dom.root_ref(), "SoundService");
-        let sounds: Vec<Ref> = self
-            .doc
-            .dom
-            .descendants()
-            .filter(|i| {
-                i.class == "Sound"
-                    && matches!(
-                        i.properties.get(&ustr("Playing")),
-                        Some(Variant::Bool(true))
-                    )
-            })
-            .map(|i| i.referent())
+        let sounds: Vec<Ref> = playing_sounds(&self.doc)
+            .into_iter()
             .filter(|&r| {
                 ws.is_some_and(|w| self.doc.is_ancestor(w, r))
                     || ss.is_some_and(|s| self.doc.is_ancestor(s, r))
@@ -4620,20 +4618,7 @@ impl Game {
                     .collect()
             })
             .unwrap_or_default();
-        let sounds: Vec<Ref> = self
-            .doc
-            .dom
-            .descendants()
-            .filter(|i| {
-                i.class == "Sound"
-                    && matches!(
-                        i.properties.get(&ustr("Playing")),
-                        Some(Variant::Bool(true))
-                    )
-            })
-            .map(|i| i.referent())
-            .filter(|r| !queued.contains(r))
-            .collect();
+        let sounds: Vec<Ref> = playing_sounds(&self.doc).into_iter().filter(|r| !queued.contains(r)).collect();
         let client_count = self.play.as_ref().map_or(0, |s| s.client_count);
         // Any Explosion saved inside Workspace detonates on Play start.
         // Skip Explosions already queued by a Script's initial run so they don't detonate twice.
@@ -4644,19 +4629,10 @@ impl Game {
             .and_then(|sv| sv.world.as_ref())
             .map(|w| w.requests.explosions.iter().copied().collect())
             .unwrap_or_default();
-        let pre_explosions: Vec<Ref> = self
-            .doc
-            .workspace()
-            .map(|ws| {
-                self.doc
-                    .dom
-                    .descendants_of(ws)
-                    .filter(|i| i.class == "Explosion")
-                    .map(|i| i.referent())
-                    .filter(|r| !queued_explosions.contains(r))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut pre_explosions = self.doc.workspace().map_or(Vec::new(), |ws| {
+            self.doc.dom.find_classes(ws, TreeOrder::ByLevel, &[], |class| class == "Explosion")
+        });
+        pre_explosions.retain(|r| !queued_explosions.contains(r));
         for e in pre_explosions {
             self.explode(Side::Server, e);
         }

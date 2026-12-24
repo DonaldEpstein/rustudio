@@ -54,6 +54,9 @@ pub struct Game {
     /// True on the worker-owned `Game` inside `PlayWorker` (so `start_play`
     /// skips spilling its unused `saved_doc` copy to disk).
     pub(crate) is_play_worker_game: bool,
+    /// The session such a `Game` ended, freed with it: whoever stopped Play
+    /// has gone on by then.
+    pub(crate) ended_play: Option<Box<crate::play::PlaySession>>,
     /// A play-testing teleport's destination, loading (play_teleport.rs).
     pub(crate) teleport_job: Option<crate::play_teleport::TeleportJob>,
     /// The place the next `start_play` plays instead of the edit document,
@@ -523,6 +526,7 @@ impl Game {
             play_thread: None,
             play_failure: None,
             play_starting: None,
+            ended_play: None,
             is_play_worker_game: false,
             teleport_job: None,
             teleport_to: None,

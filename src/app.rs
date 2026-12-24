@@ -4257,7 +4257,10 @@ impl Editor {
                     self.show_start_page();
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                std::process::exit(0)
+                {
+                    crate::drain_render_thread();
+                    std::process::exit(0)
+                }
             }
             PendingAction::Restart => self.restart(),
             PendingAction::RecoverAutoSave(entry) => self.recover_autosave(*entry),
@@ -4300,7 +4303,10 @@ impl Editor {
             let exe = crate::update::launch_exe()
                 .unwrap_or_else(|_| PathBuf::from("rustudio"));
             match std::process::Command::new(&exe).args(&args).spawn() {
-                Ok(_) => std::process::exit(0),
+                Ok(_) => {
+                    crate::drain_render_thread();
+                    std::process::exit(0)
+                }
                 Err(e) => self.error(format!("Restart failed: couldn't start {}: {e}", exe.display())),
             }
         }
@@ -6286,10 +6292,7 @@ impl RustudioApp {
         self.ed.sim_rate_counter.reset();
         self.ed.mcp.on_resumed();
         self.ed.on_app_resumed(suspended_for);
-        self.ed
-            .game
-            .account
-            .refresh_avatar_if_stale(std::time::Duration::from_secs(15));
+        self.ed.game.account.window_shown();
         #[cfg(target_os = "android")]
         {
             // Android's `suspended()` evicts loose textures to avoid LMK kills;
@@ -6503,6 +6506,9 @@ impl RustudioApp {
             ctx.request_repaint();
         }
         self.watchdog.begin(ctx.input(|i| !i.viewport().minimized.unwrap_or(false)) && (self.ed.game.play.is_some() || self.ed.harness.run.screenshot.is_some()));
+        if self.ed.harness.plain() && ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
+            self.ed.game.account.window_shown();
+        }
         let ed = &mut self.ed;
         // Files opened from Finder (double-click, Open With, the Dock icon).
         #[cfg(target_os = "macos")]
