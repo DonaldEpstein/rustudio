@@ -19,11 +19,11 @@ type R<T> = Result<T, String>;
 /// Resolved property values, and a new Name when one was given.
 type Props = (Vec<(String, Variant)>, Option<String>);
 
-fn s<'a>(a: &'a J, k: &str) -> Option<&'a str> {
+pub(super) fn s<'a>(a: &'a J, k: &str) -> Option<&'a str> {
     a.get(k).and_then(|v| v.as_str())
 }
 
-fn req<'a>(a: &'a J, k: &str) -> R<&'a str> {
+pub(super) fn req<'a>(a: &'a J, k: &str) -> R<&'a str> {
     s(a, k).ok_or_else(|| format!("missing \"{k}\" (a string)"))
 }
 
@@ -35,7 +35,7 @@ fn flag(a: &J, k: &str, d: bool) -> bool {
     a.get(k).and_then(|v| v.as_bool()).unwrap_or(d)
 }
 
-fn path_arg(a: &J, k: &str) -> R<PathBuf> {
+pub(super) fn path_arg(a: &J, k: &str) -> R<PathBuf> {
     let p = PathBuf::from(req(a, k)?);
     if !p.is_absolute() {
         return Err(format!("\"{k}\" must be an absolute path (rustudio's working folder isn't the agent's)"));
@@ -106,6 +106,7 @@ impl Editor {
             "move_instance" => self.mcp_writable().and_then(|_| self.mcp_move(a)).map(Into::into),
             #[cfg(not(target_arch = "wasm32"))]
             "insert_model" => self.mcp_writable().and_then(|_| self.mcp_insert_model(a)).map(Into::into),
+            "import_asset" => self.mcp_writable().and_then(|_| self.mcp_import_asset(a)),
             #[cfg(not(target_arch = "wasm32"))]
             "apply_project" => self.mcp_apply_project(a).map(Into::into),
             "undo" | "redo" => self.mcp_writable().and_then(|_| self.mcp_undo(tool == "undo")).map(Into::into),
@@ -214,7 +215,7 @@ impl Editor {
     }
 
     /// Edit-DataModel writes need edit mode.
-    fn mcp_writable(&self) -> R<()> {
+    pub(super) fn mcp_writable(&self) -> R<()> {
         if self.game.play.is_some() {
             return Err("Play is running: an edit now would land in the Play DataModel and be lost at Stop. Call stop first, or use run_luau with target \"server\" / \"client\" to change the running game.".into());
         }
@@ -224,7 +225,7 @@ impl Editor {
         Ok(())
     }
 
-    fn mcp_resolve(&self, p: &str) -> R<Ref> {
+    pub(super) fn mcp_resolve(&self, p: &str) -> R<Ref> {
         tree::resolve(&self.game.doc, p)
     }
 
@@ -1947,6 +1948,11 @@ impl Editor {
                 *frames += 1;
                 (*frames > 2).then(|| self.mcp_session_info())
             }
+            Op::Import { rx, parent, doc_id, name } => match rx.try_recv() {
+                Ok(done) => Some(done.and_then(|dom| self.mcp_paste_import(dom, *parent, *doc_id, name)).unwrap_or_else(ToolResult::error)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(ToolResult::error(format!("{name}: the import stopped unexpectedly"))),
+            },
             Op::TcWait { quiet, out_from, failed_before } => {
                 let Some(l) = self.mcp_live_activity() else {
                     return Some(ToolResult::error(format!(
@@ -2206,6 +2212,7 @@ impl Editor {
             Op::Play { want: false } => ToolResult::error("Play didn't stop in a minute"),
             Op::Input { .. } => ToolResult::error("The input wasn't all sent in time"),
             Op::Load { live, .. } => ToolResult::error(if *live { "Still joining the Team Create session (it keeps going; session_info shows when it's in)" } else { "The place is still loading (it keeps going; session_info shows when it's in)" }),
+            Op::Import { name, .. } => ToolResult::error(format!("{name}: the import took too long; nothing was inserted")),
             Op::TcWait { out_from, .. } => {
                 let mut st = self.mcp_live_status();
                 st["settled"] = json!(false);

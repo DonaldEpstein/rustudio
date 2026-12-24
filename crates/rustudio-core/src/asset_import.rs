@@ -82,6 +82,36 @@ fn imported_uri(value: &Variant) -> Option<&str> {
     uri.starts_with(IMPORT_PREFIX).then_some(uri)
 }
 
+/// A property of an imported instance that names bytes only this device has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalReference {
+    pub instance: Ref,
+    pub property: String,
+    pub uri: String,
+}
+
+/// The imported meshes, textures and sounds `roots` and their descendants
+/// use, each once per instance (`MeshId`, not `MeshContent`, its other view).
+pub fn local_references(dom: &WeakDom, roots: &[Ref]) -> Vec<LocalReference> {
+    let mut out: Vec<LocalReference> = Vec::new();
+    for inst in roots.iter().flat_map(|&r| dom.descendants_of(r)) {
+        let mut used: Vec<(&str, &str)> = inst
+            .properties
+            .iter()
+            .filter(|(key, _)| !doc::shadowed_decal_view(inst, key.as_str()))
+            .filter_map(|(key, value)| Some((key.as_str(), imported_uri(value)?)))
+            .collect();
+        used.sort_by_key(|(key, _)| (key.ends_with("Content"), *key));
+        let first = out.len();
+        for (property, uri) in used {
+            if out[first..].iter().all(|l| l.uri != uri) {
+                out.push(LocalReference { instance: inst.referent(), property: property.into(), uri: uri.into() });
+            }
+        }
+    }
+    out
+}
+
 /// Local files carry each referenced payload once, as a BinaryStringValue
 /// under its first user. Keep these out of the live tree and cloud uploads.
 pub(crate) fn with_imports(dom: &WeakDom, roots: &[Ref]) -> Option<WeakDom> {
@@ -1719,7 +1749,8 @@ fn decode_data_uri(uri: &str) -> Option<Vec<u8>> {
     decode_base64(payload)
 }
 
-fn decode_base64(input: &str) -> Option<Vec<u8>> {
+/// Base64 in the standard or URL alphabet, white space allowed.
+pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
     let mut buf = 0u32;
     let mut bits = 0u32;
