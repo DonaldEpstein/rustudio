@@ -1517,6 +1517,10 @@ impl Game {
             let prev = s.active_client;
             for idx in 0..count {
                 s.swap_client(idx);
+                let loose = s
+                    .character
+                    .as_ref()
+                    .is_some_and(|c| s.physics.is_humanoid_articulated(c.model));
                 if let Some(ch) = s.character.as_mut().filter(|c| dirty_players.contains(&c.model) && self.doc.exists(c.model)) {
                     let rig_key = rig::joints_key(&self.doc, ch.model);
                     if !ch.dead && ch.rig_key != rig_key {
@@ -1525,7 +1529,7 @@ impl Game {
                     } else {
                         ch.rig.refresh_attached(&self.doc, ch.model);
                     }
-                    if !ch.dead {
+                    if !ch.dead && !loose {
                         let now: HashSet<Ref> = ch.rig.posed_parts().collect();
                         let mut changed: Vec<Ref> = Vec::new();
                         for r in &now {

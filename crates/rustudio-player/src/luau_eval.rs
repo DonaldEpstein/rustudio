@@ -253,10 +253,13 @@ impl crate::game::Game {
         if side == Side::Client {
             let pinned = self.play.as_ref().and_then(|s| s.client_evals.get(&id).copied());
             if let Some(cid) = pinned {
-                let slot = self
-                    .play
-                    .as_ref()
-                    .and_then(|s| s.client_ids.iter().position(|&c| c == cid));
+                let slot = self.play.as_ref().and_then(|s| {
+                    if s.client_ids.is_empty() {
+                        (s.client_count > 0).then_some(0)
+                    } else {
+                        s.client_ids.iter().position(|&c| c == cid)
+                    }
+                });
                 let Some(target) = slot else {
                     if let Some(s) = self.play.as_mut() {
                         s.client_evals.remove(&id);
@@ -296,11 +299,13 @@ impl crate::game::Game {
         if side == Side::Client {
             let pinned = self.play.as_mut().and_then(|s| s.client_evals.remove(&id));
             if let Some(cid) = pinned {
-                if let Some(target) = self
-                    .play
-                    .as_ref()
-                    .and_then(|s| s.client_ids.iter().position(|&c| c == cid))
-                {
+                if let Some(target) = self.play.as_ref().and_then(|s| {
+                    if s.client_ids.is_empty() {
+                        (s.client_count > 0).then_some(0)
+                    } else {
+                        s.client_ids.iter().position(|&c| c == cid)
+                    }
+                }) {
                     let prev = self.play.as_ref().map_or(0, |s| s.active_client);
                     self.server_front();
                     self.swap_client(target);
