@@ -277,7 +277,7 @@ mod tests {
     fn local_references_keeps_distinct_pbr_slots_sharing_one_uri() {
         use rbx_dom_weak::types::{Content, ContentId, Variant};
         use rbx_dom_weak::InstanceBuilder;
-        let uri = "rbxtemp://import/shared-tex.png";
+        let uri = "rbxtemp://rustudio/import/deadbeef/shared-tex.png";
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
         let root = dom.root_ref();
         let sa = dom.insert(

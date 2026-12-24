@@ -5647,7 +5647,10 @@ mod floor_material_tests {
     /// stay out of `physics.skip` and keep falling under gravity.
     #[test]
     fn in_process_living_ragdoll_stays_loose_past_frame_two() {
-        let mut game = Game::new();
+        use rbx_dom_weak::types::{CFrame, Enum, Matrix3, Variant, Vector3};
+        use rbx_dom_weak::InstanceBuilder;
+        use rustudio_engine::runtime::{RunMode, Side};
+        let mut game = Game::new(None);
         game.fixed_dt = Some(1.0 / 60.0);
         game.default_player_scripts = false;
         let ws = game.doc.workspace().unwrap();
@@ -5656,15 +5659,15 @@ mod floor_material_tests {
             InstanceBuilder::new("Part")
                 .with_name("Floor")
                 .with_property("Anchored", Variant::Bool(true))
-                .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(100.0, 2.0, 100.0)))
-                .with_property("CFrame", crate::play::cf_v(Vec3::new(0.0, -1.0, 0.0))),
+                .with_property("Size", Variant::Vector3(Vector3::new(100.0, 2.0, 100.0)))
+                .with_property("CFrame", Variant::CFrame(CFrame::new(Vector3::new(0.0, -1.0, 0.0), Matrix3::identity()))),
         );
         let sp = game.doc.find_child(game.doc.dom.root_ref(), "StarterPlayer").unwrap();
         game.doc.dom.get_by_ref_mut(sp).unwrap().properties.insert(
             rbx_dom_weak::ustr("GameSettingsAvatar"),
-            Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0)), // R6
+            Variant::Enum(Enum::from_u32(0)), // R6
         );
-        game.start_play(RunMode::Play, &mut ());
+        game.start_play(RunMode::Play, &mut (), false, None);
         let ctx = egui::Context::default();
         for _ in 0..30 {
             game.play_tick(&ctx, 1.0 / 60.0, &mut (), false, false);
