@@ -223,6 +223,20 @@ pub(super) fn shadow_lut_uv(u: f32) -> Pos2 {
     )
 }
 
+/// The Gaussian blur (standard deviation, points) of a Mode Text `UIShadow`
+/// whose BlurRadius is `blur` points; 0 when it is too small to show. In steps
+/// (a quarter px, then an eighth of its power of two) so that an animated
+/// BlurRadius reuses blurred glyphs.
+pub(super) fn text_shadow_sigma(blur: f32, ppp: f32) -> f32 {
+    use rustudio_core::mech;
+    let px = (blur * mech::GUI_TEXT_SHADOW_SIGMA * ppp).min(mech::GUI_TEXT_SHADOW_MAX_SIGMA);
+    if !(px >= 0.25) {
+        return 0.0;
+    }
+    let step = (px.log2().floor().exp2() / 8.0).max(0.25);
+    (px / step).round() * step / ppp
+}
+
 /// Finite-box 2D Gaussian peak attenuation when `BlurRadius` is large relative
 /// to the caster dimensions (`σ = 0.5 * blur`). Returns `1.0` for small blurs
 /// and smoothly decays toward `0` as `blur` grows past the frame size.
@@ -837,7 +851,11 @@ impl Walk<'_, '_> {
     }
 
     /// Text drop shadows (`UIShadow`, Enabled, Mode Text == 1), drawn under the
-    /// text fill in ZIndex order.
+    /// text fill in ZIndex order: the text laid out again with blurred glyphs
+    /// (epaint `TextFormat::blur`), kept in the glyph atlas, so a shadow costs
+    /// one more quad per glyph. Each glyph is blurred on its own: where the
+    /// blurs of neighbours overlap they cover each other instead of adding
+    /// up, a little lighter than the whole text blurred at once.
     pub(super) fn text_shadows(
         &mut self,
         host: Ref,
@@ -879,43 +897,37 @@ impl Walk<'_, '_> {
                 o[0] * box_rect.width() + o[1] * me.scale,
                 o[2] * box_rect.height() + o[3] * me.scale,
             );
-            let grad = child_of_class(d, sh, "UIGradient").map(|g| GradLut::new(d, g, box_rect));
+            let grad = child_of_class(d, sh, "UIGradient").map(|g| Grad::new(d, g, box_rect));
             let base_pos = pos + offset;
-            if blur <= 0.5 {
-                let sc = rgba(ct, a);
-                let g = match &grad {
-                    Some(gl) => recolor_galley(galley, base_pos, None, |p, orig| {
-                        let oa = (orig.a() as f32 / 255.0) * text_alpha;
-                        gl.tint(p, rgba(ct, a * oa))
-                    }),
-                    None => recolor_galley(galley, base_pos, None, |_, orig| {
-                        rgba(ct, a * (orig.a() as f32 / 255.0) * text_alpha)
-                    }),
-                };
-                self.push_item(Shape::Text(egui::epaint::TextShape::new(base_pos, g, sc)), me);
-            } else {
-                // Soft multi-tap blur disc matching Gaussian spread of BlurRadius.
-                let r = (blur * 0.45).min(24.0);
-                let taps = if r > 4.0 { 12usize } else { 6usize };
-                let tap_a = (a / (taps as f32 * 0.45).max(1.0)).min(a);
-                for k in 0..taps {
-                    let frac = (k as f32 + 0.5) / taps as f32;
-                    let ang = k as f32 * 2.399_963;
-                    let dp = egui::vec2(ang.cos(), ang.sin()) * r * frac.sqrt();
-                    let at = base_pos + dp;
-                    let sc = rgba(ct, tap_a);
-                    let g = match &grad {
-                        Some(gl) => recolor_galley(galley, at, None, |p, orig| {
-                            let oa = (orig.a() as f32 / 255.0) * text_alpha;
-                            gl.tint(p, rgba(ct, tap_a * oa))
-                        }),
-                        None => recolor_galley(galley, at, None, |_, orig| {
-                            rgba(ct, tap_a * (orig.a() as f32 / 255.0) * text_alpha)
-                        }),
-                    };
-                    self.push_item(Shape::Text(egui::epaint::TextShape::new(at, g, sc)), me);
+            let sigma = text_shadow_sigma(blur, self.ctx.pixels_per_point());
+            let shade = rgba(ct, a * text_alpha);
+            // (rich text: what each run's own transparency leaves)
+            let run_shade = |orig: Color32| rgba(ct, a * (orig.a() as f32 / 255.0) * text_alpha);
+            let (glyphs, whole) = if sigma > 0.0 {
+                let mut job = (*galley.job).clone();
+                for sec in &mut job.sections {
+                    let f = &mut sec.format;
+                    f.color = Color32::from_white_alpha(f.color.a());
+                    f.background = Color32::TRANSPARENT;
+                    f.outline = None;
+                    f.blur = sigma;
                 }
-            }
+                let whole = job.sections.iter().all(|s| s.format.color == Color32::WHITE && s.format.underline.is_empty() && s.format.strikethrough.is_empty());
+                (self.gui.text_fit.layout_now(self.ctx, job), whole)
+            } else {
+                (galley.clone(), false)
+            };
+            let shape = if let Some(gr) = &grad {
+                let tinted = recolor_galley(&glyphs, base_pos, None, |_, orig| run_shade(orig));
+                egui::epaint::TextShape::new(base_pos, recolor_galley_grad(&tinted, base_pos, gr, None), shade)
+            } else if whole {
+                let mut ts = egui::epaint::TextShape::new(base_pos, glyphs, shade);
+                ts.override_text_color = Some(shade);
+                ts
+            } else {
+                egui::epaint::TextShape::new(base_pos, recolor_galley(&glyphs, base_pos, None, |_, orig| run_shade(orig)), shade)
+            };
+            self.push_item(Shape::Text(shape), me);
         }
     }
 
