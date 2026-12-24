@@ -973,42 +973,21 @@ fn needs_solid_mesh_upgrade(inst: &rbx_dom_weak::Instance) -> bool {
 /// for a property the reflection database doesn't know, and XML writes them
 /// differently (base64 for bytes). The API dump says which are text.
 fn untyped_text(inst: &rbx_dom_weak::Instance) -> Vec<(Ustr, Variant)> {
-    let api = crate::api::get();
+    let Some(api) = crate::api::get() else { return Vec::new() };
     let text = |(name, value): (&Ustr, &Variant)| {
         let Variant::BinaryString(bytes) = value else { return None };
-        let text = std::str::from_utf8(bytes.as_ref()).ok()?;
-        let value = match api.and_then(|api| api.lookup(&inst.class, name)) {
-            Some((_, member)) => match member.value_type.as_ref()?.1.as_str() {
-                "string" | "ProtectedString" => Variant::String(text.into()),
-                "ContentId" => Variant::ContentId(text.into()),
-                _ => return None,
-            },
-            // Newer than the dump as well: what reads as text is taken for
-            // text (an estimate; blobs have control bytes).
-            None => {
-                let control = |c: char| c.is_control() && !matches!(c, '\t' | '\n' | '\r');
-                let blob = text.is_empty()
-                    || text.contains(control)
-                    || matches!(name.as_str(), "Tags" | "AttributesSerialize")
-                    || is_reflected_property(&inst.class, name);
-                (!blob).then(|| Variant::String(text.into()))?
-            }
+        // Even printable bytes can be a real BinaryString. Only the schema
+        // can tell us when a binary place stored a string in this field.
+        let (_, member) = api.lookup(&inst.class, name)?;
+        let ty = member.value_type.as_ref()?.1.as_str();
+        let value = match ty {
+            "string" | "ProtectedString" => Variant::String(std::str::from_utf8(bytes.as_ref()).ok()?.into()),
+            "ContentId" => Variant::ContentId(std::str::from_utf8(bytes.as_ref()).ok()?.into()),
+            _ => return None,
         };
         Some((*name, value))
     };
     inst.properties.iter().filter_map(text).collect()
-}
-
-fn is_reflected_property(class: &str, name: &str) -> bool {
-    let db = db();
-    let mut class = db.classes.get(class);
-    while let Some(c) = class {
-        if c.properties.contains_key(name) {
-            return true;
-        }
-        class = c.superclass.as_deref().and_then(|s| db.classes.get(s));
-    }
-    false
 }
 
 fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(WeakDom, Vec<Ref>)> {
@@ -10875,6 +10854,22 @@ mod spill_tests {
     }
 
     #[test]
+    fn unknown_printable_binary_string_stays_binary_on_xml_round_trip() {
+        let xml = br#"<roblox version="4"><Item class="Folder" referent="RBX1">
+            <Properties><BinaryString name="FutureBlob">QUJD</BinaryString></Properties>
+        </Item></roblox>"#;
+        let dom = Document::decode(xml).unwrap();
+        let mut saved = Vec::new();
+        xml_to_writer(&dom, dom.root().children(), &mut saved).unwrap();
+        let back = Document::decode(&saved).unwrap();
+        let folder = back.descendants().find(|i| i.class == "Folder").unwrap();
+        assert_eq!(
+            folder.properties.get(&ustr("FutureBlob")),
+            Some(&Variant::BinaryString(b"ABC".to_vec().into())),
+        );
+    }
+
+    #[test]
     fn xml_keeps_what_the_reflection_database_does_not_know() {
         // Studio is ahead of rbx_reflection_database: a property added since,
         // and a whole class, with what a binary file's read leaves on it.
@@ -10895,8 +10890,7 @@ mod spill_tests {
             root,
             InstanceBuilder::new("PlayerRole")
                 .with_property("SomeBlob", bytes(&[0, 1, 2]))
-                // (a binary file's read can't tell this text from bytes)
-                .with_property("Text", bytes(b"role"))
+                .with_property("Text", Variant::String("role".into()))
                 .with_property("Tags", Variant::BinaryString(tags.clone())),
         );
         let mut xml = Vec::new();
