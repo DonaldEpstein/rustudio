@@ -730,6 +730,29 @@ pub fn is_creatable_class(class: &str) -> bool {
     })
 }
 
+/// Whether `class` is present in Roblox's reflection database.
+pub fn is_known_class(class: &str) -> bool {
+    db().classes.contains_key(class)
+}
+
+/// Removes instances whose class names are absent from Roblox's reflection
+/// database after decoding place/model bytes.
+pub fn prune_unknown_classes(dom: &mut WeakDom) -> usize {
+    let unknown: Vec<Ref> = dom
+        .descendants()
+        .filter(|inst| !is_known_class(inst.class.as_str()))
+        .map(|inst| inst.referent())
+        .collect();
+    let mut removed = 0;
+    for r in unknown {
+        if dom.get_by_ref(r).is_some() {
+            dom.destroy(r);
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Reflection database sanitized for `rbx_binary` serialization.
 ///
 /// Upstream `rbx_reflection_database 3.0.1+roblox-741` has at least one broken
@@ -1003,12 +1026,13 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
     let mut colors = false;
     let mut skipped_roots = false;
     let mut non_archivable_descendants = Vec::new();
+    let mut unknown_descendants = Vec::new();
     let mut stack = Vec::new();
     for &root in refs {
         let Some(root_inst) = dom.get_by_ref(root) else {
             continue;
         };
-        if !is_archivable(root_inst) {
+        if !is_archivable(root_inst) || !is_known_class(root_inst.class.as_str()) {
             skipped_roots = true;
             continue;
         }
@@ -1017,6 +1041,10 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
             let Some(inst) = dom.get_by_ref(cur) else {
                 continue;
             };
+            if !is_root && !is_known_class(inst.class.as_str()) {
+                unknown_descendants.push(cur);
+                continue;
+            }
             if !is_root && !is_archivable(inst) {
                 non_archivable_descendants.push(cur);
                 continue;
@@ -1052,6 +1080,7 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
     }
     if !skipped_roots
         && non_archivable_descendants.is_empty()
+        && unknown_descendants.is_empty()
         && !colors
         && decals.is_empty()
         && nested_packages.is_empty()
@@ -1063,10 +1092,21 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
     let keep_roots: Vec<Ref> = refs
         .iter()
         .copied()
-        .filter(|&r| dom.get_by_ref(r).is_some_and(is_archivable))
+        .filter(|&r| {
+            dom.get_by_ref(r).is_some_and(|inst| {
+                is_archivable(inst) && is_known_class(inst.class.as_str())
+            })
+        })
         .collect();
     let mut clean = WeakDom::new(InstanceBuilder::new("DataModel"));
     let (roots, map) = dom.clone_multiple_into_external_mapped(&keep_roots, &mut clean);
+    for r in unknown_descendants {
+        if let Some(&mapped) = map.get(&r) {
+            if clean.get_by_ref(mapped).is_some() {
+                clean.destroy(mapped);
+            }
+        }
+    }
     for r in nested_packages {
         if let Some(inst) = map.get(&r).and_then(|&id| clean.get_by_ref_mut(id)) {
             inst.class = crate::ukey!("Folder");
@@ -1866,7 +1906,8 @@ pub fn is_singleton(class: &str) -> bool {
 /// serializable geometry classes such as `UnionOperation`, `NegateOperation`,
 /// `IntersectOperation`, and `MeshPart` are preserved.
 pub fn is_model_deserializable(class: &str) -> bool {
-    !is_singleton(class)
+    is_known_class(class)
+        && !is_singleton(class)
         && !matches!(
             class,
             "DataModel"
@@ -3903,6 +3944,7 @@ impl Document {
         };
         crate::asset_import::restore_imports(&mut dom);
         normalize_color3_types_in_place(&mut dom);
+        prune_unknown_classes(&mut dom);
         Ok(dom)
     }
 
@@ -7889,6 +7931,38 @@ mod studio_defaults_tests {
             assert_eq!(child(pkg.referent(), "Dependency").class.as_str(), "ModuleScript");
             assert_eq!(dom.get_by_ref(folder).unwrap().class.as_str(), "Packages");
         }
+    }
+
+    #[test]
+    fn unknown_classes_are_pruned_from_decode_and_paste() {
+        let xml = br#"<roblox version="4">
+            <Item class="newclasslel" referent="RBX0">
+                <Properties><string name="Name">Unknown</string></Properties>
+            </Item>
+            <Item class="Model" referent="RBX1">
+                <Properties><string name="Name">Valid</string></Properties>
+                <Item class="newclasslel" referent="RBX2">
+                    <Properties><string name="Name">NestedUnknown</string></Properties>
+                </Item>
+                <Item class="Part" referent="RBX3">
+                    <Properties><string name="Name">Keep</string></Properties>
+                </Item>
+            </Item>
+        </roblox>"#;
+
+        let decoded = Document::decode(xml).expect("XML with unknown class must decode safely");
+        assert!(decoded.descendants().all(|inst| inst.class != "newclasslel"));
+        assert!(decoded.descendants().any(|inst| inst.class == "Model"));
+
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let inserted = doc.try_paste(xml, ws, "Insert").expect("safe XML paste");
+        assert_eq!(inserted.len(), 1);
+        assert_eq!(doc.dom.get_by_ref(inserted[0]).unwrap().class, "Model");
+        assert!(
+            doc.dom.descendants_of(inserted[0])
+                .all(|inst| inst.class != "newclasslel")
+        );
     }
 
     #[test]
