@@ -2725,27 +2725,55 @@ impl Game {
         let Some((count, prev)) = self.play.as_ref().map(|s| (s.client_count, s.active_client)) else { return };
         for idx in 0..count {
             self.swap_client(idx);
-            let Some(s) = self.play.as_mut() else { continue };
-            let char_server_owned = s.character_server_owned(&self.doc);
-            let Some(ch) = s.character.as_mut() else { continue };
-            let Some((server_was, client_was)) = ch.dynamic.roots_seen.take() else { continue };
-            let root = ch.rig.root;
-            let client = s
-                .map
-                .s2c
-                .get(&root)
-                .filter(|_| !char_server_owned)
-                .and_then(|c| s.other_doc.as_ref().and_then(|cd| rustudio_render::scene::xform_of(cd, *c)));
-            let server = rustudio_render::scene::xform_of(&self.doc, root);
-            let moved = |now: Option<Xform>, was: Option<Xform>| match (now, was) {
-                (Some(n), Some(w)) => ((n.pos - w.pos).length() > 1e-4 || !(n.rot - w.rot).abs_diff_eq(Mat3::ZERO, 1e-4)).then_some(n),
-                _ => None,
-            };
-            // (The body may have just moved to a server write the client copy hasn't
-            // had yet: each side against its own value; the server's write first.)
-            ch.dynamic.script_root = moved(server, server_was).or_else(|| moved(client, client_was));
+            let Some(moved) = self.hum_root_moved() else { continue };
+            if let Some(ch) = self.play.as_mut().and_then(|s| s.character.as_mut()) {
+                ch.dynamic.script_root = moved;
+            }
         }
         self.swap_client(prev);
+    }
+
+    /// Where a script moved the active client's root since `hum_roots_seen`
+    /// (None: it did not), once a snapshot (outer None: there is none).
+    fn hum_root_moved(&mut self) -> Option<Option<Xform>> {
+        let s = self.play.as_mut()?;
+        let char_server_owned = s.character_server_owned(&self.doc);
+        let ch = s.character.as_mut()?;
+        let (server_was, client_was) = ch.dynamic.roots_seen.take()?;
+        let root = ch.rig.root;
+        let client = s
+            .map
+            .s2c
+            .get(&root)
+            .filter(|_| !char_server_owned)
+            .and_then(|c| s.other_doc.as_ref().and_then(|cd| rustudio_render::scene::xform_of(cd, *c)));
+        let server = rustudio_render::scene::xform_of(&self.doc, root);
+        let moved = |now: Option<Xform>, was: Option<Xform>| match (now, was) {
+            (Some(n), Some(w)) => ((n.pos - w.pos).length() > 1e-4 || !(n.rot - w.rot).abs_diff_eq(Mat3::ZERO, 1e-4)).then_some(n),
+            _ => None,
+        };
+        // (The body may have just moved to a server write the client copy hasn't
+        // had yet: each side against its own value; the server's write first.)
+        Some(moved(server, server_was).or_else(|| moved(client, client_was)))
+    }
+
+    /// After Stepped / PreSimulation: a root they moved (CFrame, PivotTo,
+    /// MoveTo) is where the world steps the active client's body from.
+    /// stepHumanoid read the root before them, and the step's pose would put
+    /// the character back.
+    pub(super) fn hum_stepped_root_write(&mut self, model: Ref) {
+        let Some(Some(xf)) = self.hum_root_moved() else { return };
+        let Some(s) = self.play.as_mut() else { return };
+        if s.physics.is_humanoid_remote_owned(model) {
+            return;
+        }
+        let Some((root, unseated)) = s.character.as_ref().map(|c| (c.rig.root, c.seat.is_none())) else { return };
+        let held = Self::root_anchored(&self.doc, s, root, unseated);
+        s.physics.teleport_humanoid(model, &xf);
+        s.physics.anchor_humanoid(model, held.then_some(xf));
+        if let Some(ch) = s.character.as_mut() {
+            ch.last_root = Some(xf);
+        }
     }
 
     /// After the Animator and Stepped: the colliders follow the animated

@@ -9634,10 +9634,14 @@ impl Game {
         }
         {
             let _s = rustudio_core::bench::scope("p2b_lua_pre");
+            for &(idx, _) in &hum_outs {
+                self.swap_client(idx);
+                self.hum_roots_seen();
+            }
             self.lua_pre_physics(mode, dt, 1);
         }
         // The clients' writes to their characters in Stepped / PreSimulation (a mover's
-        // value, AssemblyLinearVelocity) are this frame's (probe T26_presim_*).
+        // value, AssemblyLinearVelocity, a new CFrame) are this frame's (probe T26_presim_*).
         if !hum_outs.is_empty() {
             let _s = rustudio_core::bench::scope("p2_client_writes");
             if let Some(s) = self.play.as_mut() {
@@ -9647,6 +9651,7 @@ impl Game {
                 self.swap_client(idx);
                 if let Some(model) = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model) {
                     self.hum_client_writes(model);
+                    self.hum_stepped_root_write(model);
                 }
             }
         }
