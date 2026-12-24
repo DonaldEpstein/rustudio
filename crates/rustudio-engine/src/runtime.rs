@@ -606,6 +606,14 @@ side {
     /// CharacterRemoving and CharacterAdded with it (players_chat.rs
     /// character_write).
     pub character_writes: HashSet<Ref>,
+    /// The LocalPlayer has had a Character, and its PlayerGui still has to
+    /// reset for the one that just reached this client
+    /// (`Runtime::reset_own_player_gui`).
+    pub had_character: bool,
+    pub gui_reset_due: bool,
+    /// What the reset for a `CharacterWrite` removes from PlayerGui
+    /// (`replicate::stale_player_gui`).
+    pub stale_gui: Vec<Ref>,
     /// Players a script took out of Players this frame, for the session to
     /// fail the InvokeClient calls waiting on them (players_chat.rs
     /// player_leaving).
@@ -984,19 +992,22 @@ impl World {
         }
     }
 
+    /// The LocalPlayer (client).
+    pub fn local_player(&self) -> Option<Ref> {
+        let d = self.d();
+        d.find_child(d.dom.root_ref(), "Players").and_then(|p| match d.prop(p, "LocalPlayer") {
+            Some(Variant::Ref(lp)) if d.exists(lp) => Some(lp),
+            _ => None,
+        })
+    }
+
     /// The LocalPlayer's Character (client).
     fn local_character(&self) -> Option<Ref> {
         let d = self.d();
-        let root = d.dom.root_ref();
-        d.find_child(root, "Players")
-            .and_then(|p| match d.prop(p, "LocalPlayer") {
-                Some(Variant::Ref(lp)) if d.exists(lp) => Some(lp),
-                _ => None,
-            })
-            .and_then(|lp| match d.prop(lp, "Character") {
-                Some(Variant::Ref(c)) if d.exists(c) => Some(c),
-                _ => None,
-            })
+        self.local_player().and_then(|lp| match d.prop(lp, "Character") {
+            Some(Variant::Ref(c)) if d.exists(c) => Some(c),
+            _ => None,
+        })
     }
 
     /// Whether `r` is in the LocalPlayer's Character (client).
@@ -2515,6 +2526,9 @@ impl World {
             client_tool_move: false,
             hums_left: Vec::new(),
             character_writes: HashSet::new(),
+            had_character: false,
+            gui_reset_due: false,
+            stale_gui: Vec::new(),
             players_left: Vec::new(),
             left_players: HashSet::new(),
             leaving_player: Ref::none(),
@@ -20795,9 +20809,28 @@ impl Runtime {
                 (old != new).then_some((old, new))
             })
             .flatten();
+        if name == "Character" {
+            if let Ok(mut w) = world(&self.lua) {
+                if w.local_player() == Some(r) {
+                    let old = match w.d().prop(r, "Character") {
+                        Some(Variant::Ref(c)) if c.is_some() => Some(c),
+                        _ => None,
+                    };
+                    w.had_character |= old.is_some();
+                    if character.is_some() && character != old {
+                        w.gui_reset_due = w.had_character;
+                        w.had_character = true;
+                    }
+                }
+            }
+        }
         if let Some((old, new)) = written {
             for (signal, c) in [("CharacterRemoving", old), ("CharacterAdded", new)] {
                 if let Some(c) = c {
+                    if signal == "CharacterAdded" {
+                        let stale = world(&self.lua).map(|mut w| std::mem::take(&mut w.stale_gui)).unwrap_or_default();
+                        self.reset_own_player_gui(r, stale);
+                    }
                     let a = self.inst(c);
                     if let Ok(mut w) = world(&self.lua) {
                         w.fire(r, signal, vec![a]);
@@ -21038,6 +21071,33 @@ impl Runtime {
     /// Reports an error to Output as a script error is (the plugin host).
     pub fn report_error(&self, e: &mlua::Error) {
         report(&self.lua, e);
+    }
+
+    /// Resets the client's own PlayerGui the way a Roblox client does: once a
+    /// new Character has reached it and before CharacterAdded fires, whether
+    /// the server loaded the character or a script set Player.Character. The
+    /// first Character removes nothing, and neither does any other while
+    /// StarterGui.ResetPlayerGuiOnSpawn is off. `gone` is what to remove, last
+    /// child first [measured in Studio Play 2026-12-22: LoadCharacter and a
+    /// Character write both give "Removing, -ServerMade -Folder -Hud
+    /// -SG_Resets, Added"]. What a CharacterAdded handler puts in PlayerGui
+    /// comes later and stays.
+    pub fn reset_own_player_gui(&self, player: Ref, gone: Vec<Ref>) {
+        let gone = {
+            let Ok(mut w) = world(&self.lua) else { return };
+            if w.local_player() != Some(player) || !std::mem::take(&mut w.gui_reset_due) {
+                return;
+            }
+            if !crate::replicate::resets_player_gui(w.d()) {
+                return;
+            }
+            gone
+        };
+        for c in gone.into_iter().rev() {
+            if self.world_mut().is_some_and(|w| w.d().exists(c)) {
+                self.apply_destroy(c);
+            }
+        }
     }
 
     /// Replication: the server destroyed `r` (Destroying fires here too,

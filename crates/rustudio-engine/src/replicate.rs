@@ -1521,14 +1521,22 @@ fn forget_value_refs(client: &Runtime, map: &mut RepMap, gone: &[Ref]) {
 }
 
 /// Sets the Ref properties that were waiting for instances that arrived.
-fn flush_refs(client: &Runtime, map: &mut RepMap) {
+fn flush_refs(server: &Document, client: &Runtime, map: &mut RepMap) {
     while let Some(s) = map.arrived.pop() {
         let Some(waiting) = map.pending_refs.remove(&s) else { continue };
         let Some(ct) = map.s2c.get(&s).copied() else { continue };
         for (c, name) in waiting {
-            if map.c2s.contains_key(&c) {
-                client.apply_prop_arrived(c, &name, Variant::Ref(ct));
+            let Some(&owner) = map.c2s.get(&c) else { continue };
+            if name == LATE_CHARACTER {
+                // (one that was replaced while it waited changes nothing)
+                if matches!(server.prop(owner, "Character"), Some(Variant::Ref(now)) if now == s) {
+                    client.apply_sound_event(c, "CharacterWrite");
+                    note_stale_gui(server, client, map, c);
+                    client.apply_prop_arrived(c, "Character", Variant::Ref(ct));
+                }
+                continue;
             }
+            client.apply_prop_arrived(c, &name, Variant::Ref(ct));
         }
     }
 }
@@ -2019,6 +2027,53 @@ pub fn finish_streaming(server: &Document, client: &Runtime, map: &mut RepMap) {
     }
 }
 
+/// What a character spawn leaves in PlayerGui: a LayerCollector (ScreenGui,
+/// BillboardGui, SurfaceGui) with ResetOnSpawn false. Everything else there
+/// goes (measured in Studio Play, a script's Folder too).
+pub fn kept_on_spawn(d: &Document, r: Ref) -> bool {
+    d.class_of(r).is_some_and(|c| rustudio_core::doc::is_a(&c, "LayerCollector"))
+        && matches!(d.prop(r, "ResetOnSpawn"), Some(Variant::Bool(false)))
+}
+
+/// StarterGui.ResetPlayerGuiOnSpawn. While it's off, only a player's first
+/// spawn fills the PlayerGui. Later ones remove nothing from it and copy
+/// nothing into it, on either side [measured in Studio Play 2026-12-22].
+pub fn resets_player_gui(d: &Document) -> bool {
+    !d.find_child(d.dom.root_ref(), "StarterGui")
+        .is_some_and(|sg| matches!(d.prop(sg, "ResetPlayerGuiOnSpawn"), Some(Variant::Bool(false))))
+}
+
+/// The children of client `player`'s PlayerGui that its next reset removes:
+/// everything a spawn doesn't keep, except what the server's PlayerGui also
+/// holds. The server has reset its own by then, so those are the new copies
+/// from StarterGui.
+pub fn stale_player_gui(server: &Document, client: &Document, map: &RepMap, player: Ref) -> Vec<Ref> {
+    let Some(gui) = client.find_child(player, "PlayerGui") else { return Vec::new() };
+    let server_gui = map.c2s.get(&gui).copied();
+    let children = client.dom.get_by_ref(gui).map(|i| i.children().to_vec()).unwrap_or_default();
+    children
+        .into_iter()
+        .filter(|&c| {
+            let on_server = map.c2s.get(&c).and_then(|s| server.dom.get_by_ref(*s)).map(|i| i.parent());
+            !kept_on_spawn(client, c) && (on_server.is_none() || on_server != server_gui)
+        })
+        .collect()
+}
+
+/// Tells client `player`'s runtime what to remove when its next Character
+/// arrives (`Runtime::apply_prop`).
+fn note_stale_gui(server: &Document, client: &Runtime, map: &RepMap, player: Ref) {
+    if let Some(mut w) = client.world_mut() {
+        if w.local_player() == Some(player) {
+            w.stale_gui = stale_player_gui(server, w.d(), map, player);
+        }
+    }
+}
+
+/// The name `RepMap::pending_refs` has for a Player.Character set by a script
+/// while its model hasn't reached the client.
+const LATE_CHARACTER: &str = "Character (written)";
+
 /// Applies server changes to the client, all of them now (engine steps
 /// that read the client copy right after, like a character spawn). The
 /// client runtime must be entered (its World holds the client document) so
@@ -2164,6 +2219,14 @@ fn drain(
     }
     seat_occupants(client, &created);
     note_server_humanoids(client, &created);
+    // (a `CharacterWrite` belongs to this batch's Character change. Left
+    // behind, it would fire CharacterAdded again for the next loaded character.
+    // An immediate batch keeps those whose change is still in the queue.)
+    if include_streams && map.queue.is_empty() {
+        if let Some(mut w) = client.world_mut() {
+            w.character_writes.clear();
+        }
+    }
     created
 }
 
@@ -2319,7 +2382,7 @@ fn drain_live_lane(
                 server.dom.descendants_of(r).count().saturating_sub(1),
             ));
         }
-        flush_refs(client, map);
+        flush_refs(server, client, map);
     }
 }
 
@@ -2389,7 +2452,7 @@ fn drain_stream_lane(
             }
             PendingKind::Op(_) => unreachable!("live ops never enter streaming lanes"),
         }
-        flush_refs(client, map);
+        flush_refs(server, client, map);
     }
 }
 
@@ -3083,6 +3146,23 @@ fn apply_op(
                     map.anim_dirty.push((c, slot));
                     return;
                 }
+            }
+            if name == "Character" && client.world_mut().is_some_and(|w| w.character_writes.contains(&c)) {
+                // A script's new Character that the client doesn't have yet,
+                // because it was set before it was parented. The client keeps
+                // the old one until the model arrives, then gets
+                // CharacterRemoving and CharacterAdded together [measured in
+                // Studio Play 2026-12-22].
+                if let Variant::Ref(t) = v {
+                    if t.is_some() && !map.s2c.contains_key(&t) {
+                        map.pending_refs.entry(t).or_default().push((c, LATE_CHARACTER.to_string()));
+                        if let Some(mut w) = client.world_mut() {
+                            w.character_writes.remove(&c);
+                        }
+                        return;
+                    }
+                }
+                note_stale_gui(server, client, map, c);
             }
             let v = remap_value(server, c, &name, v, map);
             // (a value naming what the client lacks reads nil there: rewritten

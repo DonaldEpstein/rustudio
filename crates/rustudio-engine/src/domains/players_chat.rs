@@ -1394,6 +1394,8 @@ fn character_write(lua: &Lua, player: Ref, value: &Value) -> mlua::Result<bool> 
         world(lua)?.fire(player, "CharacterAdded", vec![arg]);
         if in_dm {
             call("__rs_spawn_player_gui", MultiValue::from_vec(vec![inst_value(lua, player)?]))?;
+        } else {
+            call("__rs_player_gui_waits", MultiValue::from_vec(vec![inst_value(lua, player)?, inst_value(lua, new)?]))?;
         }
     }
     world(lua)?.record(RepOp::Event(player, "CharacterWrite"));
