@@ -3581,6 +3581,86 @@ mod cull_tests {
         r.read_frame(rs).expect("read_frame").2
     }
 
+    /// Two SurfaceGuis with the same 2x2 picture enlarged, in one frame: the
+    /// one loaded as nearest neighbour (ResampleMode Pixelated) has only the
+    /// picture's two colours, the smooth one (Default) blends between them.
+    #[test]
+    fn world_gui_keeps_pixelated_images_sharp_beside_smooth_ones() {
+        use crate::world_gui::{push_surface, SurfacePlace};
+        use egui::epaint::{textures::TextureOptions, Color32, ColorImage, ImageDelta};
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, _)) = setup() else { return };
+        let size = [256u32, 128];
+        let image = ColorImage::new([2, 2], vec![Color32::RED, Color32::BLUE, Color32::RED, Color32::BLUE]);
+        let ids = [egui::TextureId::Managed(9001), egui::TextureId::Managed(9002)];
+        for (id, options) in ids.into_iter().zip([TextureOptions::LINEAR, TextureOptions::NEAREST]) {
+            rs.renderer.write().update_texture(&rs.device, &rs.queue, id, &ImageDelta::full(image.clone(), options));
+        }
+        let mut dom = rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel"));
+        let mut batches = Vec::new();
+        for (id, left) in ids.into_iter().zip([-0.9f32, 0.1]) {
+            let root = dom.insert(dom.root_ref(), rbx_dom_weak::InstanceBuilder::new("SurfaceGui"));
+            let mut mesh = egui::Mesh::with_texture(id);
+            let unit = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(1.0));
+            mesh.add_rect_with_uv(unit, unit, Color32::WHITE);
+            // (a unit canvas facing the camera; LightInfluence 0, Brightness 1)
+            let place = SurfacePlace {
+                clip: [[0.8, 0.0, 0.0, 0.0], [0.0, -1.6, 0.0, 0.0], [left, 0.8, 0.5, 1.0]],
+                rel: [[1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 1.0], [0.0, 0.0, -5.0, 0.0]],
+            };
+            push_surface(&mut batches, root, place, std::sync::Arc::new(mesh));
+        }
+        let cam = Vec3::new(0.0, 0.0, 8.0);
+        let view_rel = Mat4::look_to_rh(Vec3::ZERO, -Vec3::Z, Vec3::Y);
+        let mut globals: Globals = bytemuck::Zeroable::zeroed();
+        globals.view_proj = (Mat4::perspective_infinite_reverse_rh(1.0, 2.0, 0.1) * view_rel).to_cols_array_2d();
+        globals.cam_pos = [cam.x, cam.y, cam.z, 0.0];
+        globals.params = [0.0, 1.0, 0.0, 0.0]; // (no lights, exposure 1)
+        // The middle row of each picture, from the first to the last column.
+        let mut rows = [Vec::new(), Vec::new()];
+        for _ in 0..200 {
+            let frame = Frame {
+                globals,
+                postfx: Default::default(),
+                quality: None,
+                cull_view_proj: Mat4::perspective_rh(1.0, 2.0, 0.1, 100.0) * Mat4::look_to_rh(cam, -Vec3::Z, Vec3::Y),
+                fov_y: 1.0,
+                lights: &[],
+                shadows: false,
+                immediate_shadows: false,
+                sun_cascades: crate::sun_shadow::cascades(cam, -Vec3::Z, [1.0, 0.5], Vec3::Y, 0.2),
+                lines: &[],
+                sky: false,
+                water: Default::default(),
+                clouds: None,
+                probe: None,
+                wireframe: false,
+                adorn: &[],
+            };
+            r.render(&rs, size, &frame);
+            r.draw_world_gui(&rs, (0, None), &batches, None);
+            r.finish_frame(&rs);
+            crate::render_thread::wait();
+            let picture = r.read_frame(&rs).expect("read_frame").2;
+            let y = size[1] as usize / 2;
+            for (row, x0) in rows.iter_mut().zip([13usize, 141]) {
+                *row = (x0 + 2..x0 + 100).map(|x| { let i = (y * size[0] as usize + x) * 4; [picture[i], picture[i + 2]] }).collect();
+            }
+            // (the smooth one waits for its mip copy, made on another thread)
+            if rows[0][0][0] > 150 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mixed = |row: &[[u8; 2]]| row.iter().filter(|[red, blue]| *red > 40 && *blue > 40).count();
+        for row in &rows {
+            assert!(row[0][0] > 150 && row[0][1] < 40, "red at the left: {:?}", row[0]);
+            assert!(row[97][1] > 150 && row[97][0] < 40, "blue at the right: {:?}", row[97]);
+        }
+        assert!(mixed(&rows[0]) > 20, "Default blends: {:?}", rows[0]);
+        assert!(mixed(&rows[1]) <= 1, "Pixelated has a hard edge: {:?}", rows[1]);
+    }
+
     /// Enlarged 2x2 ColorMap + different-size 4x4 EmissiveMask rendered side by
     /// side in one frame sharing one texture slot: Pixelated produces hard edges
     /// snapped to the ColorMap grid on both maps, while Default blends smoothly.

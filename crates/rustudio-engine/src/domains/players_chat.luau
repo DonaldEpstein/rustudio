@@ -1225,6 +1225,10 @@ M.SendAsync = function(self, text, metadata)
 			id = msg_id,
 			target_uid = 0,
 		})
+		-- Matches Studio: the call hadn't returned 20 s after a command was
+		-- sent. Nothing keeps the thread, so it's collected as any other that
+		-- yields for good.
+		coroutine.yield()
 		return m
 	end
 

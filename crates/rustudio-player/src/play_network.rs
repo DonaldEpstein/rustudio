@@ -1203,6 +1203,7 @@ fn update_is_empty(update: &Update) -> bool {
         && update.char_grant.is_none()
         && update.char_impulses.is_empty()
         && update.kicked.is_none()
+        && update.chat.is_empty()
 }
 
 fn send_update(link: &Link, mut update: Update) -> Result<(), String> {
@@ -1474,6 +1475,11 @@ impl Peer {
                 self.invokes.insert(id);
             }
         }
+        let chat = proxy
+            .chat
+            .drain(..)
+            .filter_map(|(sender, line)| Some((sender, line.carried(|c| s.map.s2c.get(&c).copied())?)))
+            .collect();
         let streamed = self
             .streams
             .extract_if(.., |(_, done)| done.load(Ordering::Acquire))
@@ -1591,6 +1597,7 @@ impl Peer {
             char_grant,
             char_impulses,
             kicked,
+            chat,
         };
         if let Some(welcome_doc) = local_welcome_doc {
             rustudio_core::load_trace::mark("session: join sent");
@@ -2616,6 +2623,11 @@ impl Guest {
                     _ => {}
                 }
             }
+            for (sender, line) in frame.chat {
+                if let Some(line) = line.carried(remap) {
+                    rustudio_engine::runtime::domains::players_chat::client_receive(&rt.lua, sender, &line);
+                }
+            }
             rt.dispatch();
         });
         if !sound_events.is_empty() || !sound_candidates.is_empty() {
@@ -2793,6 +2805,7 @@ impl Guest {
                     || frame.char_grant.is_some()
                     || !frame.char_impulses.is_empty()
                     || !frame.calls.is_empty()
+                    || !frame.chat.is_empty()
                     || !frame.bodies.is_empty()
                     || frame
                         .changes
@@ -8493,6 +8506,94 @@ mod parallel_solo_parity_tests {
             fell_y < paused_y - 3.0,
             "clearing GameplayPaused must resume falling: paused={paused_y:.2}, fell={fell_y:.2}"
         );
+    }
+
+    /// As in Studio's Play: a line sent to a channel reaches every player in
+    /// it, one that starts with a command's alias triggers it on the server
+    /// instead, wherever the command is, and an unknown one is a line. The
+    /// same for a client that started before its place was there and for one
+    /// that waited, from a script and from the chat box.
+    #[test]
+    fn chat_reaches_the_server_and_every_player() {
+        let new_game = || {
+            let mut game = Game::new(None);
+            game.fixed_dt = Some(1.0 / 60.0);
+            game.keep_game_settings = false;
+            game
+        };
+        let mut host = new_game();
+        host.doc.ensure_services();
+        host.start_play_multi_hosted(2, &mut (), false, None);
+        let mut peers = Vec::new();
+        let mut clients = Vec::new();
+        for name in ["Player1", "Player2"] {
+            let (peer_link, guest_link) = local_pair();
+            let slot = host.add_play_slot(&mut (), true).expect("a slot");
+            peers.push(Peer::new_local(host.play.as_ref().unwrap().client_ids[slot], peer_link));
+            clients.push((new_game(), Guest::new_local(guest_link, name.into(), None)));
+        }
+        host.server_front();
+        host.play.as_mut().unwrap().showing = Side::Server;
+        host.sync_audio_mutes();
+        host.shown_front();
+        let mut place = Document::new_place();
+        place.ensure_services();
+        let player = InstanceBuilder::new("Player").with_name("Player1").with_property("UserId", -1i64);
+        let (game, guest) = &mut clients[0];
+        guest.start_early(game, EarlyPlace::new(&place, None, player).unwrap());
+        assert!(guest.is_early());
+
+        let kb = PlayKeyboard::unfocused();
+        let dt = 1.0 / 60.0;
+        let mut run = |host: &mut Game, clients: &mut Vec<(Game, Guest)>, steps: usize| {
+            for _ in 0..steps {
+                receive_local_peers(host, &mut peers, &mut ());
+                host.step_play(dt, &mut (), &kb, false);
+                publish_local_peers(host, &mut peers, &mut ());
+                for (game, guest) in clients.iter_mut() {
+                    guest.tick_with_keyboard(game, &mut (), &kb, dt, true).unwrap();
+                }
+            }
+        };
+        run(&mut host, &mut clients, 60);
+        let server = r#"
+            _G.got = {}
+            local T = game:GetService("TextChatService")
+            for alias, parent in { ["/direct"] = T, ["/infolder"] = T.TextChatCommands } do
+                local c = Instance.new("TextChatCommand")
+                c.PrimaryAlias = alias
+                c.Triggered:Connect(function(source, text) table.insert(_G.got, source.UserId .. " " .. text) end)
+                c.Parent = parent
+            end"#;
+        assert_eq!(host.run_luau(Side::Server, server), None);
+        let listen = r#"
+            _G.got = {}
+            game:GetService("TextChatService").MessageReceived:Connect(function(m)
+                table.insert(_G.got, m.TextSource.UserId .. " " .. m.Text .. " " .. m.Status.Name)
+            end)"#;
+        for (game, _) in &mut clients {
+            assert_eq!(game.run_luau(Side::Client, listen), None);
+        }
+        run(&mut host, &mut clients, 5);
+
+        let got = |game: &mut Game, side: Side| LocalSoloPair::eval(game, side, "table.concat(_G.got, ', ')");
+        for (i, id) in [(0, -1), (1, -2)] {
+            let send = r#"
+                for _, text in { "plain words", "/direct hello", "/infolder hello", "/nosuch hello" } do
+                    task.spawn(function() game:GetService("TextChatService").TextChannels.RBXGeneral:SendAsync(text) end)
+                end"#;
+            assert_eq!(clients[i].0.run_luau(Side::Client, send), None);
+            run(&mut host, &mut clients, 5);
+            clients[i].0.play.as_mut().unwrap().game.input.chat.push("typed".into());
+            run(&mut host, &mut clients, 5);
+            assert_eq!(got(&mut host, Side::Server), format!("{id} /direct hello, {id} /infolder hello"));
+            for (game, _) in &mut clients {
+                let lines = format!("{id} plain words Success, {id} /nosuch hello Success, {id} typed Success");
+                assert_eq!(got(game, Side::Client), lines, "sent by {id}");
+                assert_eq!(game.run_luau(Side::Client, "table.clear(_G.got)"), None);
+            }
+            assert_eq!(host.run_luau(Side::Server, "table.clear(_G.got)"), None);
+        }
     }
 
     #[test]
