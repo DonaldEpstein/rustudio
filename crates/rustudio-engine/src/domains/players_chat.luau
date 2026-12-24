@@ -6,7 +6,8 @@ local M, R = ...
 -- R: Rust helpers (players_chat.rs `install`):
 --   fire(inst, event, ...), create(class), side() -> "Server"|"Client"|"Run",
 --   web(kind, a, b) -> 0, value | 1, error | 2 (pending), guid(),
---   load_character(player), kick(player, message), pages(inst, rows, size),
+--   load_character(player), defers(event) -> whether its handlers run deferred,
+--   kick(player, message), pages(inst, rows, size),
 --   text_source_of(channel, user_id), text_channels(root)
 
 -- Services are looked up when used (this loads before `game` exists).
@@ -380,7 +381,10 @@ local function takes_appearance(player, desc)
 	return player.CanLoadCharacterAppearance and (sp == nil or sp.LoadCharacterAppearance)
 end
 
--- LoadCharacter: server only; yields until the new character is added.
+-- LoadCharacter: server only; yields until the new character is added. With
+-- immediate signals the whole spawn is over by then, its handlers run and the
+-- PlayerGui reset; with deferred ones it returns before any handler (measured
+-- in Studio Play 2026-12-22).
 local function load_character(self, desc)
 	if not on_server() then fail("LoadCharacter can only be called by the backend server") end
 	if not is_a(self, "Player") then fail("Expected ':' not '.' calling member function LoadCharacter") end
@@ -425,7 +429,8 @@ local function load_character(self, desc)
 	-- caller reads it where it was put; REE loopback/character_load "no
 	-- appearance: true, waits no frame", character_r15 "root at 0.000 103.010")
 	if not done then
-		self.CharacterAdded:Wait()
+		local spawned = if R.defers("CharacterAdded") then self.CharacterAdded else __rs_new_signal(self, "__rs_character_loaded")
+		spawned:Wait()
 	end
 end
 M.LoadCharacter = function(self) load_character(self) end

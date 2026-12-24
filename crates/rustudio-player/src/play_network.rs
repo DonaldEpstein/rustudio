@@ -5921,6 +5921,69 @@ mod parallel_solo_parity_tests {
         );
     }
 
+    /// With immediate signals `LoadCharacter` returns once the spawn is over,
+    /// so the lines after it can take away what a CharacterAdded handler added,
+    /// and the new GUI's LocalScripts still see what was there during it. With
+    /// deferred signals it returns before the handlers. Both orders were
+    /// measured in Studio Play 2026-12-22.
+    #[test]
+    fn parallel_solo_load_character_returns_after_the_spawn() {
+        const LOAD: &str = r#"
+            local p = game:GetService("Players"):GetPlayers()[1]
+            local order = {}
+            _G.order = order
+            p.CharacterRemoving:Connect(function() table.insert(order, "removing") end)
+            p.CharacterAdded:Connect(function(c)
+                table.insert(order, "added")
+                Instance.new("Folder", c).Name = "Shield"
+            end)
+            local menu = p.PlayerGui.Menu
+            Instance.new("BoolValue", p).Name = "SkipMenu"
+            p:LoadCharacter()
+            table.insert(order, "returned")
+            _G.gui_was_reset = menu.Parent == nil and p.PlayerGui:FindFirstChild("Menu") ~= nil
+            p.SkipMenu:Destroy()
+            local shield = p.Character:FindFirstChild("Shield")
+            if shield then shield:Destroy() end
+        "#;
+        // (Workspace.SignalBehavior, the server's order, what is left on both sides)
+        for (behavior, order, left) in [
+            (1, "removing added returned", "no Shield, no Menu"),
+            (2, "removing returned added", "Shield, Menu"),
+        ] {
+            let kb = PlayKeyboard::unfocused();
+            let mut pair = LocalSoloPair::new(|doc| {
+                let root = doc.dom.root_ref();
+                let ws = doc.workspace().unwrap();
+                let mode = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(behavior));
+                doc.dom.get_by_ref_mut(ws).unwrap().properties.insert(ustr("SignalBehavior2"), mode);
+                let sg = doc.find_child(root, "StarterGui").unwrap();
+                let menu = doc.dom.insert(sg, InstanceBuilder::new("ScreenGui").with_name("Menu"));
+                doc.dom.insert(menu, InstanceBuilder::new("LocalScript").with_property("Source", r#"
+                    if game:GetService("Players").LocalPlayer:FindFirstChild("SkipMenu") then script.Parent:Destroy() end
+                "#));
+            });
+            pair.wait_character();
+            assert_eq!(pair.host.run_luau(Side::Server, LOAD), None);
+            for _ in 0..60 {
+                pair.step(&kb);
+            }
+            let check = format!(r#"
+                local got = table.concat(_G.order, " ")
+                assert(got == "{order}", got)
+                assert(_G.gui_was_reset or {behavior} == 2, "the PlayerGui wasn't reset yet")
+            "#);
+            assert_eq!(pair.host.run_luau(Side::Server, &check), None, "SignalBehavior {behavior}");
+            let check = format!(r#"
+                local p = game:GetService("Players").LocalPlayer
+                local got = (p.Character:FindFirstChild("Shield") and "" or "no ") .. "Shield, "
+                    .. (p.PlayerGui:FindFirstChild("Menu") and "" or "no ") .. "Menu"
+                assert(got == "{left}", got)
+            "#);
+            assert_eq!(pair.guest_game.run_luau(Side::Client, &check), None, "SignalBehavior {behavior}");
+        }
+    }
+
     #[test]
     fn parallel_solo_guest_plays_autoplay_and_server_triggered_sounds() {
         let mut pair = LocalSoloPair::new(|doc| {

@@ -1942,6 +1942,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     r.set(
+        "defers",
+        lua.create_function(|lua, event: String| Ok(world(lua)?.signal_mode.defers(&event, &[])))?,
+    )?;
+    r.set(
         "load_character",
         lua.create_function(|lua, p: Value| {
             if let Some(p) = opt_inst(&p) {
