@@ -7813,6 +7813,7 @@ impl RustudioApp {
         self.sync_web_unsaved_guard();
         let ctx = ctx.clone();
         let ed = &mut self.ed;
+        ed.render_widget_previews();
         let vm_kb_open = crate::android_bridge::is_ime_visible()
             || ed.mobile_ui.customize_mode
             || ed.mobile_ui.desktop_fly_customize;
