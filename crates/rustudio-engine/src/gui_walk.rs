@@ -526,7 +526,7 @@ impl TextFitCache {
     /// A layout that is never deferred: AutomaticSize and other
     /// script-visible geometry (AbsoluteSize, TextBounds) can't wait for a
     /// later frame, or a ProximityPrompt's AutomaticSize X labels stay 0 wide.
-    fn layout_now(&mut self, ctx: &egui::Context, job: LayoutJob) -> Arc<egui::Galley> {
+    pub(super) fn layout_now(&mut self, ctx: &egui::Context, job: LayoutJob) -> Arc<egui::Galley> {
         let budgeted = std::mem::replace(&mut self.budgeted, false);
         let galley = self.layout(ctx, job);
         self.budgeted = budgeted;
@@ -4964,7 +4964,10 @@ impl Walk<'_, '_> {
                     let extra = th * 2.0 + ox[0].abs() * rect.width().max(rect.height()) + ox[1].abs() * me.scale;
                     cull_bounds = cull_bounds.expand(extra.max(0.0));
                 }
-                "UIShadow" if has_shadow && boolp(d, c, "Enabled", true) && !boolp(d, c, "Inset", false) => {
+                "UIShadow" if has_shadow
+                    && boolp(d, c, "Enabled", true)
+                    && (!boolp(d, c, "Inset", false) || enum_u32(eff_prop(d, c, "Mode")) == Some(1)) =>
+                {
                     let short = rect.width().min(rect.height()).max(0.0);
                     let br = udim(d, c, "BlurRadius");
                     let blur = (br[0] * short + br[1] * me.scale).clamp(0.0, 1000.0);
@@ -4975,7 +4978,12 @@ impl Walk<'_, '_> {
                         (sp[0] * rect.width() + sp[1] * me.scale) * 0.5,
                         (sp[2] * rect.height() + sp[3] * me.scale) * 0.5,
                     );
-                    let sh_rect = rect.translate(off).expand2(half_sp).expand(1.5 * blur + 2.0 * me.scale);
+                    let reach = if enum_u32(eff_prop(d, c, "Mode")) == Some(1) {
+                        3.0 * mech::GUI_TEXT_SHADOW_SIGMA
+                    } else {
+                        1.5
+                    };
+                    let sh_rect = rect.translate(off).expand2(half_sp).expand(reach * blur + 2.0 * me.scale);
                     cull_bounds = cull_bounds.union(sh_rect);
                 }
                 _ => {}
@@ -11005,6 +11013,123 @@ mod layout_tests {
             assert!((stroke_slope - 0.21255656).abs() < 0.01, "stroke_slope={stroke_slope}");
         });
         out.textures_delta.clear();
+    }
+
+    /// UIShadow Mode Text: the drawn glyphs' alpha beside a stem falls off as a
+    /// blur that widens with BlurRadius, at one quad per glyph.
+    #[test]
+    fn text_shadow_is_a_blur_that_widens_with_blur_radius() {
+        let mut doc = Document::new_place();
+        let page = doc.dom.insert(doc.dom.root_ref(), InstanceBuilder::new("Frame"));
+        for (i, blur) in [0, 1, 2, 4, 16].into_iter().enumerate() {
+            let label = doc.dom.insert(page, InstanceBuilder::new("TextLabel")
+                .with_property("Text", "I")
+                .with_property("BackgroundTransparency", 1.0f32)
+                .with_property("TextSize", 60.0f32)
+                .with_property("Position", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 100 * i as i32)))
+                .with_property("Size", UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 100))));
+            doc.dom.insert(label, InstanceBuilder::new("UIShadow")
+                .with_property("Mode", Enum::from_u32(1))
+                .with_property("BlurRadius", UDim::new(0.0, blur)));
+        }
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(200.0, 500.0));
+        let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new(), clip_stack: Vec::new() };
+            walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+            let texts: Vec<&TextShape> = walk.items.iter().filter_map(|it| match &it.shape { Shape::Text(t) => Some(t), _ => None }).collect();
+            assert_eq!(texts.len(), 10, "one shadow and one fill per label");
+            let atlas = ui.ctx().fonts(|f| f.image());
+            // Alpha `dx` px right of the stem's edge, halfway up the text.
+            let alpha = |shadow: &TextShape, fill: &TextShape, dx: f32| -> f32 {
+                let quad = |t: &TextShape| {
+                    let pr = &t.galley.rows[0];
+                    let v = &pr.row.visuals.mesh.vertices;
+                    assert_eq!(v.len(), 4, "one quad per glyph");
+                    let off = t.pos.to_vec2() + pr.pos.to_vec2();
+                    (Rect::from_min_max(v[0].pos + off, v[3].pos + off), Rect::from_min_max(v[0].uv, v[3].uv))
+                };
+                let ((q, uv), (ink, _)) = (quad(shadow), quad(fill));
+                let p = Pos2::new(ink.right() + dx, ink.center().y);
+                if !q.contains(p) {
+                    return 0.0;
+                }
+                // (bilinear, as the GPU samples)
+                let u = uv.left() + (p.x - q.left()) / q.width() * uv.width() - 0.5;
+                let v = uv.top() + (p.y - q.top()) / q.height() * uv.height() - 0.5;
+                let texel = |x: f32, y: f32| atlas[(x as usize, y as usize)].a() as f32 / 255.0;
+                let row = |y: f32| texel(u.floor(), y) * (1.0 - u.fract()) + texel(u.floor() + 1.0, y) * u.fract();
+                row(v.floor()) * (1.0 - v.fract()) + row(v.floor() + 1.0) * v.fract()
+            };
+            // How far out the shadow stays above 2%.
+            let reach: Vec<f32> = texts.chunks_exact(2)
+                .map(|t| (0..200).map(|i| i as f32 * 0.5).take_while(|&dx| alpha(t[0], t[1], dx) > 0.02).last().unwrap_or(0.0))
+                .collect();
+            assert!(reach[0] <= 1.0, "BlurRadius 0 is the text itself: {reach:?}");
+            for (w, least) in reach.windows(2).zip([1.0, 1.0, 2.0, 8.0]) {
+                assert!(w[1] >= w[0] + least, "a wider BlurRadius reaches further: {reach:?}");
+            }
+            // No plateau and no outline: it only ever falls, gradually.
+            let four: Vec<f32> = (0..12).map(|i| alpha(texts[6], texts[7], i as f32)).collect();
+            assert!(four.windows(2).all(|w| w[1] <= w[0] + 0.005 && w[0] - w[1] < 0.12), "{four:?}");
+        });
+        out.textures_delta.clear();
+    }
+
+    /// Issue #266: Merriweather Bold Italic drew slanted twice. Its file is a
+    /// cloud asset without "Italic" in its name, so an oblique was put on top
+    /// of the real italic.
+    #[test]
+    fn merriweather_bold_italic_is_its_own_face_without_an_oblique() {
+        // (the faces of Studio's Merriweather.json; any font file stands in)
+        let bytes = egui::FontDefinitions::default().font_data["Hack"].font.to_vec();
+        let pid = std::process::id();
+        // (served from memory, but parsed as a cloud asset: `asset_ref`)
+        let id = |n: u64| format!("rbxtemp://roblox.com/test-{pid}?id={n}");
+        let face = |weight: u32, style: &str, n: u64| format!(r#"{{"name":"{weight}","weight":{weight},"style":"{style}","assetId":"{}"}}"#, id(n));
+        let faces = [
+            (400, "normal", 1), (400, "italic", 2), (700, "normal", 8075182406),
+            (700, "italic", 8075183147), (900, "normal", 8075179098), (900, "italic", 8075181261),
+        ];
+        let family = format!("rbxtemp://rustudio/merriweather-{pid}.json");
+        let json = faces.map(|(w, s, n)| face(w, s, n)).join(",");
+        rustudio_core::assets::register_generated(&family, format!(r#"{{"faces":[{json}]}}"#).into_bytes());
+        for (_, _, n) in faces {
+            rustudio_core::assets::register_generated(&id(n), bytes.clone());
+        }
+
+        let mut doc = Document::new_place();
+        let page = doc.dom.insert(doc.dom.root_ref(), InstanceBuilder::new("Frame"));
+        doc.dom.insert(page, InstanceBuilder::new("TextLabel")
+            .with_property("Text", "Shadow")
+            .with_property("FontFace", rbx_dom_weak::types::Font::new(&family, rbx_dom_weak::types::FontWeight::Bold, rbx_dom_weak::types::FontStyle::Italic))
+            .with_property("Size", UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 50))));
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(200.0, 50.0));
+        let mut drawn = None;
+        for _ in 0..4 {
+            let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new(), clip_stack: Vec::new() };
+                walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+                drawn = walk.items.iter().find_map(|it| match &it.shape { Shape::Text(t) => Some(t.galley.job.sections[0].format.clone()), _ => None });
+            });
+            out.textures_delta.clear();
+        }
+        let format = drawn.expect("the label's text");
+        assert_eq!(format.font_id.family, FontFamily::Name(format!("rbx:{}", id(8075183147)).into()));
+        assert!(!format.italics, "the face is already italic");
+        rustudio_core::assets::unregister_generated(&family);
+        for (_, _, n) in faces {
+            rustudio_core::assets::unregister_generated(&id(n));
+        }
     }
 
     #[test]
