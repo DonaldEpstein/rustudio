@@ -94,9 +94,12 @@ impl Editor {
     }
 
     fn native_play_side_label(&self) -> Option<&'static str> {
-        self.game.play.as_ref().map(|p| match p.showing {
-            rustudio_engine::runtime::Side::Server => "Server",
-            rustudio_engine::runtime::Side::Client => "Client",
+        if !self.game.is_playing() {
+            return None;
+        }
+        Some(match self.game.focused_play_client() {
+            Some(_) => "Client",
+            None => "Server",
         })
     }
 

@@ -3879,8 +3879,32 @@ impl Game {
     /// don't (the Play worker's game then has the clients itself).
     pub(crate) fn local_client_in_front(&self) -> Option<u64> {
         let worker = self.play_thread.as_ref().filter(|t| t.parallel_clients)?;
-        let idx = self.focused_play_client().unwrap_or(worker.local_viewed);
-        worker.local_clients.get(idx).or(worker.local_clients.first()).map(|c| c.client_id)
+        if let Some(idx) = self.focused_play_client() {
+            // In multi-window mode, `focused_client` indexes `client_windows`,
+            // whose order can differ from `local_clients` (first-frame order).
+            if self.is_multi_window() {
+                if let Some(cid) = self
+                    .play
+                    .as_ref()
+                    .and_then(|s| s.client_windows.get(idx))
+                    .map(|w| w.client_id)
+                {
+                    if worker.local_clients.iter().any(|c| c.client_id == cid) {
+                        return Some(cid);
+                    }
+                }
+            }
+            return worker
+                .local_clients
+                .get(idx)
+                .or(worker.local_clients.first())
+                .map(|c| c.client_id);
+        }
+        worker
+            .local_clients
+            .get(worker.local_viewed)
+            .or(worker.local_clients.first())
+            .map(|c| c.client_id)
     }
 
     /// `on_play_worker` for a client that runs on its own thread. (The Play

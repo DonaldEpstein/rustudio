@@ -1338,6 +1338,8 @@ pub struct PlaySession {
     pub client_tag: String,
     /// Stable monotonic ID per connected client slot (`1`, `2`, `3`, …).
     pub client_ids: Vec<u64>,
+    /// Yielding non-parallel client evals pinned by chunk id to client_id.
+    pub(crate) client_evals: rustc_hash::FxHashMap<u64, u64>,
     /// Next player number to assign when a client joins via "Add Client".
     pub next_client_number: usize,
     /// Player names per client slot (used in multi-client mode).
@@ -1508,6 +1510,7 @@ impl PlaySession {
             client_windows: Vec::new(),
             client_tag: "Client".to_string(),
             client_ids: Vec::new(),
+            client_evals: Default::default(),
             next_client_number: 1,
             client_names: Vec::new(),
             client_user_ids: Vec::new(),

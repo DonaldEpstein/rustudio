@@ -192,6 +192,38 @@ impl crate::game::Game {
             return self.on_play_worker(move |game| game.mcp_eval_start(side, &code, id)).unwrap_or_else(|| Err("Play stopped".into()));
         }
         let identity = rustudio_engine::runtime::security::COMMAND;
+        if side == Side::Client {
+            let Some((target, prev, cid)) = self.play.as_ref().and_then(|s| {
+                if s.client_count == 0 {
+                    return None;
+                }
+                let target = self
+                    .focused_play_client()
+                    .unwrap_or(s.viewed_client)
+                    .min(s.client_count - 1);
+                let cid = s.client_ids.get(target).copied().unwrap_or(target as u64 + 1);
+                Some((target, s.active_client, cid))
+            }) else {
+                return Err(format!("Play has no {side:?} side"));
+            };
+            self.server_front();
+            self.swap_client(target);
+            let res = self
+                .with_side(Side::Client, |rt, _, _| {
+                    let r = start(&rt.lua, code, id, identity);
+                    rt.dispatch();
+                    r
+                })
+                .unwrap_or_else(|| Err(format!("Play has no {side:?} side")));
+            self.swap_client(prev);
+            self.shown_front();
+            if res.is_ok() {
+                if let Some(s) = self.play.as_mut() {
+                    s.client_evals.insert(id, cid);
+                }
+            }
+            return res;
+        }
         self.with_play_side(side, |rt, _, _| {
             let r = start(&rt.lua, code, id, identity);
             rt.dispatch();
@@ -218,6 +250,35 @@ impl crate::game::Game {
         if !self.is_playing() {
             return Some(json!({ "ok": false, "error": "Play stopped before the chunk finished" }));
         }
+        if side == Side::Client {
+            let pinned = self.play.as_ref().and_then(|s| s.client_evals.get(&id).copied());
+            if let Some(cid) = pinned {
+                let slot = self
+                    .play
+                    .as_ref()
+                    .and_then(|s| s.client_ids.iter().position(|&c| c == cid));
+                let Some(target) = slot else {
+                    if let Some(s) = self.play.as_mut() {
+                        s.client_evals.remove(&id);
+                    }
+                    return Some(json!({ "ok": false, "error": "The client left before the chunk finished" }));
+                };
+                let prev = self.play.as_ref().map_or(0, |s| s.active_client);
+                self.server_front();
+                self.swap_client(target);
+                let outcome = self
+                    .with_side(Side::Client, |rt, _, _| poll(&rt.lua, id))
+                    .unwrap_or_else(|| Some(json!({ "ok": false, "error": format!("Play has no {side:?} side") })));
+                self.swap_client(prev);
+                self.shown_front();
+                if outcome.is_some() {
+                    if let Some(s) = self.play.as_mut() {
+                        s.client_evals.remove(&id);
+                    }
+                }
+                return outcome;
+            }
+        }
         self.with_play_side(side, |rt, _, _| poll(&rt.lua, id)).unwrap_or_else(|| Some(json!({ "ok": false, "error": format!("Play has no {side:?} side") })))
     }
 
@@ -231,6 +292,24 @@ impl crate::game::Game {
         if self.play_thread.is_some() {
             let _ = self.on_play_worker(move |game| game.mcp_eval_forget(side, id));
             return;
+        }
+        if side == Side::Client {
+            let pinned = self.play.as_mut().and_then(|s| s.client_evals.remove(&id));
+            if let Some(cid) = pinned {
+                if let Some(target) = self
+                    .play
+                    .as_ref()
+                    .and_then(|s| s.client_ids.iter().position(|&c| c == cid))
+                {
+                    let prev = self.play.as_ref().map_or(0, |s| s.active_client);
+                    self.server_front();
+                    self.swap_client(target);
+                    let _ = self.with_side(Side::Client, |rt, _, _| forget(&rt.lua, id));
+                    self.swap_client(prev);
+                    self.shown_front();
+                }
+                return;
+            }
         }
         let _ = self.with_play_side(side, |rt, _, _| forget(&rt.lua, id));
     }
