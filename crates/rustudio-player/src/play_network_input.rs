@@ -415,6 +415,7 @@ mod tests {
             char_grant: None,
             char_impulses: Vec::new(),
             kicked: None,
+            chat: Vec::new(),
             welcome: Some(("test".into(), player)),
             rtt: None,
             persistent_loaded: false,

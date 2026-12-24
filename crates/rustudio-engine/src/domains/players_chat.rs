@@ -2568,6 +2568,7 @@ pub fn account_identity(uid: i64, max: std::time::Duration) -> Option<Identity> 
 
 /// A line or command the local player sent (TextChannel:SendAsync, whisper,
 /// or legacy chat), to carry to the server runtime.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Outgoing {
     pub kind: String,
     pub channel: Option<Ref>,
@@ -2576,6 +2577,17 @@ pub struct Outgoing {
     pub metadata: String,
     pub id: String,
     pub target_uid: i64,
+}
+
+impl Outgoing {
+    /// The line for another DataModel, its channel being `to` of this one's.
+    /// None when that one doesn't have the channel.
+    pub fn carried(mut self, to: impl FnOnce(Ref) -> Option<Ref>) -> Option<Self> {
+        if let Some(channel) = self.channel {
+            self.channel = Some(to(channel)?);
+        }
+        Some(self)
+    }
 }
 
 /// The client's queued SendAsync / chat messages.
@@ -2605,13 +2617,13 @@ pub fn take_outgoing(lua: &Lua) -> Vec<Outgoing> {
 
 /// The server runtime receives a message: Player.Chatted, commands,
 /// ShouldDeliverCallback. Returns the user ids it's delivered to.
-pub fn server_receive(lua: &Lua, player: Ref, channel: Option<Ref>, m: &Outgoing) -> Vec<i64> {
+pub fn server_receive(lua: &Lua, player: Ref, m: &Outgoing) -> Vec<i64> {
     let f: Function = match lua.globals().get("__rs_pc_server_receive") {
         Ok(f) => f,
         Err(_) => return Vec::new(),
     };
     let res = (|| -> mlua::Result<Vec<i64>> {
-        let ch_val = match channel {
+        let ch_val = match m.channel {
             Some(c) => inst_value(lua, c)?,
             None => Value::Nil,
         };
@@ -2640,12 +2652,12 @@ pub fn server_receive(lua: &Lua, player: Ref, channel: Option<Ref>, m: &Outgoing
 
 /// The client runtime receives a delivered message (MessageReceived, the
 /// CoreGui window line, and the BubbleChat BillboardGui).
-pub fn client_receive(lua: &Lua, channel: Option<Ref>, sender: i64, m: &Outgoing) {
+pub fn client_receive(lua: &Lua, sender: i64, m: &Outgoing) {
     let Ok(f) = lua.globals().get::<Function>("__rs_pc_client_receive") else {
         return;
     };
     let r = (|| -> mlua::Result<()> {
-        let ch_val = match channel {
+        let ch_val = match m.channel {
             Some(c) => inst_value(lua, c)?,
             None => Value::Nil,
         };
