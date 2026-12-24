@@ -14108,14 +14108,15 @@ impl Runtime {
         rustudio_core::load_trace::mark("runtime: atoms");
         crate::globals_parity::init_vm(&lua);
         rustudio_core::load_trace::mark("runtime: globals parity");
-        // Studio compiles scripts at Luau -O1 (no inlining), so Output stacks
-        // keep every frame; -O2 inlined local functions out of error stacks.
-        // Studio's other compile options:
+        // Scripts compile at the level of the VM's mode, set once the
+        // DataModel is bound (bytecode_cache::opt_level: -O2 in a session,
+        // measured in Studio). Studio's other compile options:
         // `Vector3.new` is Luau's vector constructor (the LBF_VECTOR fastcall:
         // no call into the engine for `Vector3.new(x, y, z)` with numbers),
         // and these globals stay mutable (not cached as imports).
         // (bytecode_cache::compiler: the same settings for its cached scripts;
-        // library_compiler: them too, until the VM is installed)
+        // library_compiler: them too, until the VM is installed, at the level
+        // that keeps the frames the engine's own `error(msg, 2)` counts)
         lua.set_compiler(crate::bytecode_cache::library_compiler());
         lua.set_app_data(Sched::default());
         lua.set_app_data(Signals::default());
@@ -14180,7 +14181,7 @@ impl Runtime {
         let rt = Runtime { lua, shared, callbacks };
         rustudio_core::load_trace::mark("runtime: hooks");
         rt.install(actor).map_err(|e| describe_error(&e))?;
-        rt.lua.set_compiler(crate::bytecode_cache::compiler());
+        rt.lua.set_compiler(crate::bytecode_cache::base_compiler());
         rustudio_core::load_trace::mark("runtime: installed");
         Ok(rt)
     }
@@ -16965,6 +16966,8 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 t.set_readonly(true);
             }
         }
+        let mode = world(lua)?.mode;
+        lua.set_compiler(crate::bytecode_cache::compiler_with_opt(crate::bytecode_cache::opt_level(mode)));
         Ok(())
     }
 
@@ -20112,7 +20115,8 @@ fn compile_script(lua: &Lua, r: Ref, vm: Option<&Table>) -> mlua::Result<Functio
     // Big sources compile once (the other side of Play, the next run):
     // bytecode_cache.rs.
     let t0 = Instant::now();
-    let cached = crate::bytecode_cache::get(&source);
+    let level = crate::bytecode_cache::opt_level(world(lua)?.mode);
+    let cached = crate::bytecode_cache::get(&source, level);
     let (bytes, was_cached, native) = (source.len(), cached.is_some(), native_marked(&source));
     // (NativeQueue: a --!native script loads interpreted and is built in
     // the frames after)
@@ -23093,26 +23097,31 @@ mod tests {
         );
     }
 
-    /// An error lists its Luau frames the way Studio's Output does.
+    /// An error lists its Luau frames the way Studio's Output does. (At the
+    /// default level the two functions are inlined and have none: that Studio
+    /// inlines is measured, bytecode_cache.rs; its stack here is an estimate.)
     #[test]
     fn error_stack_lines() {
-        let out = run("local function inner()\n\terror(\"deep\")\nend\nlocal function outer()\n\tinner()\nend\nouter()\n");
-        let combined = out
-            .iter()
-            .find_map(|(lvl, s)| (*lvl == Level::Error && s.contains("Stack Begin")).then_some(s.as_str()))
-            .expect("stack");
-        let lines: Vec<&str> = combined.lines().collect();
+        let source = "local function inner()\n\terror(\"deep\")\nend\nlocal function outer()\n\tinner()\nend\nouter()\n";
+        let stack = |header: &str| {
+            let out = run(&format!("{header}\n{source}"));
+            let combined = out
+                .iter()
+                .find_map(|(lvl, s)| (*lvl == Level::Error && s.contains("Stack Begin")).then_some(s.as_str()))
+                .expect("stack");
+            combined.lines().skip(1).map(str::to_string).collect::<Vec<_>>()
+        };
         assert_eq!(
-            &lines[1..],
-            &[
+            stack("--!optimize 1"),
+            [
                 "    Stack Begin",
-                "    Script 'ServerScriptService.T', Line 2 - function inner",
-                "    Script 'ServerScriptService.T', Line 5 - function outer",
-                "    Script 'ServerScriptService.T', Line 7",
+                "    Script 'ServerScriptService.T', Line 3 - function inner",
+                "    Script 'ServerScriptService.T', Line 6 - function outer",
+                "    Script 'ServerScriptService.T', Line 8",
                 "    Stack End",
-            ],
-            "{lines:?}"
+            ]
         );
+        assert_eq!(stack(""), ["    Stack Begin", "    Script 'ServerScriptService.T', Line 3", "    Stack End"]);
     }
 
     #[test]
