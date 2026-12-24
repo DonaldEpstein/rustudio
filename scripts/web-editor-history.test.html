@@ -25,6 +25,27 @@ window.addEventListener("load", () => {
   document.querySelector(".rsw-se-redo").click();
   check(ta.value === edited, "redo button restores edited text");
 
+  // A second script can have identical text and its own, empty undo history.
+  function switchTo(scriptId, text) {
+    editor.sync({visible:true, scriptId, textVersion:1, w:620, h:180,
+      text, diagSig:"", diags:[]});
+  }
+  switchTo("copy", edited);
+  document.querySelector(".rsw-se-undo").click();
+  check(ta.value === edited, "undo stays in the current script");
+  ta.setSelectionRange(edited.length, edited.length);
+  check(document.execCommand("insertText", false, "?"), "edit second script");
+  editor.execCommand("undo");
+  check(ta.value === edited, "second script can undo its own edit");
+  switchTo("third", edited);
+  editor.execCommand("redo");
+  check(ta.value === edited, "redo stays in the current script");
+  ta.select();
+  check(document.execCommand("delete") && ta.value === "", "delete all");
+  switchTo("empty", "");
+  editor.execCommand("undo");
+  check(ta.value === "", "empty scripts do not inherit history");
+
   const longText = Array.from({length:80}, (_,i)=>`local line${i} = ${i}`).join("\n");
   editor.sync({visible:true, scriptId:"test", textVersion:2, w:620, h:180,
     text:longText, diagSig:"", diags:[]});

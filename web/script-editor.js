@@ -250,6 +250,7 @@
   border-radius: 6px;
   background: var(--rsw-popup-bg, rgba(37,39,46,0.94));
 }
+.rsw-se-history[hidden] { display: none; }
 .rsw-se-history button {
   min-width: 48px;
   padding: 4px 7px;
@@ -1829,9 +1830,11 @@
         }
 
         ta.readOnly = !!cfg.readOnly;
+        history.hidden = ta.readOnly;
 
-        const switched = cfg.scriptId !== scriptId;
+        const lastScriptId = scriptId;
         scriptId = cfg.scriptId || "";
+        const switched = lastScriptId !== scriptId;
 
         // Update diagnostics map if changed.
         const nextDiagSig = cfg.diagSig || "";
@@ -1863,7 +1866,14 @@
         if (switched || extVer !== lastExternalVersion) {
           lastExternalVersion = extVer;
           const nextText = typeof cfg.text === "string" ? cfg.text : "";
-          if (ta.value !== nextText) {
+          // Detaching the editing host discards its native undo history.
+          // Assigning value alone can leave undo entries from another script.
+          const refocus = switched && document.activeElement === ta;
+          if (switched && lastScriptId) {
+            ta.remove();
+            stage.insertBefore(ta, history);
+          }
+          if (switched || ta.value !== nextText) {
             const prevScrollTop = ta.scrollTop;
             const prevScrollLeft = ta.scrollLeft;
             ta.value = nextText;
@@ -1875,6 +1885,7 @@
               ta.scrollLeft = 0;
             }
           }
+          if (refocus) ta.focus({ preventScroll: true });
           renderHighlight(true);
         } else if (diagsChanged) {
           renderHighlight(true);
