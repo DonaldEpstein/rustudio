@@ -177,8 +177,16 @@ pub fn to_json(lua: &Lua, v: &Value, depth: usize, seen: &mut Vec<*const std::ff
 }
 
 impl crate::game::Game {
-    /// [`start`] on a Play side (the worker's game when Play is threaded).
+    /// [`start`] on a Play side (the worker's game when Play is threaded; the
+    /// client in front, on its own thread, when it has one).
     pub fn mcp_eval_start(&mut self, side: Side, code: &str, id: u64) -> Result<(), String> {
+        if let Some(client) = (side == Side::Client).then(|| self.local_client_in_front()).flatten() {
+            let code = code.to_owned();
+            self.on_local_client(client, move |game| game.mcp_eval_start(side, &code, id))
+                .unwrap_or_else(|| Err("The client has not joined yet".into()))?;
+            self.note_client_eval(id, client);
+            return Ok(());
+        }
         if self.play_thread.is_some() {
             let code = code.to_owned();
             return self.on_play_worker(move |game| game.mcp_eval_start(side, &code, id)).unwrap_or_else(|| Err("Play stopped".into()));
@@ -195,6 +203,15 @@ impl crate::game::Game {
     /// [`poll`] on a Play side: Some(outcome) once done, or an error outcome
     /// when the side is gone.
     pub fn mcp_eval_poll(&mut self, side: Side, id: u64) -> Option<J> {
+        if let Some(client) = self.client_eval(id) {
+            let outcome = self
+                .on_local_client(client, move |game| game.mcp_eval_poll(side, id))
+                .unwrap_or_else(|| Some(json!({ "ok": false, "error": "The client left before the chunk finished" })));
+            if outcome.is_some() {
+                self.end_client_eval(id);
+            }
+            return outcome;
+        }
         if self.play_thread.is_some() {
             return self.on_play_worker(move |game| game.mcp_eval_poll(side, id)).unwrap_or_else(|| Some(json!({ "ok": false, "error": "Play stopped" })));
         }
@@ -206,6 +223,11 @@ impl crate::game::Game {
 
     /// Drops a run's outcome slot (the caller timed out).
     pub fn mcp_eval_forget(&mut self, side: Side, id: u64) {
+        if let Some(client) = self.client_eval(id) {
+            let _ = self.on_local_client(client, move |game| game.mcp_eval_forget(side, id));
+            self.end_client_eval(id);
+            return;
+        }
         if self.play_thread.is_some() {
             let _ = self.on_play_worker(move |game| game.mcp_eval_forget(side, id));
             return;
