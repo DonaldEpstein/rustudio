@@ -260,7 +260,7 @@ pub static TOOLS: &[ToolDef] = &[
     tool!("play", Play, true, false,
         "Starts a test session and waits until it runs: mode \"play\" (Play: server + your client, the default) or \"run\" (server only). Returns the session's state.",
         r#"{"mode": {"enum": ["play", "run"]}}"#, []),
-    tool!("stop", Play, true, false, "Stops Play / Run and waits until the editor is back in edit mode.", "{}", []),
+    tool!("stop", Play, true, false, "Stops Play / Run, or one that is still starting, and waits until the editor is back in edit mode. The game's BindToClose callbacks get up to 30 seconds, then the session is ended anyway; a second stop meanwhile ends it at once.", "{}", []),
     tool!("send_input", Play, true, false,
         "Sends keyboard and mouse input to the window as a person would (in Play the game gets it). Each step: {\"key\": \"W\", \"hold\": 0.5} (egui key names: A-Z, Num0-9, Space, Enter, Escape, Tab, ArrowUp…, F1…), {\"click\": [x, y]} (3D view pixels), {\"type\": \"text\"}, {\"wheel\": notches}, {\"move\": [dx, dy]} (raw mouse motion), with optional \"at\" seconds from now. Waits until the last step has happened.",
         r#"{"steps": {"type": "array", "items": {"type": "object"}}}"#, ["steps"]),

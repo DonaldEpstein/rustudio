@@ -1146,12 +1146,37 @@ impl Editor {
 
     fn mcp_stop(&mut self) -> R<Step> {
         if self.game.play.is_none() {
-            return Ok(Step::Done(ToolResult::text("Not playing")));
+            if !self.mcp_cancel_play_start() {
+                return Ok(Step::Done(ToolResult::text("Not playing")));
+            }
+            return Ok(Step::Done(ToolResult::json(&self.mcp_play_state())));
         }
         // As the Stop button: BindToClose callbacks get up to the shutdown
-        // deadline (30 s) before the session ends.
+        // deadline (30 s) before the session ends; past it, mcp_timeout ends it.
         self.request_stop();
-        Ok(Step::Wait(Op::Play { want: false }, Duration::from_secs(90)))
+        Ok(Step::Wait(Op::Play { want: false }, rustudio_player::game::Game::CLOSE_DEADLINE + Duration::from_secs(5)))
+    }
+
+    /// Stops a Play that hasn't begun: still starting, or held until the
+    /// place has loaded. Left alone it would run after `stop` had answered.
+    fn mcp_cancel_play_start(&mut self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        let held = self.mcp_drop_held_play();
+        #[cfg(target_arch = "wasm32")]
+        let held = false;
+        let starting = self.game.is_play_starting();
+        if starting {
+            self.stop_play();
+        }
+        if starting || held {
+            let (waiting, rest) = std::mem::take(&mut self.mcp.pending).into_iter().partition(|p| matches!(p.op, Op::Play { want: true }));
+            self.mcp.pending = rest;
+            let waiting: Vec<super::Pending> = waiting;
+            for p in waiting {
+                self.mcp_finish(p.reply, p.act, ToolResult::error("Play was stopped before it had started"));
+            }
+        }
+        starting || held
     }
 
     fn mcp_play_state(&self) -> J {
@@ -2203,7 +2228,14 @@ impl Editor {
                 "The screenshot didn't come back"
             }),
             Op::Play { want: true } => ToolResult::error(format!("Play didn't start in 2 minutes ({}); read_output may say why", self.mcp_mode())),
-            Op::Play { want: false } => ToolResult::error("Play didn't stop in a minute"),
+            // Nothing steps the session (a hidden window that pauses Play), so
+            // it can't see its own deadline: end it as a second Stop would.
+            Op::Play { want: false } => {
+                self.stop_play();
+                let mut st = self.mcp_play_state();
+                st["note"] = json!("The close didn't finish in time (BindToClose callbacks, or a hidden window that pauses Play): the session was ended at once");
+                ToolResult::json(&st)
+            }
             Op::Input { .. } => ToolResult::error("The input wasn't all sent in time"),
             Op::Load { live, .. } => ToolResult::error(if *live { "Still joining the Team Create session (it keeps going; session_info shows when it's in)" } else { "The place is still loading (it keeps going; session_info shows when it's in)" }),
             Op::TcWait { out_from, .. } => {

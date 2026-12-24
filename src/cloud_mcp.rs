@@ -74,6 +74,11 @@ impl crate::app::Editor {
         })
     }
 
+    /// Forgets a Play held until the place has loaded; whether there was one.
+    pub(crate) fn mcp_drop_held_play(&mut self) -> bool {
+        self.cloud.play_when_loaded.take().is_some()
+    }
+
     /// Unsynced Team Create edits recorded from `since..`, returning the new
     /// total length and `(reference, path)` for each new entry.
     pub(crate) fn live_unsynced_since(&self, since: usize) -> Option<(usize, Vec<(Option<Ref>, Option<String>)>)> {
@@ -213,5 +218,24 @@ impl crate::app::Editor {
             live.drafts.submitted(id);
             Ok("draft sent as a Source property".into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::mcp::Step;
+    use serde_json::json;
+
+    #[test]
+    fn stop_drops_a_play_held_for_the_place() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, crate::app::Harness::test_empty(), false);
+        let ed = &mut app.ed;
+        ed.cloud.opening = 1;
+        assert!(matches!(ed.mcp_call(&ctx, "play", &json!({})), Step::Wait(..)));
+        assert!(ed.cloud.play_when_loaded.is_some(), "Play waits for the place");
+        let Step::Done(r) = ed.mcp_call(&ctx, "stop", &json!({})) else { panic!("expected an answer") };
+        assert!(!r.is_error && !r.summary().contains("Not playing"), "{r:?}");
+        assert!(ed.cloud.play_when_loaded.is_none(), "Play would start once the place is in");
     }
 }

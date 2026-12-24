@@ -1063,4 +1063,50 @@ mod tests {
         };
         assert!(res.is_error);
     }
+
+    #[test]
+    fn stop_ends_a_play_that_is_still_starting() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, crate::app::Harness::test_empty(), false);
+        let ed = &mut app.ed;
+        ed.game.start_play_threaded_async(rustudio_engine::runtime::RunMode::Run, &mut (), false, None);
+        assert!(ed.game.is_play_starting() && !ed.game.is_playing());
+        let (tx, rx) = std::sync::mpsc::channel();
+        ed.mcp.pending.push(Pending {
+            reply: ReplySink::Channel(tx),
+            act: 0,
+            op: Op::Play { want: true },
+            deadline: Instant::now() + Duration::from_secs(60),
+        });
+        let Step::Done(res) = ed.mcp_call(&ctx, "stop", &json!({})) else { panic!("expected an answer") };
+        assert!(!res.is_error && !res.summary().contains("Not playing"), "{res:?}");
+        assert!(!ed.game.is_play_starting(), "Play would run after stop had answered");
+        assert!(rx.try_recv().unwrap().is_error, "the play call waiting for it is answered");
+        assert!(ed.mcp.pending.is_empty());
+    }
+
+    /// A hidden window with "pause in the background" steps nothing, so the
+    /// close never finishes on its own.
+    #[test]
+    fn stop_ends_play_when_nothing_steps_the_session() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, crate::app::Harness::test_empty(), false);
+        let ed = &mut app.ed;
+        let sss = ed.game.doc.find_child(ed.game.doc.dom.root_ref(), "ServerScriptService").unwrap();
+        ed.game.doc.insert(
+            sss,
+            rbx_dom_weak::InstanceBuilder::new("Script").with_property("Source", "game:BindToClose(function() task.wait(1000) end)".to_string()),
+        );
+        ed.start_play(rustudio_engine::runtime::RunMode::Run);
+        assert!(ed.game.is_playing());
+        for _ in 0..30 {
+            ed.play_tick(&ctx, 1.0 / 60.0);
+        }
+        let Step::Wait(mut op, limit) = ed.mcp_call(&ctx, "stop", &json!({})) else { panic!("BindToClose holds the close") };
+        assert!(limit < Duration::from_secs(60), "clients give up on a call after a minute");
+        assert!(ed.mcp_poll(&mut op, &ctx).is_none());
+        let res = ed.mcp_timeout(&op);
+        assert!(!res.is_error, "{res:?}");
+        assert!(!ed.game.is_playing(), "Play is over");
+    }
 }
