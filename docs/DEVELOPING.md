@@ -18,7 +18,7 @@ Validation on a real desktop (not the offscreen runner):
 
 ```sh
 cargo check -p rustudio -j 4
-cargo test -p rustudio --lib viewport_fullscreen -j 4
+cargo test --profile quick -p rustudio --lib viewport_fullscreen -j 4
 # Replace the path with a local test place. Capture before, during and after.
 rustudio /path/to/place.rbxl --play --key F11@2 --key F11@6 \
   --shots 1,4,8 --screenshot fullscreen.png
@@ -197,6 +197,31 @@ plays it for 5 s and records the average and 1%-low frame times.
 
 Build the standalone player with `cargo build -p rustudio-player`.
 Use `cargo check --workspace --all-targets` and `cargo test --workspace` to check the full workspace.
+
+## Build profiles
+
+| For | Command |
+|---|---|
+| Focused tests while you work | `cargo test --profile quick -p CRATE --lib NAME` |
+| A binary to try out | `cargo build --profile agent` (`target/agent/rustudio`) |
+| Benchmarks and installs | `cargo build --release` |
+
+`quick` compiles the workspace's crates without optimisation or debug info.
+Tests run slower than in the default profile, and a backtrace names functions
+but not lines. The panic message itself still has the file and line. A few
+Play tests depend on real time and can fail in `quick`, mostly when the whole
+`rustudio-player` suite runs at once: run whole suites, and any test that only
+fails in `quick`, without `--profile quick`.
+
+Both `quick` and `agent` reuse what the last build compiled. That only works
+while `CARGO_INCREMENTAL=0` is not set, and while each line of work keeps its
+own target directory and build folder. Cargo goes by file times, so a new
+checkout, or a copy that brings its file times along, rebuilds every crate in
+the workspace and `vendor/`. Update a build folder by content instead:
+
+```sh
+rsync -rlp --checksum --delete --exclude=/target --exclude=/.git ./ HOST:BUILD_FOLDER/
+```
 
 ## Source paths
 
