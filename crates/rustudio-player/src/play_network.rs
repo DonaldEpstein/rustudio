@@ -2555,8 +2555,10 @@ impl Guest {
             if let Some((cam, hum)) = subject {
                 if self.camera_subject != Some(hum) {
                     // (the first character's Humanoid, then a new one for
-                    // Attach, Track, Follow and Custom only, as play.rs's
-                    // in-process client: REE loopback camera_respawn)
+                    // Attach, Track, Follow and Custom only, as in REE
+                    // loopback camera_respawn. Unlike the in-process client's
+                    // camera, also one that was parented before it was set,
+                    // which Studio's camera doesn't follow.)
                     let first = self.camera_subject.is_none();
                     let follows = rt.world_mut().is_some_and(|w| {
                         matches!(rustudio_render::scene::enum_u32(w.d().prop(cam, "CameraType")), Some(1 | 3 | 4 | 5))

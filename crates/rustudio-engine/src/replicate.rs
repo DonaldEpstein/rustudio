@@ -462,6 +462,10 @@ pub struct RepMap {
     stitch_client: HashMap<crate::stitch::StitchKey, (Ref, u64)>,
     stitch_client_deferred: Vec<(Ref, crate::stitch::StitchKey)>,
     stitch_server: HashMap<Ref, crate::stitch::StitchKey>,
+    /// The server's model whose Humanoid came into the Workspace while it was
+    /// this player's Character ("CharacterEntered"), until the client has it
+    /// there too and its camera follows (`follow_entered`).
+    entered_character: Option<Ref>,
 }
 
 /// One unit of replication work.
@@ -2206,6 +2210,8 @@ fn drain(
         }
     }
 
+    follow_entered(server, client, map);
+
     let elapsed = start.elapsed();
     map.frame_used += elapsed;
     let is_proxy = client.world_mut().is_some_and(|w| w.play_peer.is_some());
@@ -2228,6 +2234,28 @@ fn drain(
         }
     }
     created
+}
+
+/// Moves the client's camera to `RepMap::entered_character` once the client has
+/// it. That can be several frames later, for example in a model that is still
+/// streaming in. One that is no longer the Character is dropped.
+///
+/// Runs before each op, for the one before it. An op can run handlers
+/// (Immediate signals), and a subject that CharacterAdded sets has to stay.
+fn follow_entered(server: &Document, client: &Runtime, map: &mut RepMap) {
+    let (Some(s), Some(player)) = (map.entered_character, map.for_player) else { return };
+    if server.prop(player, "Character") != Some(Variant::Ref(s)) {
+        map.entered_character = None;
+        return;
+    }
+    // (the client's Character is still to come)
+    if map.queued_props.contains(&(player, RepKey::Prop(ustr("Character")))) {
+        return;
+    }
+    let Some(&c) = map.s2c.get(&s) else { return };
+    if crate::runtime::domains::world::camera::character_entered(&client.lua, c).unwrap_or(true) {
+        map.entered_character = None;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2331,6 +2359,7 @@ fn drain_live_lane(
             rustudio_core::bench::add("rep_moved_parts", 0.0, u64::from(map.frame_items - before));
             continue;
         }
+        follow_entered(server, client, map);
         let p = map.queue.pop_front().unwrap();
         map.frame_items += 1;
         let _sc = rustudio_core::bench::scope(match &p.kind {
@@ -2429,6 +2458,7 @@ fn drain_stream_lane(
         if budgeted && !created.is_empty() && created.len() >= 24 {
             break;
         }
+        follow_entered(server, client, map);
         let p = map.lane_mut(lane).pop_front().unwrap();
         match p.kind {
             PendingKind::StreamArrive(r) => {
@@ -3246,6 +3276,12 @@ fn apply_op(
                 if w.play_peer.is_some() && replicated_for_opts(server, r, map.for_player, !map.joined) {
                     w.record(RepOp::Particles(c, call));
                 }
+            }
+        }
+        RepOp::Event(model, "CharacterEntered") => {
+            // (not another player's, or one that a script has replaced since)
+            if map.for_player.is_some_and(|p| server.prop(p, "Character") == Some(Variant::Ref(model))) {
+                map.entered_character = Some(model);
             }
         }
         RepOp::Event(r, name) => {
@@ -4900,6 +4936,117 @@ mod tests {
         }
         assert!(saw_app, "AppUI never arrived");
         assert!(saw_char, "Player.Character never arrived");
+    }
+
+    /// The camera is on a character a script sets by the time a client script
+    /// can see it, also when its arrival used up the frame's budget, or it
+    /// came in a folder that takes several frames.
+    #[test]
+    fn camera_follows_a_character_in_the_frame_it_arrives() {
+        camera_follows_on_arrival("m.Parent = workspace");
+        camera_follows_on_arrival(
+            "local f = Instance.new('Folder') m.Parent = f
+            for i = 1, 600 do Instance.new('Folder').Parent = f end
+            f.Parent = workspace",
+        );
+    }
+
+    /// A subject that a CharacterAdded handler sets stays, also when a later
+    /// change in the same batch runs the handler (Immediate signals).
+    #[test]
+    fn camera_keeps_the_subject_a_character_added_handler_sets() {
+        let (s, c, mut map) = pair_with_player();
+        s.lua.load("Instance.new('Part', workspace).Name = 'Doomed'").exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        c.world_mut().unwrap().signal_mode = crate::runtime::signal_timing::SignalMode::Immediate;
+        c.lua
+            .load(
+                "workspace.Doomed.AncestryChanged:Connect(function() end)
+                game:GetService('Players').LocalPlayer.CharacterAdded:Connect(function(m)
+                    _G.seen = workspace.CurrentCamera.CameraSubject == m.Humanoid
+                    workspace.CurrentCamera.CameraSubject = workspace.Pointer
+                end)",
+            )
+            .exec()
+            .unwrap();
+        s.lua
+            .load(
+                "local m = Instance.new('Model') Instance.new('Humanoid').Parent = m
+                game:GetService('Players').P1.Character = m
+                m.Parent = workspace
+                workspace.Doomed:Destroy()",
+            )
+            .exec()
+            .unwrap();
+        sync(&s, &c, &mut map, false);
+        let (seen, subject): (Option<bool>, String) =
+            c.lua.load("return _G.seen, tostring(workspace.CurrentCamera.CameraSubject)").eval().unwrap();
+        assert_eq!((seen, subject.as_str()), (Some(true), "Pointer"));
+    }
+
+    /// `pair`, with a Part "Pointer" and the client's own Player "P1".
+    fn pair_with_player() -> (Runtime, Runtime, RepMap) {
+        let (s, c, mut map) = pair();
+        s.lua.load("Instance.new('Part', workspace).Name = 'Pointer'").exec().unwrap();
+        let player = {
+            let mut w = s.world_mut().unwrap();
+            let d = w.dm();
+            let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+            let p = d.dom.insert(players, InstanceBuilder::new("Player").with_name("P1"));
+            w.record(RepOp::Parent(p));
+            p
+        };
+        map.for_player = Some(player);
+        sync(&s, &c, &mut map, false);
+        {
+            let mut w = c.world_mut().unwrap();
+            let d = w.dm();
+            let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+            d.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(map.s2c[&player]));
+        }
+        (s, c, map)
+    }
+
+    fn camera_follows_on_arrival(parenting: &str) {
+        let (s, c, mut map) = pair_with_player();
+        c.lua
+            .load("local cam = workspace.CurrentCamera cam.CameraSubject = workspace.Pointer cam.CameraType = Enum.CameraType.Custom")
+            .exec()
+            .unwrap();
+        s.lua
+            .load(format!(
+                "local m = Instance.new('Model')
+                for i = 1, 40 do Instance.new('Part').Parent = m end
+                Instance.new('Humanoid').Parent = m
+                game:GetService('Players').P1.Character = m
+                {parenting}",
+            ))
+            .exec()
+            .unwrap();
+        let mut first = Some(ops(&s));
+        for _ in 0..100 {
+            {
+                let w = s.world_mut().unwrap();
+                map.begin_frame(1.0 / 60.0);
+                map.frame_budget = Some(Duration::ZERO);
+                apply_budgeted(w.d(), &c, &mut map, first.take().unwrap_or_default());
+            }
+            c.dispatch();
+            let arrived: bool = c
+                .lua
+                .load(
+                    "local m = game:GetService('Players').LocalPlayer.Character
+                    local subject = workspace.CurrentCamera.CameraSubject
+                    assert(not m or subject == m.Humanoid, 'the camera is still on ' .. tostring(subject))
+                    return m ~= nil",
+                )
+                .eval()
+                .unwrap();
+            if arrived {
+                return;
+            }
+        }
+        panic!("the character never arrived");
     }
 
     #[test]

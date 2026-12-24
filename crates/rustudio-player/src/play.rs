@@ -4894,7 +4894,8 @@ impl Game {
                 }
                 // A joining client's camera is Fixed, whatever the edit
                 // camera was saved as, until its first character makes it
-                // Custom (REE loopback camera_spawn "start: Fixed nil").
+                // Custom (REE loopback camera_spawn "start: Fixed nil"),
+                // unless a script gives it a subject before that.
                 if let Some(Variant::Ref(cam)) = cdoc.prop(ws, "CurrentCamera") {
                     if let Some(i) = cdoc.dom.get_by_ref_mut(cam) {
                         i.properties.insert(
@@ -6623,6 +6624,8 @@ impl Game {
         // Publish the rig and Character ref before spawn callbacks can add children
         // to the rig. Such children follow the rig into the client replica.
         self.record(RepOp::Parent(m));
+        // (for the client's camera, world_camera.rs `follow`)
+        self.record(RepOp::Event(m, "CharacterEntered"));
         self.record(RepOp::Prop(player, "Character".into()));
         let server_scripts = self.server_scripts(Some(m));
         let spawned = self.doc.dom.descendants_of(m).map(|i| i.referent()).collect();
@@ -6679,51 +6682,7 @@ impl Game {
                     Some(client_scripts(cd, &under))
                 })
                 .unwrap_or_default();
-            // The client's camera follows the new character's Humanoid.
-            let chum = self
-                .play
-                .as_ref()
-                .and_then(|s| s.map.s2c.get(&humanoid).copied());
-            let ccam = self
-                .play
-                .as_ref()
-                .and_then(|s| s.other_doc.as_ref())
-                .and_then(
-                    |cd| match cd.workspace().and_then(|ws| cd.prop(ws, "CurrentCamera")) {
-                        Some(Variant::Ref(c)) if cd.exists(c) => Some(c),
-                        _ => None,
-                    },
-                );
             self.with_side(Side::Client, |rt, _, _| {
-                if let (Some(cam), Some(h)) = (ccam, chum) {
-                    // The new Humanoid becomes the subject at the first load
-                    // and, later, for the camera types that follow one
-                    // (Attach, Track, Follow, Custom); Fixed, Watch, Orbital
-                    // and Scriptable keep theirs (REE loopback camera_respawn
-                    // "Fixed with humanoid: Fixed an old Humanoid").
-                    let follows = rt.world_mut().is_some_and(|w| {
-                        matches!(rustudio_render::scene::enum_u32(w.d().prop(cam, "CameraType")), Some(1 | 3 | 4 | 5))
-                    });
-                    if first || follows {
-                        rt.set(cam, "CameraSubject", rt.inst(h));
-                    }
-                    if first {
-                        // In Studio Play, the client's first character load (when
-                        // CameraSubject was nil, e.g. CharacterAutoLoads = false)
-                        // resets CurrentCamera.CameraType back to Custom so the
-                        // default camera controller follows the new character even
-                        // if a pre-spawn loading script set Scriptable, after the
-                        // subject (REE loopback camera_spawn "+0 CameraSubject
-                        // Humanoid in Player", "+0 CameraType Custom").
-                        rt.apply_prop(
-                            cam,
-                            "CameraType",
-                            Variant::Enum(rbx_dom_weak::types::Enum::from_u32(
-                                mech::CAMERA_TYPE_CUSTOM,
-                            )),
-                        );
-                    }
-                }
                 player_signal(rt, cp, PlayerSignal::CharacterAdded, cm);
                 rt.dispatch();
             });
@@ -15976,6 +15935,198 @@ mod respawn_gui_tests {
                 assert(cam.CameraType == Enum.CameraType.Scriptable, 'respawn should preserve Scriptable, got ' .. tostring(cam.CameraType))"#,
             ),
             None
+        );
+    }
+
+    /// The client's camera moves to a character whose Humanoid comes into the
+    /// Workspace after it became the Character, and to any new character while
+    /// it has no subject. One that was parented first leaves it on the old one
+    /// (world_camera.rs `follow`). [measured in Studio Play 2026-12-24]
+    #[test]
+    fn camera_follows_the_characters_studio_follows() {
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game| {
+            for _ in 0..10 {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        // `on_join` is what a server script does with a new player `p`.
+        let start = |on_join: &str, streaming: bool| {
+            let mut game = Game::new(None);
+            let root = game.doc.dom.root_ref();
+            let players = game.doc.find_child(root, "Players").unwrap();
+            game.doc.set_prop_live(players, rbx_dom_weak::ustr("CharacterAutoLoads"), Variant::Bool(false));
+            let ws = game.doc.workspace().unwrap();
+            game.doc.set_prop_live(ws, rbx_dom_weak::ustr("StreamingEnabled"), Variant::Bool(streaming));
+            // (so a character that was replaced stays, `PlayerCharacterDestroyBehavior` Disabled)
+            game.doc.set_prop_live(
+                ws,
+                rbx_dom_weak::ustr("PlayerCharacterDestroyBehavior"),
+                Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)),
+            );
+            game.doc.dom.insert(ws, InstanceBuilder::new("Part").with_name("Pointer").with_property("Anchored", true));
+            // A place that isn't on the client while streaming is on.
+            let arena = InstanceBuilder::new("Model")
+                .with_name("Arena")
+                .with_property("ModelStreamingMode", rbx_dom_weak::types::Enum::from_u32(1));
+            let arena = game.doc.dom.insert(ws, arena);
+            let far = rbx_dom_weak::types::Vector3::new(9000.0, 0.0, 0.0);
+            let far = rbx_dom_weak::types::CFrame::new(far, rbx_dom_weak::types::Matrix3::identity());
+            game.doc.dom.insert(arena, InstanceBuilder::new("Part").with_property("Anchored", true).with_property("CFrame", far));
+            let sss = game.doc.find_child(root, "ServerScriptService").unwrap();
+            let source = format!(
+                r#"
+                local made = 0
+                function _G.model()
+                    made += 1
+                    local m = Instance.new("Model")
+                    m.Name = "Model" .. made
+                    local root = Instance.new("Part")
+                    root.Name = "HumanoidRootPart"
+                    root.Anchored = true
+                    root.Parent = m
+                    m.PrimaryPart = root
+                    Instance.new("Humanoid").Parent = m
+                    return m
+                end
+                game:GetService("Players").PlayerAdded:Connect(function(p)
+                    {on_join}
+                end)
+                "#
+            );
+            game.doc.dom.insert(sss, InstanceBuilder::new("Script").with_property("Source", source));
+            game.start_play_joined();
+            assert!(game.is_playing());
+            game
+        };
+        // The camera's type, and whose Humanoid its subject is.
+        let expect = |game: &mut Game, want: &str, step: &str| {
+            let name = r#"local c = game:GetService("Players"):GetPlayers()[1].Character
+                workspace:SetAttribute("Character", c and c.Name)"#;
+            assert_eq!(game.run_luau(Side::Server, name), None);
+            tick(game);
+            let code = format!(
+                r#"local cam, c = workspace.CurrentCamera, game:GetService("Players").LocalPlayer.Character
+                local server = workspace:GetAttribute("Character")
+                if server and (not c or c.Name ~= server) then error("the client's Character is " .. tostring(c) .. ", not " .. server, 0) end
+                local s = cam.CameraSubject
+                local whose = if s and s:IsA("Humanoid") then (if s.Parent == c then "new" else "old") else tostring(s)
+                local got = cam.CameraType.Name .. " " .. whose
+                if got ~= "{want}" then error(got, 0) end"#
+            );
+            assert_eq!(game.run_luau(Side::Client, &code), None, "expected {want} after {step}");
+        };
+        // (what a LocalScript does, then the server, and the camera after that)
+        let run = |game: &mut Game, steps: &[(&str, &str, &str)]| {
+            for (i, (local, server, want)) in steps.iter().enumerate() {
+                let local = format!(
+                    r#"local cam, pointer = workspace.CurrentCamera, workspace:WaitForChild("Pointer")
+                    local lp = game:GetService("Players").LocalPlayer
+                    local char = lp.Character
+                    local own = char and char:FindFirstChildOfClass("Humanoid")
+                    local function no_subject(type)
+                        local c = Instance.new("Camera")
+                        c.CameraType = type
+                        c.Parent = workspace
+                        workspace.CurrentCamera = c
+                    end
+                    {local}"#
+                );
+                assert_eq!(game.run_luau(Side::Client, &local), None, "step {i}");
+                tick(game);
+                let code = format!(r#"local p = game:GetService("Players"):GetPlayers()[1] {server}"#);
+                assert_eq!(game.run_luau(Side::Server, &code), None, "step {i}");
+                tick(game);
+                expect(game, want, &format!("step {i}: {local} / {server}"));
+            }
+        };
+        const SET: &str = "local m = _G.model() m.Parent = workspace p.Character = m";
+        const SET_THEN_PARENT: &str = "local m = _G.model() p.Character = m m.Parent = workspace";
+        const LOAD: &str = "p:LoadCharacter()";
+        // A script that replaces a loaded character from CharacterAdded.
+        const SWAP: &str = "p.CharacterAdded:Connect(function(loaded)
+            if not _G.swap then return end
+            _G.swap = false
+            local m = _G.model() m.Parent = workspace p.Character = m
+            _G.loaded = loaded loaded.Parent = game.ReplicatedStorage
+        end)";
+        const STORE: &str = "p.Character.Parent = game.ReplicatedStorage";
+        const BACK: &str = "p.Character.Parent = workspace";
+        const NEW_HUMANOID: &str = "p.Character.Humanoid:Destroy() Instance.new('Humanoid').Parent = p.Character";
+
+        for streaming in [false, true] {
+            let mut game = start(SWAP, streaming);
+            expect(&mut game, "Fixed nil", "the join");
+            run(
+                &mut game,
+                &[
+                    ("cam.CameraType = Enum.CameraType.Scriptable", SET, "Custom new"),
+                    ("", SET, "Custom old"),
+                    ("", SET_THEN_PARENT, "Custom new"),
+                    ("", "local m = _G.model() m.Parent = workspace task.wait(0.05) p.Character = m", "Custom old"),
+                    ("cam.CameraSubject = own", "local m = _G.model() p.Character = nil m.Parent = workspace p.Character = m", "Custom old"),
+                    ("cam.CameraSubject = own", "local m = _G.model() p.Character:Destroy() m.Parent = workspace p.Character = m", "Custom old"),
+                    ("cam.CameraSubject = pointer", LOAD, "Custom new"),
+                    ("", "_G.swap = true p:LoadCharacter()", "Custom old"),
+                    ("", "_G.loaded.Parent = workspace p.Character = _G.loaded", "Custom old"),
+                    // (a model the client already has)
+                    ("cam.CameraSubject = own", "_G.known = _G.model() _G.known.Parent = game.ReplicatedStorage", "Custom new"),
+                    ("", "p.Character = nil _G.known.Parent = workspace p.Character = _G.known", "Custom old"),
+                    ("", "local m = _G.model() m.Parent = game.ReplicatedStorage p.Character = m", "Custom old"),
+                    ("", BACK, "Custom new"),
+                    (
+                        &format!("assert(not {streaming} or not workspace:FindFirstChild('Arena'), 'Arena is here')"),
+                        "local m = _G.model() p.Character = m m.Parent = workspace.Arena",
+                        "Custom new",
+                    ),
+                    // (a camera with no subject, and the character moves)
+                    ("no_subject('Scriptable')", "p.Character.Parent = Instance.new('Folder', workspace)", "Scriptable nil"),
+                    ("", STORE, "Scriptable nil"),
+                    ("", BACK, "Scriptable nil"),
+                    ("", NEW_HUMANOID, "Scriptable nil"),
+                    ("", SET, "Custom new"),
+                    ("no_subject('Custom')", STORE, "Custom nil"),
+                    ("", BACK, "Custom new"),
+                    ("no_subject('Custom')", NEW_HUMANOID, "Custom new"),
+                    // (the other camera types)
+                    ("cam.CameraType = Enum.CameraType.Attach", LOAD, "Attach new"),
+                    ("cam.CameraType = Enum.CameraType.Track", SET_THEN_PARENT, "Track new"),
+                    ("cam.CameraType = Enum.CameraType.Follow", LOAD, "Follow new"),
+                    ("cam.CameraType = Enum.CameraType.Fixed", SET_THEN_PARENT, "Fixed old"),
+                    ("cam.CameraType = Enum.CameraType.Orbital cam.CameraSubject = own", LOAD, "Orbital old"),
+                    ("cam.CameraType = Enum.CameraType.Watch cam.CameraSubject = pointer", SET_THEN_PARENT, "Watch Pointer"),
+                    ("cam.CameraType = Enum.CameraType.Scriptable", LOAD, "Scriptable Pointer"),
+                    // (a Humanoid that comes later, and a second one)
+                    ("cam.CameraType = Enum.CameraType.Custom", "local m = _G.model() m.Humanoid:Destroy() p.Character = m m.Parent = workspace", "Custom Pointer"),
+                    ("no_subject('Scriptable')", "Instance.new('Humanoid').Parent = p.Character", "Custom new"),
+                    ("cam.CameraSubject = pointer", "local h = Instance.new('Humanoid') h.Name = 'Second' h.Parent = p.Character", "Custom Pointer"),
+                    // (a LocalScript's own moves)
+                    ("char.Parent = nil char.Parent = workspace", "", "Custom new"),
+                    ("local m = char:Clone() m.Parent = workspace lp.Character = m", "", "Custom old"),
+                    ("local m = char:Clone() lp.Character = m m.Parent = workspace", "", "Custom new"),
+                ],
+            );
+        }
+
+        // The first character, set as the player joins or after a script has
+        // given the camera a subject.
+        let mut game = start(SET, false);
+        tick(&mut game);
+        expect(&mut game, "Custom new", "PlayerAdded");
+        for server in [SET, LOAD] {
+            let mut game = start("", false);
+            run(&mut game, &[("cam.CameraType = Enum.CameraType.Scriptable cam.CameraSubject = pointer", server, "Scriptable Pointer")]);
+        }
+        // Set by a LocalScript, and outside the Workspace without a Humanoid.
+        let mut game = start("", false);
+        run(&mut game, &[("local m = Instance.new('Model') Instance.new('Humanoid').Parent = m m.Parent = workspace lp.Character = m", "", "Custom new")]);
+        let mut game = start("", false);
+        run(
+            &mut game,
+            &[
+                ("", "local m = _G.model() m.Humanoid:Destroy() m.Parent = game.ReplicatedStorage p.Character = m", "Fixed nil"),
+                ("", "Instance.new('Humanoid').Parent = p.Character", "Custom new"),
+            ],
         );
     }
 
