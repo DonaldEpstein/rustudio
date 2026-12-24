@@ -4187,7 +4187,7 @@ fn stored_color_for(class: &str, prop: &str, c: Color3, uint8: bool) -> Variant 
     if class == "Folder" && prop == "IconTint" {
         let [r, g, b] = doc::folder_icon_rgb(c).map(|v| v as f32 / 255.);
         Variant::Color3(Color3::new(r, g, b))
-    } else if class == "SurfaceAppearance" && prop == "Color" {
+    } else if class == "SurfaceAppearance" && matches!(prop, "Color" | "EmissiveTint") {
         let clamp = |v: f32| if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
         Variant::Color3(Color3::new(clamp(c.r), clamp(c.g), clamp(c.b)))
     } else if uint8 {
@@ -24459,6 +24459,133 @@ mod legacy_tests {
             assert!(out.iter().any(|(_, t)| t.starts_with(line)), "{line}: {out:?}");
         }
         assert!(out.iter().any(|(_, t)| t.starts_with("rbx false")), "{out:?}");
+    }
+
+    #[test]
+    fn surface_appearance_properties_roundtrip_and_security() {
+        // 1. Game script (identity 2): R/W for public properties, security gates
+        //    for PluginSecurity (*Map / *Content writes) and TexturePack*.
+        let out = run(r#"
+            local sa = Instance.new("SurfaceAppearance")
+            assert(sa.ResampleMode == Enum.ResamplerMode.Default, "default ResampleMode")
+            sa.ResampleMode = Enum.ResamplerMode.Pixelated
+            assert(sa.ResampleMode == Enum.ResamplerMode.Pixelated, "set ResampleMode")
+
+            assert(sa.AlphaMode == Enum.AlphaMode.Overlay, "default AlphaMode")
+            for _, mode in { Enum.AlphaMode.Transparency, Enum.AlphaMode.TintMask, Enum.AlphaMode.Opaque, Enum.AlphaMode.Overlay } do
+                sa.AlphaMode = mode
+                assert(sa.AlphaMode == mode, "AlphaMode " .. tostring(mode))
+            end
+
+            sa.Color = Color3.new(2, -1, 0.25)
+            assert(sa.Color.R == 1 and sa.Color.G == 0 and math.abs(sa.Color.B - 0.25) < 1e-5, "Color clamp")
+            sa.Color = Color3.new(0/0, 0.5, 1)
+            assert(sa.Color.R == 0, "Color NaN clamp")
+
+            sa.EmissiveStrength = -3
+            assert(sa.EmissiveStrength == 0, "EmissiveStrength negative clamp")
+            sa.EmissiveStrength = 0/0
+            assert(sa.EmissiveStrength == 0, "EmissiveStrength NaN clamp")
+            sa.EmissiveStrength = 4.5
+            assert(math.abs(sa.EmissiveStrength - 4.5) < 1e-5, "EmissiveStrength set")
+
+            sa.EmissiveTint = Color3.new(3, -2, 0.5)
+            assert(sa.EmissiveTint.R == 1 and sa.EmissiveTint.G == 0 and math.abs(sa.EmissiveTint.B - 0.5) < 1e-5, "EmissiveTint clamp")
+            sa.EmissiveTint = Color3.new(0/0, 0.25, 0.75)
+            assert(sa.EmissiveTint.R == 0, "EmissiveTint NaN clamp")
+
+            -- Legacy ContentId maps: read & write need PluginSecurity.
+            for _, prop in { "ColorMap", "NormalMap", "MetalnessMap", "RoughnessMap" } do
+                local ok_r = pcall(function() return sa[prop] end)
+                local ok_w = pcall(function() sa[prop] = "rbxassetid://123" end)
+                assert(not ok_r, prop .. " read should require PluginSecurity")
+                assert(not ok_w, prop .. " write should require PluginSecurity")
+            end
+            -- *Content maps: script-readable, write needs PluginSecurity.
+            for _, prop in { "ColorMapContent", "NormalMapContent", "MetalnessMapContent", "RoughnessMapContent", "EmissiveMaskContent" } do
+                local ok_r, v = pcall(function() return sa[prop] end)
+                assert(ok_r and typeof(v) == "Content", prop .. " should be script-readable Content")
+                local ok_w = pcall(function() sa[prop] = Content.fromUri("rbxassetid://123") end)
+                assert(not ok_w, prop .. " write should require PluginSecurity")
+            end
+            -- TexturePack / TexturePackContent: not accessible to game scripts.
+            for _, prop in { "TexturePack", "TexturePackContent" } do
+                local ok_r = pcall(function() return sa[prop] end)
+                local ok_w = pcall(function() sa[prop] = "rbxassetid://123" end)
+                assert(not ok_r and not ok_w, prop .. " should be denied to scripts")
+            end
+            print("sa_game_ok")
+        "#);
+        assert!(out.iter().any(|(_, t)| t.starts_with("sa_game_ok")), "game script check failed: {out:?}");
+
+        // 2. Plugin identity (5): *Map and *MapContent are one value, and writing
+        //    an EditableImage Content clears legacy ContentId so it isn't shadowed.
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let part = doc.insert(ws, InstanceBuilder::new("MeshPart").with_name("SAHost"));
+        let _sa = doc.insert(part, InstanceBuilder::new("SurfaceAppearance").with_name("SA"));
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(doc, RunMode::Edit);
+        w.side = Side::Server;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        security::set_current(&rt.lua, security::PLUGIN_IDENT);
+        let res = rt.lua.load(r#"
+            local sa = workspace.SAHost.SA
+            sa.ColorMap = "rbxassetid://1111"
+            assert(sa.ColorMap == "rbxassetid://1111")
+            assert(sa.ColorMapContent.Uri == "rbxassetid://1111")
+            sa.NormalMapContent = Content.fromUri("rbxassetid://2222")
+            assert(sa.NormalMap == "rbxassetid://2222")
+            assert(sa.NormalMapContent.Uri == "rbxassetid://2222")
+
+            local img = game:GetService("AssetService"):CreateEditableImage({ Size = Vector2.new(2, 2) })
+            sa.ColorMapContent = Content.fromObject(img)
+            assert(sa.ColorMapContent.Object == img)
+            assert(sa.ColorMap == "", "object Content should clear legacy ColorMap, got " .. tostring(sa.ColorMap))
+            img:DrawRectangle(Vector2.new(0, 0), Vector2.new(2, 2), Color3.new(1, 0, 0), 0, Enum.ImageCombineType.Overwrite)
+
+            -- TexturePack still denied to plugins (RobloxScriptSecurity / RobloxSecurity).
+            local ok_tp_r = pcall(function() return sa.TexturePack end)
+            local ok_tp_w = pcall(function() sa.TexturePack = "rbxassetid://999" end)
+            assert(not ok_tp_r and not ok_tp_w, "TexturePack must stay engine-only")
+            return true
+        "#).eval::<bool>();
+        assert_eq!(res.unwrap(), true);
+
+        // 3. Load / save XML round-trip (including ResampleMode, Emissive*, TexturePack).
+        let mut save_doc = Document::new_place();
+        let ws2 = save_doc.default_parent();
+        let host2 = save_doc.insert(ws2, InstanceBuilder::new("MeshPart").with_name("PackHost"));
+        save_doc.insert(
+            host2,
+            InstanceBuilder::new("SurfaceAppearance")
+                .with_name("SavedSA")
+                .with_property("ResampleMode", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)))
+                .with_property("AlphaMode", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(3)))
+                .with_property("Color", Variant::Color3(Color3::new(0.2, 0.4, 0.6)))
+                .with_property("EmissiveStrength", Variant::Float32(3.5))
+                .with_property("EmissiveTint", Variant::Color3(Color3::new(0.8, 0.5, 0.1)))
+                .with_property("EmissiveMaskContent", Variant::Content(rbx_dom_weak::types::Content::from_uri("rbxassetid://5555")))
+                .with_property("TexturePack", Variant::ContentId(ContentId::from("rbxassetid://7777"))),
+        );
+        let mut xml = Vec::new();
+        rbx_xml::to_writer_default(&mut xml, &save_doc.dom, save_doc.dom.root().children()).unwrap();
+        let loaded = Document::from_place_bytes(&xml, "sa".into()).unwrap();
+        let ws_l = loaded.find_child(loaded.dom.root_ref(), "Workspace").unwrap();
+        let host_l = loaded.find_child(ws_l, "MeshPart").unwrap();
+        let sa_l = loaded.find_child(host_l, "SurfaceAppearance").unwrap();
+        assert_eq!(rustudio_render::scene::enum_u32(loaded.prop(sa_l, "ResampleMode")), Some(1));
+        assert_eq!(rustudio_render::scene::enum_u32(loaded.prop(sa_l, "AlphaMode")), Some(3));
+        assert_eq!(rustudio_core::doc::f32_of(loaded.prop(sa_l, "EmissiveStrength")), Some(3.5));
+        assert_eq!(
+            rustudio_core::doc::content_string(loaded.prop(sa_l, "EmissiveMaskContent")).as_deref(),
+            Some("rbxassetid://5555"),
+        );
+        assert_eq!(
+            rustudio_core::doc::content_string(loaded.prop(sa_l, "TexturePack")).as_deref(),
+            Some("rbxassetid://7777"),
+        );
     }
 
     #[test]

@@ -6928,12 +6928,19 @@ fn property_aliases(
             }
         }
     }
-    // Content -> Legacy ContentId twin (skip object-backed EditableImage/EditableMesh Content).
+    // Content -> Legacy ContentId twin. SurfaceAppearance clears its legacy
+    // ContentId when assigned an object-backed Content (EditableImage) so the
+    // legacy property reads back empty; other classes leave the legacy slot
+    // untouched so legacy-only readers keep resolving EditableMesh/EditableImage
+    // via doc.prop's twin fallback.
     if name.ends_with("Content")
         && class_has_prop_type(class, name, rbx_dom_weak::types::VariantType::Content)
     {
         let uri = match value {
-            Variant::Content(c) if c.as_object().is_none() => Some(c.as_uri().unwrap_or("").to_string()),
+            Variant::Content(c) if c.as_object().is_some() => {
+                (class == "SurfaceAppearance").then(String::new)
+            }
+            Variant::Content(c) => Some(c.as_uri().unwrap_or("").to_string()),
             Variant::String(s) => Some(s.clone()),
             _ => None,
         };
