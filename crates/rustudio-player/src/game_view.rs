@@ -4759,6 +4759,13 @@ impl Game {
         }
     }
 
+    /// True when widget ViewportFrame scene entries or GPU targets are live
+    /// and need cleanup if all previews disappear while the place tab is hidden.
+    pub fn has_widget_vf_state(&self) -> bool {
+        self.vf_scene.has_viewport_frames()
+            || self.renderer.as_ref().is_some_and(|r| r.has_vf_targets())
+    }
+
     /// Draw only the visible plugin previews when there is no world pass.
     /// Keep the world's draw cache, terrain and GUI out of this update.
     pub fn render_widget_viewport_frames(&mut self, requests: &std::collections::HashMap<Ref, Request>) {
@@ -4771,6 +4778,7 @@ impl Game {
         rustudio_render::render_thread::wait();
         self.sync_viewport_frame_draws(&[]);
         if let (Some(r), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
+            r.reset_material_uploads();
             r.render_viewport_frames(rs, requests);
         }
     }

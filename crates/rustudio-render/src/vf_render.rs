@@ -55,6 +55,9 @@ pub struct Layers {
     items: HashMap<Ref, rustc_hash::FxHashMap<Ref, Vec<Prep>>>,
     gen: HashMap<Ref, u64>,
     targets: HashMap<Ref, Target>,
+    /// Replaced texture IDs kept alive through the current frame's paint pass
+    /// and freed on the next `render_viewport_frames` call.
+    retired_ids: Vec<egui::TextureId>,
     blit: Option<Blit>,
     fallback_glass: Option<wgpu::BindGroup>,
     /// The world's globals from the last frame (material params, exposure).
@@ -376,6 +379,17 @@ impl Renderer {
         Some(png)
     }
 
+    /// True when any offscreen ViewportFrame target or deferred free is live.
+    pub fn has_vf_targets(&self) -> bool {
+        !self.vf.targets.is_empty() || !self.vf.retired_ids.is_empty()
+    }
+
+    /// Resets the per-frame material upload throttle for preview-only frames
+    /// that have no main world render pass.
+    pub fn reset_material_uploads(&mut self) {
+        self.material_uploads = 0;
+    }
+
     /// Draws the ViewportFrames in `reqs` whose parts, camera, size or
     /// lighting changed since their last draw; frees the targets of frames
     /// not asked for in 30 s. After the frame's `render` (skinned vertices
@@ -383,6 +397,10 @@ impl Renderer {
     pub fn render_viewport_frames(&mut self, rs: &egui_wgpu::RenderState, reqs: &HashMap<Ref, Request>) {
         self.pool.flush();
         self.vf.drawn = 0;
+        for id in self.vf.retired_ids.drain(..) {
+            rs.renderer.write().free_texture(&id);
+            crate::world_gui::unregister_native(id);
+        }
         let now = Instant::now();
         let mut gone = Vec::new();
         self.vf.targets.retain(|r, t| {
@@ -413,8 +431,6 @@ impl Renderer {
                 Self::glass_group(device, &self.glass_layout, self.tight, &self.black_view, &self.black_view)
             }).clone(),
         };
-        // A preview-only frame has no world render to reset the upload budget.
-        self.material_uploads = 0;
         if self.vf.blit.is_none() {
             let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("viewport frame blit"),
@@ -466,8 +482,9 @@ impl Renderer {
             let size = [req.size[0].clamp(1, 4096), req.size[1].clamp(1, 4096)];
             if self.vf.targets.get(&vf).is_none_or(|t| t.size != size) {
                 if let Some(old) = self.vf.targets.remove(&vf) {
-                    rs.renderer.write().free_texture(&old.id);
-                    crate::world_gui::unregister_native(old.id);
+                    // Defer freeing until the next pass so any mesh already
+                    // emitted earlier in this frame still resolves `old.id`.
+                    self.vf.retired_ids.push(old.id);
                 }
                 let t = self.vf_target(rs, size);
                 self.vf.targets.insert(vf, t);

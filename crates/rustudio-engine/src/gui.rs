@@ -5935,16 +5935,19 @@ impl Gui {
     }
 
     /// The textures the renderer drew the ViewportFrames into.
-    pub fn set_vf_textures(&mut self, tex: impl Fn(Ref) -> Option<(egui::TextureId, [u32; 2])>) {
-        self.vf_tex.clear();
+    pub fn set_vf_textures(&mut self, tex: impl Fn(Ref) -> Option<(egui::TextureId, [u32; 2])>) -> bool {
+        let mut next = HashMap::with_capacity(self.vf_live.len());
         for &r in &self.vf_live {
             if let Some(t) = tex(r) {
-                self.vf_tex.insert(r, t);
+                next.insert(r, t);
             }
         }
+        let changed = next != self.vf_tex;
+        self.vf_tex = next;
         let live = &self.vf_live;
         self.vf_size.retain(|r, _| live.contains(r));
         self.vf_walked.retain(|r, _| live.contains(r));
+        changed
     }
 }
 
