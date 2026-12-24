@@ -7631,9 +7631,12 @@ fn place_3d(
     };
     // Matches Studio: despite their names, StudsOffsetWorldSpace and
     // ExtentsOffsetWorldSpace go along the adornee's own axes, the latter in
-    // half sizes along them (measured on parts turned 180° about X and Y, 90°
-    // and 45° about Z). Attachments (no size, so no extents) and Models (their
-    // GetBoundingBox frame and size) are an estimate: the same rule, unmeasured.
+    // half sizes along them. Measured on parts turned 180° about X and Y, 90°
+    // and 45° about Z; on Attachments, whose world rotation applies and which
+    // have no extents; and on Models, which go by the box along their pivot's
+    // axes, as GetBoundingBox gives it. Two Models are an estimate: one whose
+    // PrimaryPart has a PivotOffset, and one of turned parts with neither a
+    // PrimaryPart nor a WorldPivot set.
     let anchor = frame.apply(local_off + ext_local * half);
     let extents_off = if ext_cam != Vec3::ZERO {
         let obb_half_along = |rot: Mat3, h: Vec3, axis: Vec3| -> f32 {
@@ -10364,8 +10367,8 @@ mod image_waiter_tests {
         assert!(canvas_clamped[0] > canvas_unclamped[0] * 1.8, "clamped={canvas_clamped:?} unclamped={canvas_unclamped:?}");
     }
 
-    /// Where Studio draws the tag from the part's centre, for a 2 x 3 x 1 part
-    /// (measured); a Model around it is held to the same rule (an estimate).
+    /// Where Studio draws the tag, measured on a 2 x 3 x 1 part, on
+    /// Attachments and on Models.
     #[test]
     fn billboard_world_space_offsets_follow_the_adornee_axes() {
         use rbx_dom_weak::{InstanceBuilder, types::{UDim, UDim2, Variant, Vector3}};
@@ -10377,6 +10380,18 @@ mod image_waiter_tests {
         cam.pitch = 0.0;
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
         let vp = cam.view_proj(rect);
+        let tag_on = |d: &mut Document, host: Ref, offset: Option<(&str, Vector3)>| -> Vec3 {
+            let mut tag = InstanceBuilder::new("BillboardGui")
+                .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(1.6, 0), UDim::new(0.8, 0))));
+            if let Some((prop, value)) = offset {
+                tag = tag.with_property(prop, value);
+            }
+            let tag = d.insert(host, tag);
+            let (Target::Billboard(_, p), _, _) = place_3d(d, &cam, &vp, rect, tag, &mut HashMap::new()).unwrap() else {
+                panic!("expected Billboard");
+            };
+            p
+        };
         // (rotation, StudsOffsetWorldSpace (2, 3, 0), ExtentsOffsetWorldSpace (0, 1.5, 0))
         for (rot, studs, extents) in [
             (Mat3::from_rotation_x(PI), [2.0, -3.0], [0.0, -2.25]),
@@ -10400,20 +10415,73 @@ mod image_waiter_tests {
                 ("ExtentsOffsetWorldSpace", Vector3::new(0.0, 1.5, 0.0), extents),
             ] {
                 for host in [part, model] {
-                    let bb = d.insert(
-                        host,
-                        InstanceBuilder::new("BillboardGui")
-                            .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(1.6, 0), UDim::new(0.8, 0))))
-                            .with_property(prop, value),
-                    );
-                    let (Target::Billboard(_, p), _, _) =
-                        place_3d(&d, &cam, &vp, rect, bb, &mut HashMap::new()).unwrap()
-                    else {
-                        panic!("expected Billboard");
-                    };
+                    let p = tag_on(&mut d, host, Some((prop, value)));
                     let want = at + Vec3::new(want[0], want[1], 0.0);
                     assert!((p - want).length() < 2e-3, "{prop} at {rot:?}: {p}, want {want}");
                 }
+            }
+        }
+
+        // The same part with an Attachment in it, or in a Model with a 1-stud
+        // part 3 studs along its X axis. The numbers were read off a Studio
+        // screenshot at 11.75 pixels per stud, so they are good to 0.1 stud.
+        const READ_TO: f32 = 0.1;
+        enum Host {
+            Attachment(Mat3),
+            Model { has_primary: bool, pivot: Option<Mat3> },
+        }
+        let (straight, turned) = (Mat3::IDENTITY, Mat3::from_rotation_z(FRAC_PI_2));
+        // (the parts' rotation, host, a tag with no offset from the part's centre
+        // where it was read, then from that tag: StudsOffsetWorldSpace (2, 3, 0),
+        // ExtentsOffsetWorldSpace (0, 2, 0))
+        for (i, (rot, on, base, studs, extents)) in [
+            (straight, Host::Attachment(turned), None, [-3.0, 2.0], [0.0, 0.0]),
+            (turned, Host::Attachment(straight), None, [-3.0, 2.0], [0.0, 0.0]),
+            (turned, Host::Model { has_primary: true, pivot: None }, Some([0.0, 1.25]), [-3.0, 2.0], [-3.0, 0.0]),
+            (turned, Host::Model { has_primary: false, pivot: Some(straight) }, Some([0.0, 1.25]), [2.0, 3.0], [0.0, 4.5]),
+            (straight, Host::Model { has_primary: false, pivot: Some(turned) }, Some([1.25, 0.0]), [-3.0, 2.0], [-4.5, 0.0]),
+            (straight, Host::Model { has_primary: false, pivot: None }, Some([1.25, 0.0]), [2.0, 3.0], [0.0, 3.0]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut d = Document::empty();
+            let root = d.dom.root_ref();
+            let ws = d.insert(root, InstanceBuilder::new("Workspace"));
+            let part = |size: Vector3, x: f32| {
+                let cframe = Xform { pos: at + rot * Vec3::new(x, 0.0, 0.0), rot }.to_cframe();
+                InstanceBuilder::new("Part").with_property("Size", size).with_property("CFrame", cframe)
+            };
+            let main = part(Vector3::new(2.0, 3.0, 1.0), 0.0);
+            let host = match on {
+                Host::Attachment(rot) => {
+                    let main = d.insert(ws, main);
+                    let cframe = Xform { pos: Vec3::ZERO, rot }.to_cframe();
+                    d.insert(main, InstanceBuilder::new("Attachment").with_property("CFrame", cframe))
+                }
+                Host::Model { has_primary, pivot } => {
+                    let mut model = InstanceBuilder::new("Model");
+                    if has_primary {
+                        model = model.with_property("PrimaryPart", Variant::Ref(main.referent()));
+                    }
+                    if let Some(rot) = pivot {
+                        let pivot = Some(Xform { pos: at, rot }.to_cframe());
+                        model = model.with_property("WorldPivotData", Variant::OptionalCFrame(pivot));
+                    }
+                    d.insert(ws, model.with_child(main).with_child(part(Vector3::new(1.0, 1.0, 1.0), 3.0)))
+                }
+            };
+            let bare = tag_on(&mut d, host, None);
+            let studs_tag = tag_on(&mut d, host, Some(("StudsOffsetWorldSpace", Vector3::new(2.0, 3.0, 0.0))));
+            let extents_tag = tag_on(&mut d, host, Some(("ExtentsOffsetWorldSpace", Vector3::new(0.0, 2.0, 0.0))));
+            for (what, got, want) in [
+                ("no offset", bare - at, base),
+                ("StudsOffsetWorldSpace", studs_tag - bare, Some(studs)),
+                ("ExtentsOffsetWorldSpace", extents_tag - bare, Some(extents)),
+            ] {
+                let Some(want) = want else { continue };
+                let off = (got.truncate() - glam::Vec2::from(want)).abs().max_element();
+                assert!(off <= READ_TO, "case {}, {what}: {got}, Studio has {want:?}", i + 1);
             }
         }
     }
