@@ -99,24 +99,46 @@ impl SnapshotRequests {
     }
 }
 
+fn request(doc_id: u64, r: Ref, req: Req) {
+    if let Ok(mut q) = REQUESTS.lock() {
+        queue_request(&mut q, (doc_id, r, req));
+    }
+}
+
+/// Queues a call. A script can call Emit every frame on a document nobody shows
+/// (a server's, when its client is a guest), so the queue has a limit. The
+/// oldest calls are dropped first: if they stayed, they would shut out the
+/// calls for the document that is shown.
+fn queue_request(q: &mut Vec<(u64, Ref, Req)>, call: (u64, Ref, Req)) {
+    if q.len() >= mech::FX_REQUESTS_MAX {
+        q.drain(..mech::FX_REQUESTS_MAX / 2);
+    }
+    q.push(call);
+}
+
+/// The Emit (its count) and Clear (`None`) calls waiting for a document's next
+/// frame. Tests use it to see what reached a client.
+#[doc(hidden)]
+pub fn waiting_calls(doc_id: u64) -> Vec<(Ref, Option<u32>)> {
+    let Ok(q) = REQUESTS.lock() else { return Vec::new() };
+    q.iter()
+        .filter(|(id, ..)| *id == doc_id)
+        .filter_map(|&(_, r, req)| match req {
+            Req::Emit(n) => Some((r, Some(n))),
+            Req::Clear => Some((r, None)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// `emitter:Emit(n)`: n particles at once, whether or not it's Enabled.
 pub fn emit(doc_id: u64, emitter: Ref, n: u32) {
-    if let Ok(mut q) = REQUESTS.lock() {
-        // (a script calling Emit every frame on a document nobody shows
-        // doesn't grow the queue for ever)
-        if q.len() < 4096 {
-            q.push((doc_id, emitter, Req::Emit(n)));
-        }
-    }
+    request(doc_id, emitter, Req::Emit(n));
 }
 
 /// `emitter:Clear()`: drops its live particles.
 pub fn clear(doc_id: u64, emitter: Ref) {
-    if let Ok(mut q) = REQUESTS.lock() {
-        if q.len() < 4096 {
-            q.push((doc_id, emitter, Req::Clear));
-        }
-    }
+    request(doc_id, emitter, Req::Clear);
 }
 
 /// `emitter:FastForward(numFrames)`: advances the emitter by `numFrames`
@@ -125,22 +147,14 @@ pub fn fast_forward(doc_id: u64, emitter: Ref, frames: u32) {
     if frames == 0 {
         return;
     }
-    if let Ok(mut q) = REQUESTS.lock() {
-        if q.len() < 4096 {
-            q.push((doc_id, emitter, Req::FastForward(frames.min(mech::FX_FAST_FORWARD_MAX_FRAMES))));
-        }
-    }
+    request(doc_id, emitter, Req::FastForward(frames.min(mech::FX_FAST_FORWARD_MAX_FRAMES)));
 }
 
 /// `beam:SetTextureOffset(offset)`: the texture cycle's phase is `offset`
 /// now (Studio: 0.25 moves the texture a quarter of its length toward
 /// Attachment0) and TextureSpeed carries on from there.
 pub fn set_texture_offset(doc_id: u64, beam: Ref, offset: f32) {
-    if let Ok(mut q) = REQUESTS.lock() {
-        if q.len() < 4096 {
-            q.push((doc_id, beam, Req::Offset(offset)));
-        }
-    }
+    request(doc_id, beam, Req::Offset(offset));
 }
 
 // ------------------------------------------------------------- the light
@@ -4026,6 +4040,19 @@ impl Effects {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Calls for a document nobody shows don't shut out those for the one that is shown.
+    #[test]
+    fn a_full_request_queue_takes_the_newest_call() {
+        let (hidden, shown, r) = (1, 2, Ref::new());
+        let mut q = Vec::new();
+        for _ in 0..mech::FX_REQUESTS_MAX * 2 {
+            queue_request(&mut q, (hidden, r, Req::Emit(1)));
+        }
+        queue_request(&mut q, (shown, r, Req::Emit(9)));
+        assert!(q.len() <= mech::FX_REQUESTS_MAX);
+        assert!(matches!(q.last(), Some((2, _, Req::Emit(9)))));
+    }
 
     #[test]
     fn snapshot_effect_requests_keep_order_and_remap_server_refs() {
