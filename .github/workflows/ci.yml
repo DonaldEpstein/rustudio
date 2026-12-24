@@ -42,14 +42,17 @@ jobs:
       - name: Install system dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libudev-dev
-      # Linux checks all targets + runs display-independent glyph check fast (~3 min).
+      # Linux checks all targets, examples too, and runs the glyph test, which
+      # builds only one small crate.
       - if: runner.os == 'Linux'
         run: |
           cargo check --workspace --all-targets --locked
-          cargo test --test ui_glyphs --locked
+          cargo test -p rustudio-fonts --locked
       # Windows runs the full workspace test suite directly (avoids double metadata pass).
+      # --tests is every library, program and integration test. It leaves out
+      # the examples, checked on Linux, and doc tests, which the workspace has none of.
       - if: runner.os != 'Linux'
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --tests --locked
 
   # macOS Apple Silicon (fast): runs on every PR and push to main.
   macos:
@@ -60,7 +63,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --tests --locked
 
   # macOS Intel (slow 3-core VM): runs on main pushes only so PRs aren't blocked ~50 min.
   macos-intel:
@@ -71,7 +74,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --tests --locked
 
   # rustudio.app for Apple Silicon and Intel in one (ad-hoc signed, not
   # notarized), built once on main pushes and reused by the v* tag release job.

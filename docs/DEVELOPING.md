@@ -187,6 +187,7 @@ plays it for 5 s and records the average and 1%-low frame times.
 |---|---|
 | `rustudio` (root) | Studio UI, editing tools, plugins, and project workflows |
 | `rustudio-core` | Documents, undo, file I/O, math, assets, meshes, and terrain data |
+| `rustudio-fonts` | The built-in fonts and icons, and the test that they cover every character in the UI |
 | `rustudio-physics` | Rigid bodies, collisions, queries, and humanoid physics |
 | `rustudio-render` | Rendering, shaders, lighting, skinning, and world-space GUIs |
 | `rustudio-reshade-fx` | The ReShade FX compiler: `.fx` effect files to WGSL (no GPU code) |
