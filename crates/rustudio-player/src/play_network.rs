@@ -3561,6 +3561,7 @@ impl Guest {
         }
         if state == Some("PlatformStanding")
             || matches!(cd.prop(hum, "PlatformStand"), Some(Variant::Bool(true)))
+            || hum_glue::state_machine_off(cd, hum)
         {
             return hum_glue::has_disabled_rig_joint_in_doc(cd, parent, cr);
         }
@@ -3612,8 +3613,9 @@ impl Guest {
                 if is_root {
                     return true;
                 }
-                // Articulated ragdolls (`Ragdoll`, `Physics`, or `PlatformStanding`
-                // with disabled non-root rig joints) skip `ClientJoints` and
+                // Articulated ragdolls (`Ragdoll`, `Physics`, or disabled non-root
+                // rig joints in `PlatformStanding` or with the state machine off)
+                // skip `ClientJoints` and
                 // replicate every limb from physics; interpolate all their limbs
                 // alongside the root so root and limbs share one playout timestamp
                 // instead of tearing apart.
@@ -3629,6 +3631,7 @@ impl Guest {
                 }
                 if state == Some("PlatformStanding")
                     || matches!(cd.prop(hum, "PlatformStand"), Some(Variant::Bool(true)))
+                    || hum_glue::state_machine_off(cd, hum)
                 {
                     let root = cd.find_named(parent, "HumanoidRootPart").or_else(|| {
                         match cd.prop(parent, "PrimaryPart") {
@@ -7819,6 +7822,13 @@ mod parallel_solo_parity_tests {
             .insert(rustudio_core::ukey!("Enabled"), Variant::Bool(false));
         assert!(Guest::is_interpolatable_part(&cd, arm, &c2s, Some(&client_states), &sim_states, None));
 
+        // With the state machine off, the state it stopped in doesn't matter.
+        sim_states.insert(sr_hum, "FallingDown");
+        assert!(!Guest::is_interpolatable_part(&cd, arm, &c2s, Some(&client_states), &sim_states, None));
+        cd.dom.get_by_ref_mut(hum).unwrap().properties.insert(ustr("EvaluateStateMachine"), Variant::Bool(false));
+        assert!(Guest::is_interpolatable_part(&cd, arm, &c2s, Some(&client_states), &sim_states, None));
+        cd.dom.get_by_ref_mut(hum).unwrap().properties.insert(ustr("EvaluateStateMachine"), Variant::Bool(true));
+
         // Returning to Running restores root-only interpolation so limb entries evict.
         sim_states.insert(sr_hum, "Running");
         client_states.insert(hum, "Running");
@@ -9306,6 +9316,104 @@ mod parallel_solo_parity_tests {
                     let hud = LocalSoloPair::eval(&mut pair.guest_game, Side::Client, "_G.hud_at_added");
                     assert_eq!(hud, "false", "{case}: reset before CharacterAdded");
                 }
+            }
+        }
+    }
+
+    /// A server ragdoll script on a living character: ball sockets, the limbs'
+    /// Motor6Ds disabled, and PlatformStand on or the state machine off. The
+    /// limbs hang from the body on both sides, a pushed limb moves by itself, and
+    /// a moved character takes them along. With the joints and the Humanoid back
+    /// on it stands up.
+    #[test]
+    fn parallel_solo_a_living_character_goes_limp_and_gets_up() {
+        const PARTS: &str = r#"
+            local c = game:GetService("Players"):GetPlayers()[1].Character
+            local root, torso, h = c.HumanoidRootPart, c.Torso, c.Humanoid
+            local function joined()
+                for _, m in torso:GetChildren() do
+                    if m:IsA("Motor6D") then
+                        local gap = ((torso.CFrame * m.C0).Position - (m.Part1.CFrame * m.C1).Position).Magnitude
+                        assert(gap < 0.5, string.format("%s is %.2f studs from its joint", m.Part1.Name, gap))
+                    end
+                end
+            end
+        "#;
+        for (limp, whole) in [
+            ("h.EvaluateStateMachine = false", "h.EvaluateStateMachine = true"),
+            ("h.PlatformStand = true", "h.PlatformStand = false"),
+        ] {
+            let kb = PlayKeyboard::unfocused();
+            let mut pair = LocalSoloPair::new(|doc| {
+                let sp = doc.find_child(doc.dom.root_ref(), "StarterPlayer").unwrap();
+                let r6 = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0));
+                doc.dom.get_by_ref_mut(sp).unwrap().properties.insert(ustr("GameSettingsAvatar"), r6);
+            });
+            pair.wait_character();
+            let run = |pair: &mut LocalSoloPair, side: Side, code: &str, steps: usize| {
+                let game = if side == Side::Server { &mut pair.host } else { &mut pair.guest_game };
+                assert_eq!(game.run_luau(side, &format!("{PARTS}{code}")), None, "{side:?}, {limp}");
+                for _ in 0..steps {
+                    pair.step(&kb);
+                }
+            };
+            run(&mut pair, Side::Server, &format!(r#"
+                for _, m in torso:GetChildren() do
+                    if m:IsA("Motor6D") then
+                        local socket = Instance.new("BallSocketConstraint")
+                        local a0, a1 = Instance.new("Attachment"), Instance.new("Attachment")
+                        a0.CFrame, a1.CFrame = m.C0, m.C1
+                        a0.Parent, a1.Parent = m.Part0, m.Part1
+                        socket.Attachment0, socket.Attachment1 = a0, a1
+                        socket.Parent = torso
+                        m.Enabled = false
+                    end
+                end
+                h.RequiresNeck = false
+                {limp}
+            "#), 90);
+            for side in [Side::Client, Side::Server] {
+                run(&mut pair, side, r#"
+                    assert(torso.Position.Y < 2.5, "the body still stands: " .. torso.Position.Y)
+                    joined()
+                "#, 0);
+            }
+            run(&mut pair, Side::Client, r#"
+                local arm = c["Left Arm"]
+                local above = arm.Position.Y - torso.Position.Y
+                _G.rose = 0
+                game:GetService("RunService").Heartbeat:Connect(function()
+                    _G.rose = math.max(_G.rose, arm.Position.Y - torso.Position.Y - above)
+                end)
+                arm.AssemblyLinearVelocity = Vector3.new(0, 30, 0)
+            "#, 30);
+            run(&mut pair, Side::Client, r#"
+                assert(_G.rose > 0.2, string.format("the arm rose only %.2f above the body", _G.rose))
+            "#, 60);
+            run(&mut pair, Side::Server, r#"
+                _G.x = torso.Position.X
+                c:PivotTo(c:GetPivot() + Vector3.new(20, 1, 0))
+            "#, 60);
+            run(&mut pair, Side::Server, r#"
+                local moved = torso.Position.X - _G.x
+                assert(math.abs(moved - 20) < 2, "the body moved " .. moved)
+            "#, 0);
+            for side in [Side::Client, Side::Server] {
+                run(&mut pair, side, "joined()", 0);
+            }
+            run(&mut pair, Side::Server, &format!(r#"
+                for _, v in c:GetDescendants() do
+                    if v:IsA("BallSocketConstraint") then v:Destroy() end
+                    if v:IsA("Motor6D") then v.Enabled = true end
+                end
+                h.RequiresNeck = true
+                {whole}
+            "#), 240);
+            for side in [Side::Client, Side::Server] {
+                run(&mut pair, side, r#"
+                    joined()
+                    assert(torso.CFrame.UpVector.Y > 0.9 and torso.Position.Y > 2.5, "not back up: " .. tostring(torso.CFrame))
+                "#, 0);
             }
         }
     }

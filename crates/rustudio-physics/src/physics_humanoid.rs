@@ -1433,6 +1433,28 @@ impl Physics {
         self.hums.articulated.contains_key(&model)
     }
 
+    /// Whether `part` belongs to a character simulated here, in its one body or
+    /// with its limbs loose.
+    pub fn in_humanoid(&self, part: Ref) -> bool {
+        self.hums.of_part.contains_key(&part) || self.hums.articulated.values().any(|a| a.parts.contains(&part))
+    }
+
+    /// Takes in the parts that joined `model` since its limbs came loose (a
+    /// ragdoll script's collision parts can come after the disabled joints).
+    pub fn join_loose_humanoid(&mut self, model: Ref, parts: &[(Ref, Xform)]) {
+        let Some(art) = self.hums.articulated.get_mut(&model) else { return };
+        let late: Vec<Ref> = parts.iter().map(|(r, _)| *r).filter(|r| !art.parts.contains(r)).collect();
+        if late.is_empty() {
+            return;
+        }
+        art.parts.extend(late.iter().copied());
+        for r in &late {
+            self.skip.remove(r);
+            self.external.remove(r);
+        }
+        self.refresh(late);
+    }
+
     /// Switches a living character between a single rigid compound `HumBody`
     /// and articulated multi-body limb simulation (`Ragdoll` / `Physics`).
     ///
@@ -2166,6 +2188,9 @@ impl Physics {
     /// AssemblyLinearVelocity reads; measured in Studio on a spinning
     /// character: 53.0114 where the root part's own point moves at 52.9998).
     pub fn humanoid_com_velocity(&self, model: Ref) -> Option<Vec3> {
+        if self.hums.articulated.contains_key(&model) {
+            return self.humanoid_root(model).map(|(_, v, _)| v);
+        }
         let h = self.hums.by_model.get(&model)?;
         if h.remote_owned {
             return Some(h.shown.map_or(Vec3::ZERO, |(_, v, _)| v));
@@ -2256,6 +2281,19 @@ impl Physics {
     /// A script moved the root (PivotTo, CFrame): the body goes there,
     /// keeping its velocity (Roblox moves the assembly).
     pub fn teleport_humanoid(&mut self, model: Ref, root: &Xform) {
+        // (loose limbs go along, each as it lies)
+        if let Some(art) = self.hums.articulated.get(&model) {
+            let Some(from) = self.live_part_xform(art.root) else { return };
+            let by = pose(root) * pose(&from).inverse();
+            let bodies: HashSet<rp::RigidBodyHandle> = art.parts.iter().filter_map(|p| self.body_of(*p)).collect();
+            for bh in bodies {
+                if let Some(b) = self.world.bodies.get_mut(bh).filter(|b| b.is_dynamic()) {
+                    let to = by * *b.position();
+                    b.set_position(to, true);
+                }
+            }
+            return;
+        }
         let Some(h) = self.hums.by_model.get_mut(&model) else { return };
         h.shown = None;
         if let Some(b) = self.world.bodies.get_mut(h.body) {
@@ -2265,6 +2303,15 @@ impl Physics {
 
     /// AssemblyLinearVelocity / AssemblyAngularVelocity written by a script.
     pub fn set_humanoid_velocity(&mut self, model: Ref, v: Option<Vec3>, w: Option<Vec3>) {
+        if let Some(root) = self.hums.articulated.get(&model).map(|a| a.root) {
+            if let Some(v) = v {
+                self.set_velocity(root, v);
+            }
+            if let Some(w) = w {
+                self.set_spin(root, w, false);
+            }
+            return;
+        }
         let Some(h) = self.hums.by_model.get_mut(&model) else { return };
         let body = h.body;
         let seat_part = h.seat.and_then(|(part, j)| j.map(|_| part));
