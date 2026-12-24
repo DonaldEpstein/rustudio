@@ -344,6 +344,9 @@ pub struct PlayPeer {
     /// The server's Emit and Clear calls that reached this replica, in order,
     /// to pass on to the guest (`RepOp::Particles`).
     pub particles: Vec<(Ref, Option<u32>)>,
+    /// The chat lines the server delivers to this player, in order, each with
+    /// its sender's UserId and the server's channel.
+    pub chat: Vec<(i64, domains::players_chat::Outgoing)>,
     /// Preserve the distinction between explicit property writes and
     /// batched solver motion across the filtered document journal.
     pub authored_poses: HashSet<Ref>,
