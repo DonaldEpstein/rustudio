@@ -436,7 +436,6 @@ impl Editor {
                 let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if go_resp.clicked() || ((resp.lost_focus() || resp.has_focus() || was_focused) && enter_pressed) {
                     submit = Some(self.toolbox.st.query.clone());
-                    resp.surrender_focus();
                     self.toolbox.ui.search_focused = false;
                     crate::android_bridge::hide_keyboard_now();
                 }
@@ -1574,7 +1573,6 @@ impl Editor {
                     });
                 }
                 if (resp.lost_focus() || resp.has_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    resp.surrender_focus();
                     crate::android_bridge::hide_keyboard_now();
                 }
             }

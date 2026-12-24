@@ -9,6 +9,10 @@ use rustudio_render::{render::{Frame, LineVertex, PartDraw, vf::Request}, scene}
 
 use crate::game::Game;
 
+fn terrain_grass_enabled(detail: u8, decoration: bool, length: f32) -> bool {
+    detail != 2 && decoration && length.is_finite() && length > 0.0
+}
+
 // Glass has a dedicated render kind, but GlassTransparentFS still needs
 // its built-in colour alpha, normal and roughness maps. ForceField shares
 // kind 3 until instance upload and must keep its separate pulse texture.
@@ -3829,7 +3833,7 @@ impl Game {
             |profile| profile.grass(),
         );
         let radius_scale = if detail == 1 { 0.5 } else { 1.0 };
-        let on = detail != 2 && matches!(self.doc.prop(terrain, "Decoration"), Some(Variant::Bool(true)));
+        let decoration = matches!(self.doc.prop(terrain, "Decoration"), Some(Variant::Bool(true)));
         let length = match self.doc.prop(terrain, "GrassLength") {
             Some(Variant::Float32(f)) => f,
             _ => mech::GRASS_LENGTH_DEFAULT,
@@ -3837,6 +3841,7 @@ impl Game {
         // Explicit generation-job diagnostics, matching the native injected
         // job boundary. These do not imply a public Terrain property route.
         let length = env_grass_job_length().unwrap_or(length);
+        let on = terrain_grass_enabled(detail, decoration, length);
         let density = env_grass_job_density();
         let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref())
         else {
@@ -8576,6 +8581,16 @@ fn glass_binds_coverage_maps_in_both_material_tables() {
         let constants = rustudio_render::matpack::full_consts(pack).unwrap();
         assert_eq!(constants[0], 10.0, "expected Glass shader parameters");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn terrain_grass_requires_decoration_and_positive_length() {
+    assert!(terrain_grass_enabled(0, true, 0.7));
+    assert!(!terrain_grass_enabled(0, false, 0.7));
+    assert!(!terrain_grass_enabled(0, true, 0.0));
+    assert!(!terrain_grass_enabled(0, true, -0.1));
+    assert!(!terrain_grass_enabled(2, true, 0.7));
 }
 
 #[cfg(test)]
