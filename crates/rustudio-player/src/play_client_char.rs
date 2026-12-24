@@ -659,10 +659,7 @@ impl ClientCharSim {
                     self.dynamic.hum.state = snap_st;
                     teleported_pos = Some(snap_xf.pos);
                 } else if let Some(cur_xf) = xform_of(cd, root) {
-                    if self.last_root.is_some_and(|last| {
-                        (cur_xf.pos - last.pos).length() > 1e-4
-                            || !(cur_xf.rot - last.rot).abs_diff_eq(Mat3::ZERO, 1e-4)
-                    }) {
+                    if self.script_moved_root(&cur_xf) {
                         p.teleport_humanoid(model, &cur_xf);
                         self.last_root = Some(cur_xf);
                         teleported_pos = Some(cur_xf.pos);
@@ -1139,10 +1136,7 @@ impl ClientCharSim {
             {
                 let Some(p) = s.client_sim.physics_mut() else { return false };
                 if let Some(cur_xf) = xform_of(cd, root) {
-                    if self.last_root.is_some_and(|last| {
-                        (cur_xf.pos - last.pos).length() > 1e-4
-                            || !(cur_xf.rot - last.rot).abs_diff_eq(Mat3::ZERO, 1e-4)
-                    }) {
+                    if self.script_moved_root(&cur_xf) {
                         p.teleport_humanoid(model, &cur_xf);
                         self.last_root = Some(cur_xf);
                     }
@@ -1402,6 +1396,14 @@ impl ClientCharSim {
         }
     }
 
+    /// Whether the client's DataModel has the root away from where this
+    /// simulation last left it: a script moved it.
+    fn script_moved_root(&self, cur: &Xform) -> bool {
+        self.last_root.is_some_and(|last| {
+            (cur.pos - last.pos).length() > 1e-4 || !(cur.rot - last.rot).abs_diff_eq(Mat3::ZERO, 1e-4)
+        })
+    }
+
     /// Applies `CameraRelative` (shift-lock / first-person) yaw directly to the
     /// client-owned `HumBody` + `cd` + `ClientJoints` after `RenderStepped`.
     pub(super) fn apply_camera_yaw(&mut self, game: &mut Game, cam_yaw: f32) {
@@ -1427,6 +1429,12 @@ impl ClientCharSim {
                 return;
             }
             let Some(p) = s.client_sim.physics_mut() else { return };
+            // A script moved the character since the solve (PostSimulation,
+            // Heartbeat, a render step…): it turns where it was put.
+            if let Some(cur_xf) = xform_of(cd, self.root).filter(|cur| self.script_moved_root(cur)) {
+                p.teleport_humanoid(self.model, &cur_xf);
+                self.last_root = Some(cur_xf);
+            }
             let Some((root_xf, _, _)) = p.humanoid_root_shown(self.model) else { return };
             let facing = -root_xf.rot.z_axis;
             if facing.x.abs() + facing.z.abs() < 1e-4 {

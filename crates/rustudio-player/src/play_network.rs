@@ -8238,6 +8238,143 @@ mod parallel_solo_parity_tests {
         );
     }
 
+    /// The ways a LocalScript moves its character, and when in the frame.
+    const CLIENT_MOVES: [&str; 4] =
+        ["hrp.CFrame = CFrame.new(to)", "hrp.Position = to", "char:PivotTo(CFrame.new(to))", "char:MoveTo(to)"];
+    const MOVE_TIMES: [&str; 6] = [
+        "",
+        "task.wait()",
+        "RunService.Stepped:Wait()",
+        "RunService.PreSimulation:Wait()",
+        "RunService.Heartbeat:Wait()",
+        "RunService.RenderStepped:Wait()",
+    ];
+
+    fn client_move(write: &str, when: &str, x: f32) -> String {
+        format!(
+            "local RunService = game:GetService('RunService')
+            local char = game.Players.LocalPlayer.Character
+            local hrp = char.HumanoidRootPart
+            local to = Vector3.new({x}, 4, 0)
+            task.spawn(function() {when} {write} end)"
+        )
+    }
+
+    /// The client owns its character: where a LocalScript puts it is where it
+    /// stays and what the server gets, standing, walking, and turning with the
+    /// camera (shift lock, first person), whenever in the frame it is written.
+    /// A server teleport still wins.
+    #[test]
+    fn a_client_moves_its_own_character_and_it_stays() {
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+        let mut side = 60.0f32;
+        for how in ["standing", "walking", "turning"] {
+            let mut kb = PlayKeyboard::unfocused();
+            if how == "walking" {
+                kb = PlayKeyboard::focused();
+                pair.guest_game.phys.ingest_events(&[egui::Event::Key {
+                    key: egui::Key::W,
+                    physical_key: Some(egui::Key::W),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            if how == "turning" {
+                let turn = r#"
+                    UserSettings():GetService("UserGameSettings").RotationType = Enum.RotationType.CameraRelative
+                    local angle = 0
+                    game:GetService("RunService"):BindToRenderStep("Turn", Enum.RenderPriority.Camera.Value + 1, function()
+                        angle += 0.02
+                        local at = game.Players.LocalPlayer.Character.HumanoidRootPart.Position
+                        local look = CFrame.lookAt(at, at + Vector3.new(math.cos(angle), 0, math.sin(angle)))
+                        workspace.CurrentCamera.CFrame = look
+                        workspace.CurrentCamera.Focus = look * CFrame.new(0, 0, -5)
+                    end)"#;
+                assert_eq!(pair.guest_game.run_luau(Side::Client, turn), None);
+            }
+            for write in CLIENT_MOVES {
+                for when in MOVE_TIMES {
+                    side = -side;
+                    let case = format!("{how}: {when} {write}");
+                    assert_eq!(pair.guest_game.run_luau(Side::Client, &client_move(write, when, side)), None, "{case}");
+                    for frame in 0..12 {
+                        pair.step(&kb);
+                        let at = pair.guest_vec("game.Players.LocalPlayer.Character.HumanoidRootPart.Position");
+                        // (a move from a wait lands within the first frames)
+                        assert!(frame < 2 || (at.x - side).abs() < 8.0, "{case}: frame {frame}, client at {at:?}");
+                    }
+                    let at = pair.host_root_pos();
+                    assert!((at.x - side).abs() < 8.0, "{case}: server at {at:?}");
+                }
+            }
+            pair.guest_game.phys = Default::default();
+        }
+
+        // Both sides move it in the same frame: the server's place holds.
+        let kb = PlayKeyboard::unfocused();
+        let server = "game.Players:GetPlayers()[1].Character.HumanoidRootPart.CFrame = CFrame.new(20, 4, -30)";
+        assert_eq!(pair.guest_game.run_luau(Side::Client, &client_move(CLIENT_MOVES[0], "", 60.0)), None);
+        assert_eq!(pair.host.run_luau(Side::Server, server), None);
+        for _ in 0..12 {
+            pair.step(&kb);
+        }
+        let expr = "game.Players:GetPlayers()[1].Character.HumanoidRootPart.Position";
+        for at in [pair.guest_vec(expr), pair.host_root_pos()] {
+            assert!((at.x - 20.0).abs() < 1.0 && (at.z + 30.0).abs() < 1.0, "server teleport: {at:?}");
+        }
+    }
+
+    /// The same with the client in the server's own process (phones, the web,
+    /// a fixed-step replay).
+    #[test]
+    fn a_client_in_process_moves_its_own_character_and_it_stays() {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.keep_game_settings = false;
+        game.doc.ensure_services();
+        let ws = game.doc.workspace().unwrap();
+        game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Baseplate")
+                .with_property("Anchored", true)
+                .with_property("Size", Vector3::new(256.0, 2.0, 256.0))
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, -1.0, 0.0), CFrame::identity().orientation)),
+        );
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let x = |game: &mut Game, side: Side| {
+            let root = "local r = game.Players:GetPlayers()[1].Character.HumanoidRootPart";
+            let err = game.run_luau(side, &format!("{root} error('RES[' .. r.Position.X .. ']', 0)")).unwrap_or_default();
+            err.split("RES[").nth(1).and_then(|s| s.split(']').next()?.parse::<f32>().ok())
+        };
+        for _ in 0..600 {
+            if x(&mut game, Side::Client).is_some() {
+                break;
+            }
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        for _ in 0..30 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        let mut side = 60.0f32;
+        for write in CLIENT_MOVES {
+            for when in MOVE_TIMES {
+                side = -side;
+                assert_eq!(game.run_luau(Side::Client, &client_move(write, when, side)), None, "{when} {write}");
+                for _ in 0..8 {
+                    game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+                }
+                for at in [Side::Client, Side::Server] {
+                    let x = x(&mut game, at).expect("a character");
+                    assert!((x - side).abs() < 1.0, "{when} {write}: {at:?} has it at {x}, not {side}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn set_network_owner_nil_and_auto_roundtrip_handoff() {
         let mut pair = LocalSoloPair::new(|_| {});
