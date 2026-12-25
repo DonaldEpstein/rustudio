@@ -998,6 +998,8 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
     let mut decals = Vec::new();
     let mut upgrade_unions = Vec::new();
     let mut texts = Vec::new();
+    let mut mesh_sizes = Vec::new();
+    let mut known_meshes = std::collections::HashMap::new();
     let packages = crate::ukey!("Packages");
     let mut nested_packages = Vec::new();
     let mut colors = false;
@@ -1038,6 +1040,11 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
             if needs_solid_mesh_upgrade(inst) {
                 upgrade_unions.push(cur);
             }
+            // Roblox draws a MeshPart at Size / InitialSize: without the
+            // latter, a mesh whose id was typed in shows as a huge box.
+            if let Some(size) = crate::mesh::missing_initial_size(inst, &mut known_meshes) {
+                mesh_sizes.push((cur, size));
+            }
             if xml {
                 let found = untyped_text(inst);
                 if !found.is_empty() {
@@ -1057,6 +1064,7 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
         && nested_packages.is_empty()
         && upgrade_unions.is_empty()
         && texts.is_empty()
+        && mesh_sizes.is_empty()
     {
         return None;
     }
@@ -1081,6 +1089,11 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
     }
     if colors {
         normalize_color3_types_for_refs(&mut clean, &roots);
+    }
+    for (r, size) in mesh_sizes {
+        if let Some(inst) = map.get(&r).and_then(|&mapped| clean.get_by_ref_mut(mapped)) {
+            inst.properties.insert(crate::ukey!("InitialSize"), Variant::Vector3(crate::math::rv3(size)));
+        }
     }
     for (r, values) in texts {
         if let Some(inst) = map.get(&r).and_then(|&mapped| clean.get_by_ref_mut(mapped)) {
@@ -3885,15 +3898,17 @@ impl Document {
             match rbx_xml::from_reader(Cursor::new(clean.as_ref()), options.clone()) {
                 Ok(dom) => dom,
                 Err(first_err) => {
-                    if let Some(fixed) = normalize_xml_struct_properties(clean.as_ref()) {
-                        match rbx_xml::from_reader(Cursor::new(&fixed), options) {
-                            Ok(dom) => dom,
-                            Err(retry_err) => {
-                                return Err(format!("{retry_err} (original: {first_err})"));
-                            }
+                    let escaped = escape_bare_ampersands(clean.as_ref());
+                    let fixed = match (normalize_xml_struct_properties(&escaped), escaped) {
+                        (Some(fixed), _) => fixed,
+                        (None, std::borrow::Cow::Owned(fixed)) => fixed,
+                        (None, std::borrow::Cow::Borrowed(_)) => return Err(first_err.to_string()),
+                    };
+                    match rbx_xml::from_reader(Cursor::new(&fixed), options) {
+                        Ok(dom) => dom,
+                        Err(retry_err) => {
+                            return Err(format!("{retry_err} (original: {first_err})"));
                         }
-                    } else {
-                        return Err(first_err.to_string());
                     }
                 }
             }
@@ -5088,6 +5103,60 @@ impl Document {
             }
         }
         self.push(label, changes, merge_key);
+    }
+
+    /// Adds properties of `r` to the undo step that gave it its current `cause`
+    /// value (what a MeshId brings once downloaded, say), so that both are
+    /// undone and redone together. What a later step changed since is left
+    /// alone. A step of its own when that one is no longer in the history.
+    pub fn amend_props(&mut self, label: &str, r: Ref, cause: Ustr, edits: Vec<(Ustr, Variant)>) {
+        let sets = |c: &Change, prop: Ustr| matches!(c, Change::Prop { r: cr, name, .. } if *cr == r && *name == prop);
+        let current = self.dom.get_by_ref(r).and_then(|i| i.properties.get(&cause)).cloned();
+        let Some(step) = self.undo.iter().rposition(|cmd| cmd.changes.iter().any(|c| sets(c, cause)))
+            .filter(|&at| self.undo[at].changes.iter().any(|c| {
+                sets(c, cause) && matches!(c, Change::Prop { new, .. } if *new == current)
+            }))
+        else {
+            let edits = edits.into_iter().map(|(name, value)| (r, name, value)).collect();
+            self.set_props(label, edits, None);
+            return;
+        };
+        for (name, value) in edits {
+            let later = self.undo[step + 1..].iter().chain(&self.redo);
+            if later.flat_map(|cmd| &cmd.changes).any(|c| sets(c, name)) {
+                continue;
+            }
+            let Some(inst) = self.dom.get_by_ref_mut(r) else { return };
+            let old = inst.properties.insert(name, value.clone());
+            if old.as_ref() == Some(&value) {
+                continue;
+            }
+            let changes = &mut self.undo[step].changes;
+            match changes.iter_mut().find(|c| sets(c, name)) {
+                Some(Change::Prop { new, .. }) => *new = Some(value),
+                _ => changes.push(Change::Prop { r, name, old, new: Some(value) }),
+            }
+            self.mark_prop(r, name);
+        }
+    }
+
+    /// True when any step on the redo stack sets `MeshId`/`MeshContent` on `r`
+    /// to `uri`, so pending async mesh metadata survives Undo until Redo
+    /// restores it or a new edit clears the redo stack.
+    pub fn redo_sets_mesh_uri(&self, r: Ref, uri: &str) -> bool {
+        self.redo.iter().any(|cmd| {
+            cmd.changes.iter().any(|c| match c {
+                Change::Prop {
+                    r: cr,
+                    name,
+                    new: Some(v),
+                    ..
+                } if *cr == r && matches!(name.as_str(), "MeshId" | "MeshContent") => {
+                    content_string(Some(v.clone())).as_deref() == Some(uri)
+                }
+                _ => false,
+            })
+        })
     }
 
     fn expand_recorded_twins(
@@ -8079,6 +8148,61 @@ fn parse_xml_char_ref(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
     None
 }
 
+/// Writes `&amp;` for every `&` that does not start a reference, outside CDATA
+/// sections and comments: files not written by Studio leave it bare in names
+/// and texts ("Rock & Roll"), and a strict XML parser refuses the whole place
+/// for it. The text read back is the text in the file, `&nbsp;` included.
+/// Names a DOCTYPE may declare are left alone.
+fn escape_bare_ampersands(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let find = |from: usize, end: &[u8]| {
+        bytes[from..].windows(end.len()).position(|w| w == end).map_or(bytes.len(), |p| from + p + end.len())
+    };
+    let mut declares_entities = false;
+    let mut out: Vec<u8> = Vec::new();
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        match rest[0] {
+            b'<' if rest.starts_with(b"<![CDATA[") => i = find(i + 9, b"]]>"),
+            b'<' if rest.starts_with(b"<!--") => i = find(i + 4, b"-->"),
+            b'<' => {
+                declares_entities |= rest.starts_with(b"<!DOCTYPE");
+                i += 1;
+            }
+            b'&' => {
+                i += 1;
+                if !starts_with_reference(rest, declares_entities) {
+                    out.extend_from_slice(&bytes[copied..i]);
+                    out.extend_from_slice(b"amp;");
+                    copied = i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    if copied == 0 {
+        return std::borrow::Cow::Borrowed(bytes);
+    }
+    out.extend_from_slice(&bytes[copied..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// Whether `text`, which starts with `&`, starts with a reference the parser
+/// knows: a character's number, one of XML's five names, or any name when the
+/// file declares its own.
+fn starts_with_reference(text: &[u8], any_name: bool) -> bool {
+    if text.get(1) == Some(&b'#') {
+        // (`&#X41;` is not a reference in XML: the `x` is lower-case.)
+        return text.get(2) != Some(&b'X') && parse_xml_char_ref(text, 0).is_some_and(|(_, valid)| valid);
+    }
+    if [&b"&amp;"[..], b"&lt;", b"&gt;", b"&quot;", b"&apos;"].iter().any(|known| text.starts_with(known)) {
+        return true;
+    }
+    let name = text[1..].iter().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')).count();
+    any_name && name > 0 && text.get(1 + name) == Some(&b';')
+}
+
 /// Strips Roblox `HASH` and `SIGN` chunks from a binary `.rbxm`/`.rbxl` buffer
 /// (which `rbx_binary` does not parse), borrowing without copying when absent.
 fn strip_binary_signature_chunks(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
@@ -9177,6 +9301,67 @@ fn canonicalize_xml_struct_inner(inner: &str, fields: &[(&str, &str)]) -> Option
 #[cfg(test)]
 mod xml_normalize_tests {
     use super::*;
+
+    /// A place written the way the one that would not open was: no
+    /// indentation, a matrix without its zero fields, and `&` left bare.
+    const SPARSE_CFRAME: &str = "<CoordinateFrame name=\"CFrame\">\n<X>1</X>\n<Y>0</Y>\n<Z>0</Z>\n<R00>1</R00>\n<R01>0</R01>\n<R02>0</R02>\n<R11>1</R11>\n<R22>1</R22>\n</CoordinateFrame>\n";
+
+    fn unindented_place(properties: &str) -> Vec<u8> {
+        format!(
+            "<roblox xmlns:xmime=\"http://www.w3.org/2005/05/xmlmime\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" version=\"4\">\n<Item class=\"Part\" referent=\"RBX0\">\n<Properties>\n{properties}</Properties>\n</Item>\n</roblox>"
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn decode_reads_sparse_cframe_beside_bare_ampersand() {
+        let xml = unindented_place(&format!(
+            "{SPARSE_CFRAME}<string name=\"Name\">Fourteen chars & more</string>\n"
+        ));
+        // The two messages of the report: a plain read, then one with only
+        // the matrix repaired.
+        let read = |xml: &[u8]| rbx_xml::from_reader_default(xml).map(|_| ()).unwrap_err().to_string();
+        let first = read(&xml);
+        assert!(first.contains(", column 0: Unexpected XML event StartElement(R11, {"), "{first}");
+        let second = read(&normalize_xml_struct_properties(&xml).unwrap());
+        assert_eq!(second, "line 5, column 20: 5:37 Unexpected token inside entity:  ");
+
+        let dom = Document::decode(&xml).expect("both defects in one file");
+        let part = dom.get_by_ref(dom.root().children()[0]).unwrap();
+        assert_eq!(part.name, "Fourteen chars & more");
+        let Some(Variant::CFrame(cf)) = part.properties.get(&"CFrame".into()) else {
+            panic!("CFrame lost");
+        };
+        assert_eq!(cf.position, Vector3::new(1.0, 0.0, 0.0));
+        assert_eq!(cf.orientation, rbx_dom_weak::types::Matrix3::identity());
+    }
+
+    #[test]
+    fn decode_reads_bare_ampersands_and_keeps_every_text_byte_for_byte() {
+        let source = "local s = \"a && b & c &amp; &nbsp; <R11>\" -- &#24; & <!-- &";
+        let xml = unindented_place(&format!(
+            "<string name=\"Name\">&& &;&nbsp;&#;&#12&#xZZ; &lt;b&gt; &amp;amp; &#65;&#x42; é&é &</string>\n\
+             <BinaryString name=\"Tags\"><![CDATA[YSZi]]></BinaryString><!-- a & b -->\n\
+             </Properties>\n<Item class=\"Script\" referent=\"A & B\">\n<Properties>\n\
+             <ProtectedString name=\"Source\"><![CDATA[{source}]]></ProtectedString>\n</Properties>\n</Item>\n<Properties>\n"
+        ));
+        let dom = Document::decode(&xml).expect("bare ampersands alone");
+        let part = dom.get_by_ref(dom.root().children()[0]).unwrap();
+        assert_eq!(part.name, "&& &;&nbsp;&#;&#12&#xZZ; <b> &amp; AB é&é &");
+        let script = dom.get_by_ref(part.children()[0]).unwrap();
+        assert_eq!(script.properties.get(&"Source".into()), Some(&Variant::String(source.into())));
+    }
+
+    #[test]
+    fn escaping_ampersands_leaves_well_formed_files_alone() {
+        for xml in [
+            "<a b=\"&quot;&apos;\">&amp;&lt;&gt;&#10;&#xA;<![CDATA[ & ]]><!-- & --></a>",
+            "<!DOCTYPE a [<!ENTITY own \"x\">]><a>&own;</a>",
+            "<![CDATA[ & never closed",
+        ] {
+            assert!(matches!(escape_bare_ampersands(xml.as_bytes()), std::borrow::Cow::Borrowed(_)), "{xml}");
+        }
+    }
 
     #[test]
     fn decode_recovers_coordinate_frame_missing_r10() {

@@ -47,7 +47,8 @@ fn run(name: &str, src: &str, frames: usize) -> Vec<(Level, String)> {
     rt.leave().output
 }
 
-const HOT: &str = r#"
+// (level 1 keeps the small functions the tests look for: -O2 inlines them)
+const HOT: &str = r#"--!optimize 1
 local function hot(n)
     local x = 0
     for i = 1, n do
@@ -248,7 +249,7 @@ fn exact_mode_counts_calls_and_times_functions() {
     set_exact(true);
     let out = run(
         "ProfExact",
-        r#"
+        r#"--!optimize 1
 local function leaf(i)
     return math.sqrt(i) + 1
 end

@@ -29,7 +29,7 @@ use rustudio_engine::ltypes::LEnumItem;
 use rustudio_core::math::Xform;
 use rustudio_core::mech;
 use rustudio_physics::physics::{CharBody, Physics, PhysicsFrame, PhysicsJob, StepResult};
-use rustudio_engine::replicate::{self, RepMap};
+use rustudio_engine::replicate::{self, kept_on_spawn, RepMap};
 use rustudio_core::body::State;
 use rustudio_engine::runtime::PlayTouch;
 use rustudio_engine::rig::{self, Rig, RigType};
@@ -628,7 +628,7 @@ pub(crate) struct ServerPhase {
     npc_events: Vec<npc::NpcEvent>,
     /// Per-client humanoid transition events (one per stepped player character).
     hum_events: Vec<HumPhaseEvents>,
-    server_out: (Vec<Ref>, Vec<Ref>),
+    server_out: (Vec<Ref>, Vec<(Ref, u64)>),
     sim_frames: Option<u32>,
 }
 
@@ -878,7 +878,6 @@ pub(super) struct ClientSlot {
     camera_relative: bool,
     camera_scriptable: bool,
     vehicle_keys: Option<(Ref, f32, f32)>,
-    gui_character: Option<Ref>,
     owner_sent: HashMap<(Ref, &'static str), Variant>,
     own_client: std::cell::RefCell<Option<((u64, usize, u64), rustc_hash::FxHashSet<Ref>)>>,
     client_tag: String,
@@ -1293,9 +1292,6 @@ pub struct PlaySession {
     /// The client refs of the physics skip set (play_game.rs `own_parts`),
     /// with the fingerprint of the set and map sizes it was mapped from.
     pub(crate) own_client: std::cell::RefCell<Option<((u64, usize, u64), rustc_hash::FxHashSet<Ref>)>>,
-    /// The model the client last saw as its Player.Character (server ref)
-    /// (`reset_client_player_gui`).
-    gui_character: Option<Ref>,
     /// The owner-sent properties' client values last seen
     /// (`replicate_owner_props`): (server ref, property) → value.
     owner_sent: HashMap<(Ref, &'static str), Variant>,
@@ -1342,6 +1338,8 @@ pub struct PlaySession {
     pub client_tag: String,
     /// Stable monotonic ID per connected client slot (`1`, `2`, `3`, …).
     pub client_ids: Vec<u64>,
+    /// Yielding non-parallel client evals pinned by chunk id to client_id.
+    pub(crate) client_evals: rustc_hash::FxHashMap<u64, u64>,
     /// Next player number to assign when a client joins via "Add Client".
     pub next_client_number: usize,
     /// Player names per client slot (used in multi-client mode).
@@ -1411,7 +1409,6 @@ impl PlaySession {
             npcs: Default::default(),
             own_client: Default::default(),
             own_tables_at: None,
-            gui_character: None,
             owner_sent: HashMap::new(),
             mode,
             authority: Default::default(),
@@ -1513,6 +1510,7 @@ impl PlaySession {
             client_windows: Vec::new(),
             client_tag: "Client".to_string(),
             client_ids: Vec::new(),
+            client_evals: Default::default(),
             next_client_number: 1,
             client_names: Vec::new(),
             client_user_ids: Vec::new(),
@@ -1593,7 +1591,6 @@ impl PlaySession {
             camera_relative: std::mem::replace(&mut self.camera_relative, incoming.camera_relative),
             camera_scriptable: std::mem::replace(&mut self.camera_scriptable, incoming.camera_scriptable),
             vehicle_keys: std::mem::replace(&mut self.vehicle_keys, incoming.vehicle_keys),
-            gui_character: std::mem::replace(&mut self.gui_character, incoming.gui_character),
             owner_sent: std::mem::replace(&mut self.owner_sent, incoming.owner_sent),
             own_client: std::mem::replace(&mut self.own_client, incoming.own_client),
             client_tag: std::mem::replace(&mut self.client_tag, incoming.client_tag),
@@ -3256,7 +3253,6 @@ impl Game {
                 camera_relative: false,
                 camera_scriptable: false,
                 vehicle_keys: None,
-                gui_character: None,
                 owner_sent: HashMap::new(),
                 own_client: Default::default(),
                 client_tag: if multi_client {
@@ -3801,7 +3797,6 @@ impl Game {
                 s.camera_relative = false;
                 s.camera_scriptable = false;
                 s.vehicle_keys = None;
-                s.gui_character = None;
                 s.owner_sent.clear();
                 s.own_client = Default::default();
                 s.client_tag = name.clone();
@@ -3851,7 +3846,6 @@ impl Game {
                     camera_relative: false,
                     camera_scriptable: false,
                     vehicle_keys: None,
-                    gui_character: None,
                     owner_sent: HashMap::new(),
                     own_client: Default::default(),
                     client_tag: name.clone(),
@@ -4055,7 +4049,6 @@ impl Game {
                 s.camera_relative = false;
                 s.camera_scriptable = false;
                 s.vehicle_keys = None;
-                s.gui_character = None;
                 s.owner_sent.clear();
                 s.own_client = Default::default();
                 s.sa_input_queue.clear();
@@ -4904,7 +4897,8 @@ impl Game {
                 }
                 // A joining client's camera is Fixed, whatever the edit
                 // camera was saved as, until its first character makes it
-                // Custom (REE loopback camera_spawn "start: Fixed nil").
+                // Custom (REE loopback camera_spawn "start: Fixed nil"),
+                // unless a script gives it a subject before that.
                 if let Some(Variant::Ref(cam)) = cdoc.prop(ws, "CurrentCamera") {
                     if let Some(i) = cdoc.dom.get_by_ref_mut(cam) {
                         i.properties.insert(
@@ -6543,6 +6537,17 @@ impl Game {
 
         // A new Backpack on each spawn (refill_backpack).
         let first = self.play.as_ref().is_some_and(|s| s.spawns == 0);
+        // (a character set by a script has already filled the PlayerGui)
+        let first_gui = first
+            && !self
+                .with_side(Side::Server, |rt, _, _| {
+                    rt.lua
+                        .globals()
+                        .get::<mlua::Function>("__rs_player_gui_spawned")
+                        .and_then(|f| f.call::<bool>(rt.inst(player)))
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
         if let Some(s) = self.play.as_mut() {
             s.initial_spawn_frames = None;
             s.spawns += 1;
@@ -6622,6 +6627,8 @@ impl Game {
         // Publish the rig and Character ref before spawn callbacks can add children
         // to the rig. Such children follow the rig into the client replica.
         self.record(RepOp::Parent(m));
+        // (for the client's camera, world_camera.rs `follow`)
+        self.record(RepOp::Event(m, "CharacterEntered"));
         self.record(RepOp::Prop(player, "Character".into()));
         let server_scripts = self.server_scripts(Some(m));
         let spawned = self.doc.dom.descendants_of(m).map(|i| i.referent()).collect();
@@ -6661,7 +6668,7 @@ impl Game {
             .unwrap_or_default();
         // The Character change has reached the client: its own PlayerGui
         // resets now, before its CharacterAdded.
-        self.reset_client_player_gui(player, m);
+        self.reset_client_player_gui(player);
         let (cplayer, cmodel) = match self.play.as_ref() {
             Some(s) => (s.map.s2c.get(&player).copied(), s.map.s2c.get(&m).copied()),
             None => (None, None),
@@ -6678,51 +6685,7 @@ impl Game {
                     Some(client_scripts(cd, &under))
                 })
                 .unwrap_or_default();
-            // The client's camera follows the new character's Humanoid.
-            let chum = self
-                .play
-                .as_ref()
-                .and_then(|s| s.map.s2c.get(&humanoid).copied());
-            let ccam = self
-                .play
-                .as_ref()
-                .and_then(|s| s.other_doc.as_ref())
-                .and_then(
-                    |cd| match cd.workspace().and_then(|ws| cd.prop(ws, "CurrentCamera")) {
-                        Some(Variant::Ref(c)) if cd.exists(c) => Some(c),
-                        _ => None,
-                    },
-                );
             self.with_side(Side::Client, |rt, _, _| {
-                if let (Some(cam), Some(h)) = (ccam, chum) {
-                    // The new Humanoid becomes the subject at the first load
-                    // and, later, for the camera types that follow one
-                    // (Attach, Track, Follow, Custom); Fixed, Watch, Orbital
-                    // and Scriptable keep theirs (REE loopback camera_respawn
-                    // "Fixed with humanoid: Fixed an old Humanoid").
-                    let follows = rt.world_mut().is_some_and(|w| {
-                        matches!(rustudio_render::scene::enum_u32(w.d().prop(cam, "CameraType")), Some(1 | 3 | 4 | 5))
-                    });
-                    if first || follows {
-                        rt.set(cam, "CameraSubject", rt.inst(h));
-                    }
-                    if first {
-                        // In Studio Play, the client's first character load (when
-                        // CameraSubject was nil, e.g. CharacterAutoLoads = false)
-                        // resets CurrentCamera.CameraType back to Custom so the
-                        // default camera controller follows the new character even
-                        // if a pre-spawn loading script set Scriptable, after the
-                        // subject (REE loopback camera_spawn "+0 CameraSubject
-                        // Humanoid in Player", "+0 CameraType Custom").
-                        rt.apply_prop(
-                            cam,
-                            "CameraType",
-                            Variant::Enum(rbx_dom_weak::types::Enum::from_u32(
-                                mech::CAMERA_TYPE_CUSTOM,
-                            )),
-                        );
-                    }
-                }
                 player_signal(rt, cp, PlayerSignal::CharacterAdded, cm);
                 rt.dispatch();
             });
@@ -6761,7 +6724,7 @@ impl Game {
             Some(Variant::Ref(cur)) if cur.is_some() && cur != m
         );
         if !replaced_during_spawn {
-            let gui_copies = self.reset_player_gui(player, first);
+            let gui_copies = self.reset_player_gui(player, first_gui);
             self.replicate_now();
             if let Some(cp) = cplayer {
                 self.start_client_gui(cp, &gui_copies);
@@ -7032,6 +6995,8 @@ impl Game {
     /// ResetOnSpawn false (a Folder too, made by a script or copied); the
     /// first spawn keeps what scripts made before it. Then StarterGui's
     /// children are copied in (a ResetOnSpawn false gui only the first time).
+    /// With StarterGui.ResetPlayerGuiOnSpawn off, only the first spawn does
+    /// anything.
     /// Server Scripts in the copies start now; returns the copies for the
     /// client, whose LocalScripts start after its CharacterAdded.
     fn reset_player_gui(&mut self, player: Ref, first: bool) -> Vec<Ref> {
@@ -7042,6 +7007,14 @@ impl Game {
         ) else {
             return Vec::new();
         };
+        self.with_side(Side::Server, |rt, _, _| {
+            if let Some(mut w) = rt.world_mut() {
+                w.gui_spawned.insert(player);
+            }
+        });
+        if !first && !replicate::resets_player_gui(&self.doc) {
+            return Vec::new();
+        }
         let old: Vec<Ref> = self
             .doc
             .dom
@@ -7052,7 +7025,7 @@ impl Game {
             .filter(|c| !first && !kept_on_spawn(&self.doc, *c))
             .collect();
         self.with_side(Side::Server, |rt, _, _| {
-            for c in &old {
+            for c in old.iter().rev() {
                 rt.apply_destroy(*c);
             }
         });
@@ -7077,38 +7050,23 @@ impl Game {
         copies
     }
 
-    /// The client's own PlayerGui reset, done as a Roblox client does it:
-    /// the moment the server's Player.Character change reaches it, before
-    /// its CharacterAdded fires: from the second character on, while
-    /// StarterGui.ResetPlayerGuiOnSpawn is on, it destroys every child that
-    /// isn't a LayerCollector with ResetOnSpawn false [verified: matches
-    /// Roblox]. What a CharacterAdded handler
-    /// or a GUI script puts in PlayerGui from then on stays; done after
-    /// CharacterAdded, the reset destroyed a HUD such a handler had just
-    /// cloned in.
-    fn reset_client_player_gui(&mut self, player: Ref, m: Ref) {
-        let Some(s) = self.play.as_mut() else { return };
-        match s.gui_character.replace(m) {
-            Some(seen) if seen != m => {}
-            _ => return,
-        }
-        let root = self.doc.dom.root_ref();
-        let reset = !self
-            .doc
-            .find_child(root, "StarterGui")
-            .is_some_and(|sg| matches!(self.doc.prop(sg, "ResetPlayerGuiOnSpawn"), Some(Variant::Bool(false))));
-        let Some(gone) = self.play.as_ref().filter(|_| reset).and_then(|s| {
+    /// Resets the client's own PlayerGui for a loaded character
+    /// (`Runtime::reset_own_player_gui`) when its Player.Character change
+    /// reaches the client, before CharacterAdded. Any later, and it would
+    /// destroy a GUI that a CharacterAdded handler had just cloned in. The
+    /// server hasn't reset its own yet, so everything a spawn doesn't keep is
+    /// removed.
+    fn reset_client_player_gui(&mut self, player: Ref) {
+        let Some((cp, gone)) = self.play.as_ref().and_then(|s| {
             let cd = s.other_doc.as_ref()?;
-            let pg = cd.find_child(*s.map.s2c.get(&player)?, "PlayerGui")?;
-            let children = cd.dom.get_by_ref(pg)?.children().to_vec();
-            Some(children.into_iter().filter(|c| !kept_on_spawn(cd, *c)).collect::<Vec<Ref>>())
+            let cp = *s.map.s2c.get(&player)?;
+            let children = cd.dom.get_by_ref(cd.find_child(cp, "PlayerGui")?)?.children().to_vec();
+            Some((cp, children.into_iter().filter(|c| !kept_on_spawn(cd, *c)).collect::<Vec<Ref>>()))
         }) else {
             return;
         };
         self.with_side(Side::Client, |rt, _, _| {
-            for c in gone {
-                rt.apply_destroy(c);
-            }
+            rt.reset_own_player_gui(cp, gone);
             rt.dispatch();
         });
     }
@@ -9634,10 +9592,14 @@ impl Game {
         }
         {
             let _s = rustudio_core::bench::scope("p2b_lua_pre");
+            for &(idx, _) in &hum_outs {
+                self.swap_client(idx);
+                self.hum_roots_seen();
+            }
             self.lua_pre_physics(mode, dt, 1);
         }
         // The clients' writes to their characters in Stepped / PreSimulation (a mover's
-        // value, AssemblyLinearVelocity) are this frame's (probe T26_presim_*).
+        // value, AssemblyLinearVelocity, a new CFrame) are this frame's (probe T26_presim_*).
         if !hum_outs.is_empty() {
             let _s = rustudio_core::bench::scope("p2_client_writes");
             if let Some(s) = self.play.as_mut() {
@@ -9647,6 +9609,7 @@ impl Game {
                 self.swap_client(idx);
                 if let Some(model) = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model) {
                     self.hum_client_writes(model);
+                    self.hum_stepped_root_write(model);
                 }
             }
         }
@@ -10209,13 +10172,26 @@ impl Game {
         let waiting_for_avatar = false;
         for idx in 0..client_count {
             self.swap_client(idx);
-            let (due, reload_me) = self.play.as_ref().map_or((false, false), |s| {
+            let (due, loads) = self.play.as_ref().map_or((false, Vec::new()), |s| {
                 let due = s.respawn_at.is_some_and(|t| s.time >= t);
-                let reload_me = reload.contains(&s.player) || (client_count == 1 && !reload.is_empty());
-                (due, reload_me)
+                let loads: Vec<(Ref, u64)> = reload
+                    .iter()
+                    .copied()
+                    .filter(|&(p, _)| client_count == 1 || p == s.player)
+                    .collect();
+                (due, loads)
             });
-            if due || reload_me {
+            if due || !loads.is_empty() {
                 self.respawn();
+            }
+            if !loads.is_empty() {
+                // (what LoadCharacter waits for with immediate signals)
+                self.with_side(Side::Server, |rt, _, _| {
+                    for (player, seq) in loads {
+                        rt.fire(player, "__rs_character_loaded", vec![Value::Integer(seq as i64)]);
+                    }
+                    rt.dispatch();
+                });
             }
             let initial_due = self.play.as_mut().is_some_and(|s| {
                 let Some(frames) = s.initial_spawn_frames.as_mut() else { return false };
@@ -11394,7 +11370,7 @@ impl Game {
             let client_hum_part = |r: Ref| {
                 s.client_sim
                     .physics()
-                    .is_some_and(|p| p.hums.of_part.contains_key(&r))
+                    .is_some_and(|p| p.in_humanoid(r))
             };
             let own: HashSet<Ref> =
                 s.physics.skip.iter().filter_map(|r| s.map.s2c.get(r).copied()).collect();
@@ -11814,15 +11790,6 @@ fn apply_guest_camera_yaw_in_doc(
     true
 }
 
-/// LocalScripts (and RunContext=Client Scripts) under the given client instances.
-/// What a character spawn leaves in PlayerGui: a LayerCollector (ScreenGui,
-/// BillboardGui, SurfaceGui) with ResetOnSpawn false. Everything else there
-/// goes (measured in Studio Play, a script's Folder too).
-fn kept_on_spawn(d: &Document, r: Ref) -> bool {
-    d.class_of(r).is_some_and(|c| doc::is_a(&c, "LayerCollector"))
-        && matches!(d.prop(r, "ResetOnSpawn"), Some(Variant::Bool(false)))
-}
-
 /// Starts, on threads of their own, what Play's client waits on as its
 /// CoreScripts start (the decoded patch and their first web answers), so a
 /// Play started later finds them ready: while a window makes its GPU device
@@ -11924,6 +11891,7 @@ fn load_core_scripts(cdoc: &mut Document) -> Result<(rustudio_core::core_scripts
     Ok((installed, note))
 }
 
+/// LocalScripts (and RunContext=Client Scripts) under the given client instances.
 fn client_scripts(cd: &Document, under: &[Option<Ref>]) -> Vec<Ref> {
     let mut out = Vec::new();
     for u in under.iter().flatten() {
@@ -14310,6 +14278,88 @@ mod client_start_order_tests {
         );
     }
 
+    /// When a server script respawns a player by setting Player.Character, the
+    /// client's own PlayerGui resets too, as it does for LoadCharacter and
+    /// before CharacterAdded fires (measured in Studio Play 2026-12-22). GUIs
+    /// made by a LocalScript used to stay for good.
+    #[test]
+    fn a_character_a_script_sets_resets_the_clients_player_gui() {
+        const LOAD: &str = "game:GetService('Players'):GetPlayers()[1]:LoadCharacter()";
+        const SET: &str = r#"
+            local p = game:GetService("Players"):GetPlayers()[1]
+            p.Character.Archivable = true
+            local new = p.Character:Clone()
+            new.Parent = workspace
+            p.Character = new
+        "#;
+        const CLEAR_THEN_SET: &str = r#"
+            local p = game:GetService("Players"):GetPlayers()[1]
+            p.Character.Archivable = true
+            local new = p.Character:Clone()
+            p.Character = nil
+            new.Parent = workspace
+            p.Character = new
+        "#;
+        const SET_THEN_PARENT: &str = r#"
+            local p = game:GetService("Players"):GetPlayers()[1]
+            p.Character.Archivable = true
+            local new = p.Character:Clone()
+            p.Character = new
+            new.Parent = workspace
+        "#;
+        for (case, respawns) in [
+            ("set", &[SET][..]),
+            ("cleared, then set", &[CLEAR_THEN_SET][..]),
+            ("cleared, then set, then loaded", &[CLEAR_THEN_SET, LOAD][..]),
+            ("set, then parented", &[SET_THEN_PARENT][..]),
+            ("set, then loaded", &[SET, LOAD][..]),
+            ("loaded, then set", &[LOAD, SET][..]),
+        ] {
+            let mut game = Game::new(None);
+            game.start_play_joined();
+            tick(&mut game, 30);
+            assert_eq!(
+                game.run_luau(Side::Client, r#"
+                    local lp = game:GetService("Players").LocalPlayer
+                    _G.log = {}
+                    lp.CharacterRemoving:Connect(function()
+                        table.insert(_G.log, "removing " .. tostring(lp.PlayerGui:FindFirstChild("Hud") ~= nil))
+                    end)
+                    lp.CharacterAdded:Connect(function()
+                        table.insert(_G.log, "added " .. tostring(lp.PlayerGui:FindFirstChild("Hud") ~= nil))
+                        local g = Instance.new("ScreenGui"); g.Name = "FromAdded"; g.Parent = lp.PlayerGui
+                    end)
+                    local k = Instance.new("ScreenGui"); k.Name = "Keeps"; k.ResetOnSpawn = false; k.Parent = lp.PlayerGui
+                "#),
+                None
+            );
+            for respawn in respawns {
+                assert_eq!(
+                    game.run_luau(Side::Client, r#"
+                        _G.log = {}
+                        local g = Instance.new("ScreenGui"); g.Name = "Hud"
+                        g.Parent = game:GetService("Players").LocalPlayer.PlayerGui
+                    "#),
+                    None
+                );
+                assert_eq!(game.run_luau(Side::Server, respawn), None, "{case}");
+                tick(&mut game, 30);
+                let check = format!(
+                    r#"
+                    local pg = game:GetService("Players").LocalPlayer.PlayerGui
+                    local function n(name) local k = 0 for _, c in pg:GetChildren() do if c.Name == name then k += 1 end end return k end
+                    local log = table.concat(_G.log, ", ")
+                    assert(n("Hud") == 0, "{case}: Hud stayed: " .. log)
+                    assert(n("Keeps") == 1, "{case}: Keeps was removed")
+                    assert(n("FromAdded") == 1, "{case}: FromAdded left: " .. n("FromAdded"))
+                    assert(log:match("^removing %a+, added false$"), "{case}: " .. log)
+                    "#
+                );
+                assert_eq!(game.run_luau(Side::Client, &check), None);
+            }
+        }
+    }
+
     /// What a client's CharacterAdded handler puts in PlayerGui survives the
     /// respawn: the client's own PlayerGui reset runs as the Character
     /// change reaches it, before CharacterAdded fires (as in Roblox), not
@@ -15906,6 +15956,198 @@ mod respawn_gui_tests {
                 assert(cam.CameraType == Enum.CameraType.Scriptable, 'respawn should preserve Scriptable, got ' .. tostring(cam.CameraType))"#,
             ),
             None
+        );
+    }
+
+    /// The client's camera moves to a character whose Humanoid comes into the
+    /// Workspace after it became the Character, and to any new character while
+    /// it has no subject. One that was parented first leaves it on the old one
+    /// (world_camera.rs `follow`). [measured in Studio Play 2026-12-24]
+    #[test]
+    fn camera_follows_the_characters_studio_follows() {
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game| {
+            for _ in 0..10 {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        // `on_join` is what a server script does with a new player `p`.
+        let start = |on_join: &str, streaming: bool| {
+            let mut game = Game::new(None);
+            let root = game.doc.dom.root_ref();
+            let players = game.doc.find_child(root, "Players").unwrap();
+            game.doc.set_prop_live(players, rbx_dom_weak::ustr("CharacterAutoLoads"), Variant::Bool(false));
+            let ws = game.doc.workspace().unwrap();
+            game.doc.set_prop_live(ws, rbx_dom_weak::ustr("StreamingEnabled"), Variant::Bool(streaming));
+            // (so a character that was replaced stays, `PlayerCharacterDestroyBehavior` Disabled)
+            game.doc.set_prop_live(
+                ws,
+                rbx_dom_weak::ustr("PlayerCharacterDestroyBehavior"),
+                Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)),
+            );
+            game.doc.dom.insert(ws, InstanceBuilder::new("Part").with_name("Pointer").with_property("Anchored", true));
+            // A place that isn't on the client while streaming is on.
+            let arena = InstanceBuilder::new("Model")
+                .with_name("Arena")
+                .with_property("ModelStreamingMode", rbx_dom_weak::types::Enum::from_u32(1));
+            let arena = game.doc.dom.insert(ws, arena);
+            let far = rbx_dom_weak::types::Vector3::new(9000.0, 0.0, 0.0);
+            let far = rbx_dom_weak::types::CFrame::new(far, rbx_dom_weak::types::Matrix3::identity());
+            game.doc.dom.insert(arena, InstanceBuilder::new("Part").with_property("Anchored", true).with_property("CFrame", far));
+            let sss = game.doc.find_child(root, "ServerScriptService").unwrap();
+            let source = format!(
+                r#"
+                local made = 0
+                function _G.model()
+                    made += 1
+                    local m = Instance.new("Model")
+                    m.Name = "Model" .. made
+                    local root = Instance.new("Part")
+                    root.Name = "HumanoidRootPart"
+                    root.Anchored = true
+                    root.Parent = m
+                    m.PrimaryPart = root
+                    Instance.new("Humanoid").Parent = m
+                    return m
+                end
+                game:GetService("Players").PlayerAdded:Connect(function(p)
+                    {on_join}
+                end)
+                "#
+            );
+            game.doc.dom.insert(sss, InstanceBuilder::new("Script").with_property("Source", source));
+            game.start_play_joined();
+            assert!(game.is_playing());
+            game
+        };
+        // The camera's type, and whose Humanoid its subject is.
+        let expect = |game: &mut Game, want: &str, step: &str| {
+            let name = r#"local c = game:GetService("Players"):GetPlayers()[1].Character
+                workspace:SetAttribute("Character", c and c.Name)"#;
+            assert_eq!(game.run_luau(Side::Server, name), None);
+            tick(game);
+            let code = format!(
+                r#"local cam, c = workspace.CurrentCamera, game:GetService("Players").LocalPlayer.Character
+                local server = workspace:GetAttribute("Character")
+                if server and (not c or c.Name ~= server) then error("the client's Character is " .. tostring(c) .. ", not " .. server, 0) end
+                local s = cam.CameraSubject
+                local whose = if s and s:IsA("Humanoid") then (if s.Parent == c then "new" else "old") else tostring(s)
+                local got = cam.CameraType.Name .. " " .. whose
+                if got ~= "{want}" then error(got, 0) end"#
+            );
+            assert_eq!(game.run_luau(Side::Client, &code), None, "expected {want} after {step}");
+        };
+        // (what a LocalScript does, then the server, and the camera after that)
+        let run = |game: &mut Game, steps: &[(&str, &str, &str)]| {
+            for (i, (local, server, want)) in steps.iter().enumerate() {
+                let local = format!(
+                    r#"local cam, pointer = workspace.CurrentCamera, workspace:WaitForChild("Pointer")
+                    local lp = game:GetService("Players").LocalPlayer
+                    local char = lp.Character
+                    local own = char and char:FindFirstChildOfClass("Humanoid")
+                    local function no_subject(type)
+                        local c = Instance.new("Camera")
+                        c.CameraType = type
+                        c.Parent = workspace
+                        workspace.CurrentCamera = c
+                    end
+                    {local}"#
+                );
+                assert_eq!(game.run_luau(Side::Client, &local), None, "step {i}");
+                tick(game);
+                let code = format!(r#"local p = game:GetService("Players"):GetPlayers()[1] {server}"#);
+                assert_eq!(game.run_luau(Side::Server, &code), None, "step {i}");
+                tick(game);
+                expect(game, want, &format!("step {i}: {local} / {server}"));
+            }
+        };
+        const SET: &str = "local m = _G.model() m.Parent = workspace p.Character = m";
+        const SET_THEN_PARENT: &str = "local m = _G.model() p.Character = m m.Parent = workspace";
+        const LOAD: &str = "p:LoadCharacter()";
+        // A script that replaces a loaded character from CharacterAdded.
+        const SWAP: &str = "p.CharacterAdded:Connect(function(loaded)
+            if not _G.swap then return end
+            _G.swap = false
+            local m = _G.model() m.Parent = workspace p.Character = m
+            _G.loaded = loaded loaded.Parent = game.ReplicatedStorage
+        end)";
+        const STORE: &str = "p.Character.Parent = game.ReplicatedStorage";
+        const BACK: &str = "p.Character.Parent = workspace";
+        const NEW_HUMANOID: &str = "p.Character.Humanoid:Destroy() Instance.new('Humanoid').Parent = p.Character";
+
+        for streaming in [false, true] {
+            let mut game = start(SWAP, streaming);
+            expect(&mut game, "Fixed nil", "the join");
+            run(
+                &mut game,
+                &[
+                    ("cam.CameraType = Enum.CameraType.Scriptable", SET, "Custom new"),
+                    ("", SET, "Custom old"),
+                    ("", SET_THEN_PARENT, "Custom new"),
+                    ("", "local m = _G.model() m.Parent = workspace task.wait(0.05) p.Character = m", "Custom old"),
+                    ("cam.CameraSubject = own", "local m = _G.model() p.Character = nil m.Parent = workspace p.Character = m", "Custom old"),
+                    ("cam.CameraSubject = own", "local m = _G.model() p.Character:Destroy() m.Parent = workspace p.Character = m", "Custom old"),
+                    ("cam.CameraSubject = pointer", LOAD, "Custom new"),
+                    ("", "_G.swap = true p:LoadCharacter()", "Custom old"),
+                    ("", "_G.loaded.Parent = workspace p.Character = _G.loaded", "Custom old"),
+                    // (a model the client already has)
+                    ("cam.CameraSubject = own", "_G.known = _G.model() _G.known.Parent = game.ReplicatedStorage", "Custom new"),
+                    ("", "p.Character = nil _G.known.Parent = workspace p.Character = _G.known", "Custom old"),
+                    ("", "local m = _G.model() m.Parent = game.ReplicatedStorage p.Character = m", "Custom old"),
+                    ("", BACK, "Custom new"),
+                    (
+                        &format!("assert(not {streaming} or not workspace:FindFirstChild('Arena'), 'Arena is here')"),
+                        "local m = _G.model() p.Character = m m.Parent = workspace.Arena",
+                        "Custom new",
+                    ),
+                    // (a camera with no subject, and the character moves)
+                    ("no_subject('Scriptable')", "p.Character.Parent = Instance.new('Folder', workspace)", "Scriptable nil"),
+                    ("", STORE, "Scriptable nil"),
+                    ("", BACK, "Scriptable nil"),
+                    ("", NEW_HUMANOID, "Scriptable nil"),
+                    ("", SET, "Custom new"),
+                    ("no_subject('Custom')", STORE, "Custom nil"),
+                    ("", BACK, "Custom new"),
+                    ("no_subject('Custom')", NEW_HUMANOID, "Custom new"),
+                    // (the other camera types)
+                    ("cam.CameraType = Enum.CameraType.Attach", LOAD, "Attach new"),
+                    ("cam.CameraType = Enum.CameraType.Track", SET_THEN_PARENT, "Track new"),
+                    ("cam.CameraType = Enum.CameraType.Follow", LOAD, "Follow new"),
+                    ("cam.CameraType = Enum.CameraType.Fixed", SET_THEN_PARENT, "Fixed old"),
+                    ("cam.CameraType = Enum.CameraType.Orbital cam.CameraSubject = own", LOAD, "Orbital old"),
+                    ("cam.CameraType = Enum.CameraType.Watch cam.CameraSubject = pointer", SET_THEN_PARENT, "Watch Pointer"),
+                    ("cam.CameraType = Enum.CameraType.Scriptable", LOAD, "Scriptable Pointer"),
+                    // (a Humanoid that comes later, and a second one)
+                    ("cam.CameraType = Enum.CameraType.Custom", "local m = _G.model() m.Humanoid:Destroy() p.Character = m m.Parent = workspace", "Custom Pointer"),
+                    ("no_subject('Scriptable')", "Instance.new('Humanoid').Parent = p.Character", "Custom new"),
+                    ("cam.CameraSubject = pointer", "local h = Instance.new('Humanoid') h.Name = 'Second' h.Parent = p.Character", "Custom Pointer"),
+                    // (a LocalScript's own moves)
+                    ("char.Parent = nil char.Parent = workspace", "", "Custom new"),
+                    ("local m = char:Clone() m.Parent = workspace lp.Character = m", "", "Custom old"),
+                    ("local m = char:Clone() lp.Character = m m.Parent = workspace", "", "Custom new"),
+                ],
+            );
+        }
+
+        // The first character, set as the player joins or after a script has
+        // given the camera a subject.
+        let mut game = start(SET, false);
+        tick(&mut game);
+        expect(&mut game, "Custom new", "PlayerAdded");
+        for server in [SET, LOAD] {
+            let mut game = start("", false);
+            run(&mut game, &[("cam.CameraType = Enum.CameraType.Scriptable cam.CameraSubject = pointer", server, "Scriptable Pointer")]);
+        }
+        // Set by a LocalScript, and outside the Workspace without a Humanoid.
+        let mut game = start("", false);
+        run(&mut game, &[("local m = Instance.new('Model') Instance.new('Humanoid').Parent = m m.Parent = workspace lp.Character = m", "", "Custom new")]);
+        let mut game = start("", false);
+        run(
+            &mut game,
+            &[
+                ("", "local m = _G.model() m.Humanoid:Destroy() m.Parent = game.ReplicatedStorage p.Character = m", "Fixed nil"),
+                ("", "Instance.new('Humanoid').Parent = p.Character", "Custom new"),
+            ],
         );
     }
 

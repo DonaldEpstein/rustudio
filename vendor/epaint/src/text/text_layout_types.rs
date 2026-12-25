@@ -533,6 +533,11 @@ pub struct TextFormat {
     #[cfg_attr(feature = "serde", serde(default))]
     pub outline: Option<GlyphOutline>,
 
+    /// rustudio: when above 0, each glyph is drawn blurred by a Gaussian of
+    /// this standard deviation, in points (a `UIShadow` on text).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub blur: f32,
+
     /// rustudio: the application's glyph advances for a
     /// [`Self::studio_text_size`] section (see [`StudioAdvance`]). Without it
     /// each advance is FreeType's, rounded to a whole device px on its own.
@@ -605,6 +610,7 @@ impl Default for TextFormat {
             valign: Align::BOTTOM,
             studio_text_size: None,
             outline: None,
+            blur: 0.0,
             studio_advance: None,
         }
     }
@@ -656,6 +662,7 @@ impl core::hash::Hash for TextFormat {
             valign,
             studio_text_size,
             outline,
+            blur,
             studio_advance,
         } = self;
         font_id.hash(state);
@@ -673,6 +680,7 @@ impl core::hash::Hash for TextFormat {
         valign.hash(state);
         studio_text_size.map(emath::OrderedFloat).hash(state);
         outline.hash(state);
+        emath::OrderedFloat(*blur).hash(state);
         studio_advance.hash(state);
     }
 }

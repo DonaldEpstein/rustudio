@@ -1477,7 +1477,8 @@ mod tests {
             sss,
             InstanceBuilder::new("Script").with_name("T").with_property(
                 "Source",
-                r#"
+                // (level 1: the stack names `spin`'s caller, which -O2 inlines)
+                r#"--!optimize 1
                 local done = {}
                 local function spin(t) local s = os.clock() while os.clock() - s < t do end end
                 local function busy(name, t)

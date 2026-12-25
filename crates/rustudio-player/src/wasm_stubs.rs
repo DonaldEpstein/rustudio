@@ -637,6 +637,21 @@ pub mod play_worker {
         ) -> Option<R> {
             None
         }
+        pub(crate) fn local_client_in_front(&self) -> Option<u64> {
+            None
+        }
+        pub(crate) fn on_local_client<R: Send + 'static>(
+            &mut self,
+            _client_id: u64,
+            _f: impl FnOnce(&mut Game) -> R + Send + 'static,
+        ) -> Option<R> {
+            None
+        }
+        pub(crate) fn note_client_eval(&mut self, _id: u64, _client_id: u64) {}
+        pub(crate) fn client_eval(&self, _id: u64) -> Option<u64> {
+            None
+        }
+        pub(crate) fn end_client_eval(&mut self, _id: u64) {}
         pub(crate) fn begin_close_worker(&mut self) {}
         pub(crate) fn stop_play_worker(&mut self) {}
         pub(crate) fn show_worker_target(

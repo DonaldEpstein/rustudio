@@ -122,6 +122,9 @@ pub enum RepOp {
     /// A Sound's Played, Paused, Resumed or Stopped that a server's method
     /// fired: the client's copy fires it too, before the property changes
     /// that follow it (REE tools/parity/expected/loopback/sound_replication.txt).
+    /// Also two notes to the client that fire nothing by themselves, a
+    /// Player's "CharacterWrite" (`World::character_writes`) and a character
+    /// model's "CharacterEntered" (`RepMap::entered_character`).
     Event(Ref, &'static str),
     /// A server script's ParticleEmitter:Emit (its count) or :Clear (`None`).
     /// Every client repeats it on its own copy, in the order the calls were
@@ -344,6 +347,9 @@ pub struct PlayPeer {
     /// The server's Emit and Clear calls that reached this replica, in order,
     /// to pass on to the guest (`RepOp::Particles`).
     pub particles: Vec<(Ref, Option<u32>)>,
+    /// The chat lines the server delivers to this player, in order, each with
+    /// its sender's UserId and the server's channel.
+    pub chat: Vec<(i64, domains::players_chat::Outgoing)>,
     /// Preserve the distinction between explicit property writes and
     /// batched solver motion across the filtered document journal.
     pub authored_poses: HashSet<Ref>,
@@ -557,6 +563,9 @@ side {
     /// The last Character the LocalPlayer had: ContextActionService's local
     /// tool events follow it while the Character reads nil (cas_tool_event).
     pub(crate) cas_character: Option<Ref>,
+    /// The LocalPlayer's Character, if it had no Humanoid when it was set and
+    /// none has come yet (world_camera.rs `character_set`).
+    pub(crate) awaits_humanoid: Option<Ref>,
     /// The timer flush's timeout point is still open for Heartbeat
     /// (`Runtime::step_tasks`, closed by `close_open_point`).
     pub open_point: bool,
@@ -606,6 +615,20 @@ side {
     /// CharacterRemoving and CharacterAdded with it (players_chat.rs
     /// character_write).
     pub character_writes: HashSet<Ref>,
+    /// The LocalPlayer has had a Character, and its PlayerGui still has to
+    /// reset for the one that just reached this client
+    /// (`Runtime::reset_own_player_gui`).
+    pub had_character: bool,
+    pub gui_reset_due: bool,
+    /// What the reset for a `CharacterWrite` removes from PlayerGui
+    /// (`replicate::stale_player_gui`).
+    pub stale_gui: Vec<Ref>,
+    /// Players whose `PlayerGui` has already been populated on their first
+    /// spawn. Stored by `Ref` in `World` rather than a weak-keyed Luau table
+    /// so collecting an unreferenced `Player` userdata cannot forget the
+    /// initial spawn and duplicate `StarterGui` on the next `Player.Character`
+    /// write.
+    pub gui_spawned: HashSet<Ref>,
     /// Players a script took out of Players this frame, for the session to
     /// fail the InvokeClient calls waiting on them (players_chat.rs
     /// player_leaving).
@@ -696,8 +719,9 @@ side {
     /// Humanoids walking to a MoveTo point (or WalkToPoint) this side asked
     /// for: a script's move of one's root part stops the walk.
     pub walking: rustc_hash::FxHashSet<Ref>,
-    /// Players that asked for a new character (Player:LoadCharacter).
-    pub load_character: Vec<Ref>,
+    /// Players that asked for a new character (Player:LoadCharacter), paired
+    /// with a per-call sequence number so nested loads don't wake prematurely.
+    pub load_character: Vec<(Ref, u64)>,
     /// `Player:Kick` requests `(player_ref, message)` from this VM's scripts.
     /// Per VM, so a kick from a stopping session (e.g. `PlayerRemoving` ->
     /// session end -> `Kick`) or a parallel test VM can never leak into
@@ -984,19 +1008,22 @@ impl World {
         }
     }
 
+    /// The LocalPlayer (client).
+    pub fn local_player(&self) -> Option<Ref> {
+        let d = self.d();
+        d.find_child(d.dom.root_ref(), "Players").and_then(|p| match d.prop(p, "LocalPlayer") {
+            Some(Variant::Ref(lp)) if d.exists(lp) => Some(lp),
+            _ => None,
+        })
+    }
+
     /// The LocalPlayer's Character (client).
     fn local_character(&self) -> Option<Ref> {
         let d = self.d();
-        let root = d.dom.root_ref();
-        d.find_child(root, "Players")
-            .and_then(|p| match d.prop(p, "LocalPlayer") {
-                Some(Variant::Ref(lp)) if d.exists(lp) => Some(lp),
-                _ => None,
-            })
-            .and_then(|lp| match d.prop(lp, "Character") {
-                Some(Variant::Ref(c)) if d.exists(c) => Some(c),
-                _ => None,
-            })
+        self.local_player().and_then(|lp| match d.prop(lp, "Character") {
+            Some(Variant::Ref(c)) if d.exists(c) => Some(c),
+            _ => None,
+        })
     }
 
     /// Whether `r` is in the LocalPlayer's Character (client).
@@ -2498,6 +2525,7 @@ impl World {
             time_advanced_this_frame: false,
             script_timeout: None,
             cas_character: None,
+            awaits_humanoid: None,
             open_point: false,
             realtime: false,
             display_command_as_4: false,
@@ -2515,6 +2543,10 @@ impl World {
             client_tool_move: false,
             hums_left: Vec::new(),
             character_writes: HashSet::new(),
+            had_character: false,
+            gui_reset_due: false,
+            stale_gui: Vec::new(),
+            gui_spawned: HashSet::new(),
             players_left: Vec::new(),
             left_players: HashSet::new(),
             leaving_player: Ref::none(),
@@ -7183,6 +7215,13 @@ fn set_parent_opts(
         }
         if replicate {
             let (was, inside) = w.note_rep_rank(r, old);
+            // For the client's camera (`RepMap::entered_character`). Before the
+            // move, so the client knows by the time the model gets there.
+            if enters_ws && flags.has_humanoid && w.side == Side::Server && w.mode != RunMode::Edit {
+                for model in domains::world::camera::characters_with_humanoid_in(w.d(), desc_slice) {
+                    w.record(RepOp::Event(model, "CharacterEntered"));
+                }
+            }
             if was || inside {
                 w.record(RepOp::ParentTo(r, new_parent, inside));
             }
@@ -7384,6 +7423,11 @@ fn set_parent_opts(
     )?;
     for s in moved_sounds {
         domains::media::touch_sound(lua, s)?;
+    }
+    if is_client && not_edit && flags.has_humanoid {
+        // (for the server's moves, its "CharacterEntered" says so)
+        let entered = enters_ws && !matches!(pose, domains::world::part::EnterPose::Replicated);
+        domains::world::camera::humanoid_moved(lua, descendants.as_slice(), entered)?;
     }
     // After the hierarchy signals (Studio: an AncestryChanged handler on the Tool still
     // reads CanCollide true; EquipTool has returned with it false): the queued
@@ -12856,7 +12900,7 @@ fn call_method_routed(
             one(opt_ref_value(lua, found)?)
         }
         "LoadCharacter" => {
-            world(lua)?.load_character.push(this);
+            world(lua)?.load_character.push((this, 0));
             none()
         }
         // Studio's edit DataModel (measured with a plugin, 0.747): IsEdit,
@@ -14108,14 +14152,15 @@ impl Runtime {
         rustudio_core::load_trace::mark("runtime: atoms");
         crate::globals_parity::init_vm(&lua);
         rustudio_core::load_trace::mark("runtime: globals parity");
-        // Studio compiles scripts at Luau -O1 (no inlining), so Output stacks
-        // keep every frame; -O2 inlined local functions out of error stacks.
-        // Studio's other compile options:
+        // Scripts compile at the level of the VM's mode, set once the
+        // DataModel is bound (bytecode_cache::opt_level: -O2 in a session,
+        // measured in Studio). Studio's other compile options:
         // `Vector3.new` is Luau's vector constructor (the LBF_VECTOR fastcall:
         // no call into the engine for `Vector3.new(x, y, z)` with numbers),
         // and these globals stay mutable (not cached as imports).
         // (bytecode_cache::compiler: the same settings for its cached scripts;
-        // library_compiler: them too, until the VM is installed)
+        // library_compiler: them too, until the VM is installed, at the level
+        // that keeps the frames the engine's own `error(msg, 2)` counts)
         lua.set_compiler(crate::bytecode_cache::library_compiler());
         lua.set_app_data(Sched::default());
         lua.set_app_data(Signals::default());
@@ -14180,7 +14225,7 @@ impl Runtime {
         let rt = Runtime { lua, shared, callbacks };
         rustudio_core::load_trace::mark("runtime: hooks");
         rt.install(actor).map_err(|e| describe_error(&e))?;
-        rt.lua.set_compiler(crate::bytecode_cache::compiler());
+        rt.lua.set_compiler(crate::bytecode_cache::base_compiler());
         rustudio_core::load_trace::mark("runtime: installed");
         Ok(rt)
     }
@@ -16965,6 +17010,8 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 t.set_readonly(true);
             }
         }
+        let mode = world(lua)?.mode;
+        lua.set_compiler(crate::bytecode_cache::compiler_with_opt(crate::bytecode_cache::opt_level(mode)));
         Ok(())
     }
 
@@ -20112,7 +20159,8 @@ fn compile_script(lua: &Lua, r: Ref, vm: Option<&Table>) -> mlua::Result<Functio
     // Big sources compile once (the other side of Play, the next run):
     // bytecode_cache.rs.
     let t0 = Instant::now();
-    let cached = crate::bytecode_cache::get(&source);
+    let level = crate::bytecode_cache::opt_level(world(lua)?.mode);
+    let cached = crate::bytecode_cache::get(&source, level);
     let (bytes, was_cached, native) = (source.len(), cached.is_some(), native_marked(&source));
     // (NativeQueue: a --!native script loads interpreted and is built in
     // the frames after)
@@ -20791,9 +20839,28 @@ impl Runtime {
                 (old != new).then_some((old, new))
             })
             .flatten();
+        if name == "Character" {
+            if let Ok(mut w) = world(&self.lua) {
+                if w.local_player() == Some(r) {
+                    let old = match w.d().prop(r, "Character") {
+                        Some(Variant::Ref(c)) if c.is_some() => Some(c),
+                        _ => None,
+                    };
+                    w.had_character |= old.is_some();
+                    if character.is_some() && character != old {
+                        w.gui_reset_due = w.had_character;
+                        w.had_character = true;
+                    }
+                }
+            }
+        }
         if let Some((old, new)) = written {
             for (signal, c) in [("CharacterRemoving", old), ("CharacterAdded", new)] {
                 if let Some(c) = c {
+                    if signal == "CharacterAdded" {
+                        let stale = world(&self.lua).map(|mut w| std::mem::take(&mut w.stale_gui)).unwrap_or_default();
+                        self.reset_own_player_gui(r, stale);
+                    }
                     let a = self.inst(c);
                     if let Ok(mut w) = world(&self.lua) {
                         w.fire(r, signal, vec![a]);
@@ -20825,8 +20892,15 @@ impl Runtime {
             if w.d().exists(c) {
                 w.queue_scripts(c);
             }
-            if let Some(local) = w.local_character() {
+            let local = w.local_character();
+            if let Some(local) = local {
                 w.cas_character = Some(local);
+            }
+            drop(w);
+            if local == Some(c) {
+                if let Err(e) = domains::world::camera::character_set(&self.lua, c) {
+                    report(&self.lua, &e);
+                }
             }
         }
         if let (Some(h), Ok(mut w)) = (max_health, world(&self.lua)) {
@@ -21034,6 +21108,33 @@ impl Runtime {
     /// Reports an error to Output as a script error is (the plugin host).
     pub fn report_error(&self, e: &mlua::Error) {
         report(&self.lua, e);
+    }
+
+    /// Resets the client's own PlayerGui the way a Roblox client does: once a
+    /// new Character has reached it and before CharacterAdded fires, whether
+    /// the server loaded the character or a script set Player.Character. The
+    /// first Character removes nothing, and neither does any other while
+    /// StarterGui.ResetPlayerGuiOnSpawn is off. `gone` is what to remove, last
+    /// child first [measured in Studio Play 2026-12-22: LoadCharacter and a
+    /// Character write both give "Removing, -ServerMade -Folder -Hud
+    /// -SG_Resets, Added"]. What a CharacterAdded handler puts in PlayerGui
+    /// comes later and stays.
+    pub fn reset_own_player_gui(&self, player: Ref, gone: Vec<Ref>) {
+        let gone = {
+            let Ok(mut w) = world(&self.lua) else { return };
+            if w.local_player() != Some(player) || !std::mem::take(&mut w.gui_reset_due) {
+                return;
+            }
+            if !crate::replicate::resets_player_gui(w.d()) {
+                return;
+            }
+            gone
+        };
+        for c in gone.into_iter().rev() {
+            if self.world_mut().is_some_and(|w| w.d().exists(c)) {
+                self.apply_destroy(c);
+            }
+        }
     }
 
     /// Replication: the server destroyed `r` (Destroying fires here too,
@@ -23093,26 +23194,31 @@ mod tests {
         );
     }
 
-    /// An error lists its Luau frames the way Studio's Output does.
+    /// An error lists its Luau frames the way Studio's Output does. (At the
+    /// default level the two functions are inlined and have none: that Studio
+    /// inlines is measured, bytecode_cache.rs; its stack here is an estimate.)
     #[test]
     fn error_stack_lines() {
-        let out = run("local function inner()\n\terror(\"deep\")\nend\nlocal function outer()\n\tinner()\nend\nouter()\n");
-        let combined = out
-            .iter()
-            .find_map(|(lvl, s)| (*lvl == Level::Error && s.contains("Stack Begin")).then_some(s.as_str()))
-            .expect("stack");
-        let lines: Vec<&str> = combined.lines().collect();
+        let source = "local function inner()\n\terror(\"deep\")\nend\nlocal function outer()\n\tinner()\nend\nouter()\n";
+        let stack = |header: &str| {
+            let out = run(&format!("{header}\n{source}"));
+            let combined = out
+                .iter()
+                .find_map(|(lvl, s)| (*lvl == Level::Error && s.contains("Stack Begin")).then_some(s.as_str()))
+                .expect("stack");
+            combined.lines().skip(1).map(str::to_string).collect::<Vec<_>>()
+        };
         assert_eq!(
-            &lines[1..],
-            &[
+            stack("--!optimize 1"),
+            [
                 "    Stack Begin",
-                "    Script 'ServerScriptService.T', Line 2 - function inner",
-                "    Script 'ServerScriptService.T', Line 5 - function outer",
-                "    Script 'ServerScriptService.T', Line 7",
+                "    Script 'ServerScriptService.T', Line 3 - function inner",
+                "    Script 'ServerScriptService.T', Line 6 - function outer",
+                "    Script 'ServerScriptService.T', Line 8",
                 "    Stack End",
-            ],
-            "{lines:?}"
+            ]
         );
+        assert_eq!(stack(""), ["    Stack Begin", "    Script 'ServerScriptService.T', Line 3", "    Stack End"]);
     }
 
     #[test]

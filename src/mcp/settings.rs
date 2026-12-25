@@ -209,6 +209,16 @@ impl McpSettings {
         s
     }
 
+    /// Whether `file` lacks this token or session id (no file yet, or one from
+    /// before session ids). A file that can't be read is left as it is.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn identity_unsaved(&self, file: &std::path::Path) -> bool {
+        match std::fs::read_to_string(file) {
+            Ok(t) => serde_json::from_str::<McpSettings>(&t).is_ok_and(|kept| kept.token != self.token || kept.session_id != self.session_id),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub fn save(&self, file: &std::path::Path) -> Result<(), String> {
         if let Some(dir) = file.parent() {
@@ -321,6 +331,31 @@ mod tests {
         std::fs::write(&file, r#"{"enabled": true, "future": 1}"#).unwrap();
         let partial = McpSettings::load(Some(&file));
         assert!(partial.enabled && partial.port == DEFAULT_PORT && partial.token.len() == 32);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Settings from before session ids got a new one, so a new address, at
+    /// every start.
+    #[test]
+    fn an_address_made_for_old_settings_is_the_next_runs_too() {
+        let dir = std::env::temp_dir().join(format!("rustudio-mcp-identity-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("mcp.json");
+        assert!(McpSettings::load(None).identity_unsaved(&file), "no file yet");
+        std::fs::write(&file, r#"{"enabled": true, "token": "0123456789abcdef0123456789abcdef", "groups": {"live": true}}"#).unwrap();
+        let run = || {
+            let mut mcp = crate::mcp::Mcp::default();
+            mcp.load_settings(Some(file.clone()));
+            mcp.settings.clone()
+        };
+        let (first, second) = (run(), run());
+        assert_eq!(first.session_id, second.session_id);
+        assert_eq!(second.token, "0123456789abcdef0123456789abcdef");
+        assert!(second.enabled && second.groups.live);
+        // One that doesn't parse is the person's to repair.
+        std::fs::write(&file, "{ broken").unwrap();
+        run();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ broken");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

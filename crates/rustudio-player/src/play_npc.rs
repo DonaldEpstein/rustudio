@@ -782,6 +782,9 @@ impl Game {
                 }
                 if let Some(s) = self.play.as_mut() {
                     s.physics.set_humanoid_ctl(model, None);
+                    if let Some(state) = s.npcs.by_model.get(&model).map(|n| n.hum.state) {
+                        super::hum_glue::sync_loose_limbs(&mut self.doc, &mut s.physics, model, root, state, false);
+                    }
                 }
                 continue;
             }
@@ -864,26 +867,31 @@ impl Game {
                         n.posed_on = None;
                     }
                     npc_view(&self.doc, &mut s.npcs, model);
+                    let loose = s.physics.is_humanoid_articulated(model);
                     if let Some(n) = s.npcs.by_model.get_mut(&model) {
                         if let Some(view) = n.view.as_ref() {
-                            let now: HashSet<Ref> = view.parts.iter().copied().collect();
-                            let mut changed: Vec<Ref> = Vec::new();
-                            for &r in &view.parts {
-                                if s.physics.skip.insert(r) {
-                                    changed.push(r);
-                                }
-                            }
-                            for &r in &n.parts {
-                                if !now.contains(&r) {
-                                    s.physics.skip.remove(&r);
-                                    if self.doc.exists(r) {
+                            if loose {
+                                n.parts = view.parts.clone();
+                            } else {
+                                let now: HashSet<Ref> = view.parts.iter().copied().collect();
+                                let mut changed: Vec<Ref> = Vec::new();
+                                for &r in &view.parts {
+                                    if s.physics.skip.insert(r) {
                                         changed.push(r);
                                     }
                                 }
-                            }
-                            n.parts = view.parts.clone();
-                            if !changed.is_empty() {
-                                s.physics.refresh(changed);
+                                for &r in &n.parts {
+                                    if !now.contains(&r) {
+                                        s.physics.skip.remove(&r);
+                                        if self.doc.exists(r) {
+                                            changed.push(r);
+                                        }
+                                    }
+                                }
+                                n.parts = view.parts.clone();
+                                if !changed.is_empty() {
+                                    s.physics.refresh(changed);
+                                }
                             }
                         }
                     }
@@ -900,7 +908,10 @@ impl Game {
                 let Some(n) = s.npcs.by_model.get_mut(&model) else { continue };
                 let view = n.view.as_mut().expect("npc view");
                 if s.physics.is_humanoid_articulated(model) {
-                    // Articulated Ragdoll/Physics NPC: parts live in general physics.
+                    // Articulated Ragdoll/Physics NPC: parts live in general physics;
+                    // register any late-added parts so they stay attached to the ragdoll.
+                    let parts = posed(&self.doc, &view.parts);
+                    s.physics.join_loose_humanoid(model, &parts);
                 } else if !s.physics.has_humanoid(model) {
                     let parts = posed(&self.doc, &view.parts);
                     s.physics.add_humanoid(&self.doc, model, root, &parts);
@@ -1304,32 +1315,7 @@ impl Game {
                     view.applied_freefall = Some((body, freefall));
                 }
             }
-            let disabled_rig_joint = matches!(state_after, State::Ragdoll | State::PlatformStanding)
-                && super::hum_glue::has_disabled_rig_joint_in_doc(&self.doc, model, root);
-            let want_art = matches!(state_after, State::Ragdoll | State::Physics)
-                || (state_after == State::PlatformStanding && disabled_rig_joint);
-            let is_art = s.physics.is_humanoid_articulated(model);
-            if want_art {
-                let ragdoll_synth = state_after == State::Ragdoll && !disabled_rig_joint;
-                let _ = s.physics.set_humanoid_articulated(&mut self.doc, model, root, true, ragdoll_synth);
-            } else if is_art {
-                let recoupled = s.physics.set_humanoid_articulated(&mut self.doc, model, root, false, false);
-                if let Some((rxf, v_avg)) = recoupled {
-                    let parts: Vec<(Ref, Xform)> = self
-                        .doc
-                        .dom
-                        .descendants_of(model)
-                        .filter(|i| doc::is_a(&i.class, "BasePart"))
-                        .filter_map(|i| {
-                            let r = i.referent();
-                            rustudio_render::scene::xform_of(&self.doc, r).map(|x| (r, x))
-                        })
-                        .collect();
-                    s.physics.add_humanoid(&self.doc, model, root, &parts);
-                    s.physics.teleport_humanoid(model, &rxf);
-                    s.physics.set_velocity(root, v_avg);
-                }
-            }
+            super::hum_glue::sync_loose_limbs(&mut self.doc, &mut s.physics, model, root, state_after, true);
         }
         for humanoid in jump_spent {
             if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
@@ -1531,6 +1517,10 @@ impl Game {
             let prev = s.active_client;
             for idx in 0..count {
                 s.swap_client(idx);
+                let loose = s
+                    .character
+                    .as_ref()
+                    .is_some_and(|c| s.physics.is_humanoid_articulated(c.model));
                 if let Some(ch) = s.character.as_mut().filter(|c| dirty_players.contains(&c.model) && self.doc.exists(c.model)) {
                     let rig_key = rig::joints_key(&self.doc, ch.model);
                     if !ch.dead && ch.rig_key != rig_key {
@@ -1539,7 +1529,7 @@ impl Game {
                     } else {
                         ch.rig.refresh_attached(&self.doc, ch.model);
                     }
-                    if !ch.dead {
+                    if !ch.dead && !loose {
                         let now: HashSet<Ref> = ch.rig.posed_parts().collect();
                         let mut changed: Vec<Ref> = Vec::new();
                         for r in &now {
@@ -2050,6 +2040,66 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// A disabled Motor6D lets go of its limb with `EvaluateStateMachine` off
+    /// too, in whatever state the Humanoid stopped, and takes it back when it
+    /// is enabled again.
+    #[test]
+    fn a_disabled_joint_lets_go_with_the_state_machine_off() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Run, &mut (), false, None);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local floor = Instance.new("Part")
+            floor.Anchored = true
+            floor.Size = Vector3.new(100, 1, 100)
+            floor.CFrame = CFrame.new(5000, 500, 5000)
+            floor.Parent = workspace
+            local m = Instance.new("Model")
+            local function part(name, size, y)
+                local p = Instance.new("Part")
+                p.Name, p.Size, p.CFrame = name, size, CFrame.new(5000, y, 5000)
+                p.Parent = m
+                return p
+            end
+            local root = part("HumanoidRootPart", Vector3.new(2, 2, 1), 503)
+            local torso = part("Torso", Vector3.new(2, 2, 1), 503)
+            local head = part("Head", Vector3.new(1, 1, 1), 504.5)
+            local function joint(name, a, b, c0, c1)
+                local j = Instance.new("Motor6D")
+                j.Name, j.Part0, j.Part1, j.C0, j.C1 = name, a, b, c0, c1
+                j.Parent = a
+                return j
+            end
+            joint("RootJoint", root, torso, CFrame.identity, CFrame.identity)
+            local neck = joint("Neck", torso, head, CFrame.new(0, 1, 0), CFrame.new(0, -0.5, 0))
+            local h = Instance.new("Humanoid")
+            h.RequiresNeck = false
+            h.Parent = m
+            m.PrimaryPart = root
+            m.Parent = workspace
+            _G.limp = { h = h, torso = torso, head = head, neck = neck }
+        "#), None);
+        let ctx = egui::Context::default();
+        let mut run = |code: &str, frames: usize| {
+            assert_eq!(game.run_luau(Side::Server, &format!("local r = _G.limp\n{code}")), None);
+            for _ in 0..frames {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        run("", 30);
+        run("r.h.EvaluateStateMachine = false; r.neck.Enabled = false", 2);
+        run("r.head.AssemblyLinearVelocity = Vector3.new(15, 10, 0)", 60);
+        run(r#"
+            local far = (r.head.Position - r.torso.Position).Magnitude
+            assert(far > 3, "the head is still on: " .. far)
+            r.neck.Enabled = true
+            r.h.EvaluateStateMachine = true
+        "#, 30);
+        run(r#"
+            local far = (r.head.Position - r.torso.Position).Magnitude
+            assert(math.abs(far - 1.5) < 0.1, "the head is not back on: " .. far)
+        "#, 0);
     }
 
     /// A timed knockdown ragdoll using `Humanoid.PlatformStand = true` plus

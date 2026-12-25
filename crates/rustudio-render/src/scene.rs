@@ -1192,6 +1192,10 @@ impl Scene {
 
     /// The ViewportFrames drawn (a ViewportFrame scene only): parts of
     /// frames no longer drawn go, those of new ones come in.
+    pub fn has_viewport_frames(&self) -> bool {
+        self.vf_roots.as_ref().is_some_and(|r| !r.is_empty()) || !self.parts.is_empty()
+    }
+
     pub fn set_viewport_frames(&mut self, doc: &Document, roots: &HashSet<Ref>) {
         let Some(old) = self.vf_roots.as_ref() else { return };
         if old == roots {
