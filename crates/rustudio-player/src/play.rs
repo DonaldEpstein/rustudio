@@ -12451,6 +12451,103 @@ mod client_start_order_tests {
         assert!(!game.cursor_log.iter().any(|c| c.starts_with("game-grab")), "{:?}", game.cursor_log);
     }
 
+    /// First person lets go of the mouse for the same Modal buttons as Studio.
+    /// Every row was measured in Studio 0.751 by moving the mouse in first
+    /// person with that GUI up.
+    #[test]
+    fn modal_buttons_free_the_mouse_as_in_studio() {
+        const SETUP: &str = r#"
+            local gui = Instance.new("ScreenGui")
+            gui.Name = "ModalCase"
+            local function make(class, parent, props)
+                local i = Instance.new(class)
+                for k, v in props or {} do i[k] = v end
+                i.Parent = parent
+                return i
+            end
+            local none, off = UDim2.new(), UDim2.fromOffset(-5000, 100)
+            local function frame(props, class, parent)
+                local f = make(class or "Frame", parent or gui, { Size = UDim2.fromOffset(300, 200), Position = UDim2.fromOffset(100, 100) })
+                for k, v in props or {} do f[k] = v end
+                return f
+            end
+            local function button(parent, x, y, props)
+                local b = make("TextButton", parent, { Modal = true, Text = "", Size = UDim2.fromOffset(x, y) })
+                for k, v in props or {} do b[k] = v end
+            end
+        "#;
+        let cases = [
+            ("no Modal button", "button(frame(), 100, 40, { Modal = false })", false),
+            ("on screen", "button(frame(), 100, 40)", true),
+            ("off screen", "button(frame(), 100, 40, { Position = off })", false),
+            ("outside a clipping frame", "button(frame({ ClipsDescendants = true }), 100, 40, { Position = UDim2.fromOffset(500, 0) })", false),
+            ("partly clipped", "button(frame({ ClipsDescendants = true }), 100, 40, { Position = UDim2.fromOffset(250, 0) })", true),
+            ("on screen, in an off-screen frame", "button(frame({ Position = off }), 100, 40, { Position = UDim2.fromOffset(5200, 0) })", true),
+            ("no width", "button(frame(), 0, 20, { Position = UDim2.fromOffset(20, 20) })", true),
+            ("no width, off screen", "button(frame(), 0, 20, { Position = off })", false),
+            ("no width, on the edge of a clipping frame", "button(frame({ ClipsDescendants = true }), 0, 20)", false),
+            ("no size", "button(frame(), 0, 0)", true),
+            ("no size, in a Folder in a clipping frame", "button(make('Folder', frame({ ClipsDescendants = true })), 0, 0)", true),
+            ("no size, off screen", "button(frame(), 0, 0, { Position = off })", true),
+            ("no size, outside a clipping frame", "button(frame({ ClipsDescendants = true }), 0, 0, { Position = UDim2.fromOffset(500, 0) })", true),
+            ("no size, in an off-screen frame", "button(frame({ Position = off }), 0, 0)", true),
+            ("no size, in an off-screen clipping frame", "button(frame({ Position = off, ClipsDescendants = true }), 0, 0)", true),
+            ("no size, not Visible", "button(frame(), 0, 0, { Visible = false })", false),
+            ("no size, in a hidden frame", "button(frame({ Visible = false }), 0, 0)", false),
+            ("no size, in a Folder in a hidden frame", "button(make('Folder', frame({ Visible = false })), 0, 0)", false),
+            ("no size, in a disabled ScreenGui", "gui.Enabled = false; button(frame(), 0, 0)", false),
+            ("no size, in a Configuration", "button(make('Configuration', frame()), 0, 0)", false),
+            ("scrolled out of view", "button(frame({ CanvasSize = UDim2.fromOffset(0, 2000) }, 'ScrollingFrame'), 100, 40, { Position = UDim2.fromOffset(0, 1500) })", true),
+            ("in a hidden ScrollingFrame", "button(frame({ Visible = false }, 'ScrollingFrame'), 100, 40)", true),
+            ("in a ScrollingFrame in a hidden frame", "button(frame({}, 'ScrollingFrame', frame({ Visible = false })), 100, 40)", true),
+        ];
+        let mut game = Game::new(None);
+        let view = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        game.viewport_rect = view;
+        game.show_core_gui = false;
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let frame = |game: &mut Game| {
+            // First person, without needing the camera scripts.
+            game.play.as_mut().unwrap().mouse_behavior = 1;
+            let raw = egui::RawInput {
+                screen_rect: Some(view),
+                focused: true,
+                events: vec![egui::Event::PointerMoved(view.center())],
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                let resp = ui.allocate_rect(view, egui::Sense::click_and_drag());
+                game.update_game_mouse(ui.ctx(), &resp, egui::Vec2::ZERO, &[]);
+                game.draw_view_gui(&ctx, &ui.painter_at(view), view, &resp, true);
+                game.finish_view_gui(&ctx, view, 1.0 / 60.0);
+            })
+            .textures_delta
+            .clear();
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        };
+        for _ in 0..10 {
+            frame(&mut game);
+        }
+        let mut wrong = Vec::new();
+        for (name, build, frees) in cases {
+            let code = format!("{SETUP}\n{build}\ngui.Parent = game.Players.LocalPlayer.PlayerGui");
+            assert_eq!(game.run_luau(Side::Client, &code), None, "{name}");
+            for _ in 0..4 {
+                frame(&mut game);
+            }
+            if game.game_grab.is_none() != frees {
+                wrong.push(format!("{name}: {}", if frees { "still locked" } else { "freed" }));
+            }
+            assert_eq!(game.run_luau(Side::Client, "game.Players.LocalPlayer.PlayerGui.ModalCase:Destroy()"), None);
+            for _ in 0..2 {
+                frame(&mut game);
+            }
+            assert!(game.game_grab.is_some(), "locked again after {name}");
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// A right press over the game view that no GUI takes holds the mouse
     /// while MouseBehavior stays Default (the engine's right-mouse pan) and
     /// lets go when the button comes up; a Scriptable camera gets no pan.
