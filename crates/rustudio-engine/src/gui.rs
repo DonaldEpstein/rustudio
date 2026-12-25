@@ -470,6 +470,19 @@ pub fn share_channel(ch: u8) -> ShareChannel {
     ShareChannel(SHARE_CHANNEL.with(|c| c.replace(ch)))
 }
 
+/// What the GUI shares, for one of the tests that need it at a time and away
+/// from the other tests' (one that opens the in-game menu takes the others'
+/// clicks).
+#[cfg(test)]
+pub(crate) fn own_share() -> impl Drop {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    struct Own(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>, #[allow(dead_code)] ShareChannel);
+    impl Drop for Own {
+        fn drop(&mut self) {}
+    }
+    Own(ONE.lock().unwrap_or_else(|e| e.into_inner()), share_channel(2))
+}
+
 pub struct ShareChannel(u8);
 
 impl Drop for ShareChannel {
@@ -6800,6 +6813,7 @@ mod calibrate {
     fn oswald_width() {
         let path = rustudio_core::assets::content_dir().join("fonts/Oswald-Regular.ttf");
         let Ok(bytes) = std::fs::read(&path) else {
+            rustudio_core::test_files::skip("Roblox Studio's fonts");
             return;
         };
         let ctx = egui::Context::default();
@@ -6832,6 +6846,7 @@ mod calibrate {
     fn fallback_color_emoji_and_bidi_metrics() {
         let ss_path = rustudio_core::assets::content_dir().join("fonts/SourceSansPro-Regular.ttf");
         let Ok(ss_bytes) = std::fs::read(&ss_path) else {
+            rustudio_core::test_files::skip("Roblox Studio's fonts");
             return;
         };
         let ctx = egui::Context::default();
@@ -7935,7 +7950,7 @@ mod ui_fix_tests {
             && rustudio_core::assets::resolve("rbxasset://fonts/FredokaOne-Regular.ttf", None)
                 .is_some_and(|p| p.is_file());
         if !has_fredoka {
-            eprintln!("no Studio FredokaOne font installed: test skipped");
+            rustudio_core::test_files::skip("Roblox Studio's fonts");
             return;
         }
         let ctx = egui::Context::default();

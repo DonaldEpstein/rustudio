@@ -17,6 +17,9 @@
 //!
 //! `src/main.rs` is the GUI entry point and calls [`run`].
 
+#[cfg(test)]
+rustudio_core::isolate_tests!();
+
 pub mod addons;
 pub mod android_bridge;
 pub mod anim_editor;

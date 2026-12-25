@@ -13204,7 +13204,7 @@ mod client_start_order_tests {
     #[test]
     fn multi_touch_jump_and_camera_dont_stick() {
         let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if rustudio_core::default_scripts::studio_dir().is_none() {
+        if !rustudio_core::test_files::has_studio() {
             return;
         }
         let mut game = pad_game(Some("iphone_14"));
@@ -13487,7 +13487,7 @@ mod client_start_order_tests {
     #[test]
     fn mobile_dynamic_thumbstick_re_touch_and_multitouch_camera_stay_synced() {
         let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if rustudio_core::default_scripts::studio_dir().is_none() {
+        if !rustudio_core::test_files::has_studio() {
             return;
         }
         let mut game = pad_game(Some("iphone_14"));
@@ -13620,7 +13620,7 @@ mod client_start_order_tests {
     #[test]
     fn multi_touch_tap_activates_equipped_tool() {
         let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if rustudio_core::default_scripts::studio_dir().is_none() {
+        if !rustudio_core::test_files::has_studio() {
             return;
         }
         let mut game = pad_game(Some("iphone_14"));
@@ -13710,7 +13710,7 @@ mod client_start_order_tests {
     fn first_person_separated_taps_do_not_turn_the_camera() {
         use egui::{Event, TouchPhase};
         let _guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if rustudio_core::default_scripts::studio_dir().is_none() {
+        if !rustudio_core::test_files::has_studio() {
             return;
         }
         struct Reset;
@@ -13774,7 +13774,7 @@ mod client_start_order_tests {
     #[test]
     fn native_touch_pointerdown_before_touchstart_rotates_camera() {
         let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if rustudio_core::default_scripts::studio_dir().is_none() {
+        if !rustudio_core::test_files::has_studio() {
             return;
         }
         // Replays eframe's exact web touch event sequence: browsers fire

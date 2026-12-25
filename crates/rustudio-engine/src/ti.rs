@@ -764,6 +764,7 @@ mod tests {
             .unwrap_or(false);
         let has_sys_cjk = rustudio_core::platform::cjk_fallback_font_file().is_some();
         if !has_studio_cjk && !has_sys_cjk {
+            rustudio_core::test_files::skip("a CJK font");
             return;
         }
         let ctx = egui::Context::default();

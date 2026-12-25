@@ -94,6 +94,15 @@ rustudio --playtest-only place.rbxl
 rustudio --write-corpus tools/fidelity/corpus # regenerate the demo / control places
 cargo test --workspace # unit tests (undo/redo, files, Luau runtime, physics, meshes, FBX, GUI, PKCE)
 ```
+The tests don't look at your files: each test binary starts with an empty home
+folder of its own (`isolate_tests!` at the crate root,
+crates/rustudio-core/src/test_files.rs), so your settings, asset cache and
+Roblox Studio install change neither their result nor their speed. Tests that
+need Studio's files say `SKIPPED ...` and pass. `RUSTUDIO_TEST_REAL_FILES=1`
+runs them with your files:
+`RUSTUDIO_TEST_REAL_FILES=1 cargo test -p rustudio-player`. Do that after a
+change to the default scripts, the PlayerModule's input or Studio's fonts. A new
+crate whose tests use rustudio-core needs the `isolate_tests!` line too.
 `RUSTUDIO_DETERMINISTIC=1` makes a run reproducible, for comparing with REE:
 the Play VM's random seed is fixed, objects get ids in creation order, and
 neither the settings file nor the game-settings file is read or written.
