@@ -2468,7 +2468,7 @@ mod cull_tests {
         .iter()
         .any(|id| !rustudio_core::assets::resolve(id, None).is_some_and(|p| p.is_file()))
         {
-            eprintln!("no Studio cloud textures, skipped");
+            rustudio_core::test_files::skip("Roblox Studio's cloud textures");
             return;
         }
         let Some((mut r, rs, block)) = setup() else { return };

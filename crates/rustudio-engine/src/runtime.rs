@@ -22826,6 +22826,9 @@ mod tests {
 
     #[test]
     fn draw_time_restyle_catchup_applies_tag_changes_without_one_frame_flicker() {
+        // (a restyle also follows the hovered and pressed GUI, which other
+        // tests change)
+        let _own = crate::gui::own_share();
         let mut d = Document::new_place();
         d.ensure_services();
         let rt = Runtime::new().unwrap();
