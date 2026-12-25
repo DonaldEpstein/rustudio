@@ -9400,6 +9400,13 @@ mod parallel_solo_parity_tests {
                 let sp = doc.find_child(doc.dom.root_ref(), "StarterPlayer").unwrap();
                 let r6 = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0));
                 doc.dom.get_by_ref_mut(sp).unwrap().properties.insert(ustr("GameSettingsAvatar"), r6);
+                // Keep default Animate's random/async idle animation out of the
+                // initial ragdoll pose (same as `LocalSoloPair::without_idle`).
+                let animate = InstanceBuilder::new("LocalScript").with_name("Animate");
+                match doc.find_child(sp, "StarterCharacterScripts") {
+                    Some(scripts) => doc.dom.insert(scripts, animate),
+                    None => doc.dom.insert(sp, InstanceBuilder::new("StarterCharacterScripts").with_child(animate)),
+                };
             });
             pair.wait_character();
             let run = |pair: &mut LocalSoloPair, side: Side, code: &str, steps: usize| {
