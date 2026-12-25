@@ -391,7 +391,11 @@ impl ClipCache {
     }
 
     fn put(&mut self, id: u64, clip: ParsedKfs) {
-        self.keys += clip.key_count();
+        let count = clip.key_count();
+        if count > rustudio_core::mech::ANIM_CLIP_CACHE_KEYS {
+            return;
+        }
+        self.keys += count;
         if let Some(at) = self.clips.iter().position(|(n, _)| *n == id) {
             self.keys -= self.clips.remove(at).1.key_count();
         }
@@ -3711,11 +3715,13 @@ mod tests {
         cache.put(3, clip(limit / 2));
         assert!(cache.get(2).is_none(), "2 was used longest ago");
         assert!(cache.get(1).is_some() && cache.get(3).is_some());
-        // (the same asset again takes no more room; one over the limit is not kept)
+        // (the same asset again takes no more room; one over the limit is not kept
+        // and does not evict existing cached clips)
         cache.put(3, clip(limit / 2));
         assert_eq!((cache.clips.len(), cache.keys), (2, limit / 2 * 2));
         cache.put(4, clip(limit + 1));
-        assert_eq!((cache.clips.len(), cache.keys), (0, 0));
+        assert!(cache.get(4).is_none());
+        assert_eq!((cache.clips.len(), cache.keys), (2, limit / 2 * 2));
     }
 
     #[test]
