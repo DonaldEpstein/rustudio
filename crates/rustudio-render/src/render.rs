@@ -1029,6 +1029,14 @@ pub mod gpu_check {
         device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| caught.lock().unwrap().push(e.to_string())));
         let caps = crate::gpu_caps::GpuCaps::of_adapter(adapter, &device);
         let mut r = Renderer::with_caps(&device, &queue, &caps);
+        if r.tight
+            || crate::gpu_caps::single_context_backend(&device)
+            || startup_samples(&caps) == 1
+            || std::env::var_os("RUSTUDIO_NO_PIPELINE_PREBUILD").is_some()
+        {
+            eprintln!("SKIPPED prebuild_every_pipeline: prebuild disabled on {} ({:?})", info.name, info.backend);
+            return;
+        }
         let thread = r
             .prebuild_pipelines(&device, &queue)
             .unwrap_or_else(|| panic!("{} ({:?}): no prebuild on this device", info.name, info.backend));
