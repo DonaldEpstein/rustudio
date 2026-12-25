@@ -287,6 +287,9 @@ pub struct Document {
     /// (`Name`, `Tags`, `Interactable`, `StyleSheet`) change (excluding
     /// `StyleRule` rule/token edits, which defer to the next PreRender pass).
     pub selector_revision: u64,
+    /// Bumped when a part's `PhysicsData` or an entry of the CSG dictionaries
+    /// changes (the collision geometry found for a part is kept against it).
+    pub physics_data_revision: u64,
     journal: Journal,
     /// ChangeHistoryService's state (doc_history.rs).
     history: history::History,
@@ -2163,6 +2166,7 @@ impl Document {
             place_attributes_revision: 0,
             style_revision: 0,
             selector_revision: 0,
+            physics_data_revision: 0,
             journal: Journal {
                 base: 0,
                 marks: Vec::new(),
@@ -2246,6 +2250,9 @@ impl Document {
             self.icon_revision = self.icon_revision.wrapping_add(1);
         } else if s == "Attributes" && !in_unsaved {
             self.place_attributes_revision += 1;
+        }
+        if s == "PhysicsData" || matches!(s, "Name" | "Value") && class == Some("BinaryStringValue") {
+            self.physics_data_revision += 1;
         }
         let mark = Mark::Prop(r, name);
         if matches!(s, "Name" | "Tags" | "Interactable" | "StyleSheet") {
@@ -2480,9 +2487,11 @@ impl Document {
         self.tree_revision += 1;
         self.selector_revision += 1;
         self.structure_revision += 1;
-        let is_local_only = in_unsaved
-            || in_plugin
-            || self.dom.get_by_ref(r).is_some_and(|i| i.class.as_str() == "Camera");
+        let class = self.dom.get_by_ref(r).map(|i| i.class.as_str());
+        if matches!(class, Some("BinaryStringValue" | "CSGDictionaryService" | "NonReplicatedCSGDictionaryService")) {
+            self.physics_data_revision += 1;
+        }
+        let is_local_only = in_unsaved || in_plugin || class == Some("Camera");
         if !is_local_only {
             self.place_revision = self.place_revision.wrapping_add(1);
         }
@@ -2538,6 +2547,7 @@ impl Document {
 
     fn reset_general_marks(&mut self) {
         self.revision += 1;
+        self.physics_data_revision += 1;
         self.tree_revision += 1;
         self.place_tree_revision += 1;
         self.place_attributes_revision += 1;

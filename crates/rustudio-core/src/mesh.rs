@@ -3875,7 +3875,8 @@ fn csg_dictionary_blob_in(doc: &Document, service: &str, key: &[u8]) -> Option<V
     }
 }
 
-fn csg_dictionary_blob(doc: &Document, key: &[u8]) -> Option<Vec<u8>> {
+/// The data an older file keeps under a `CSGK…` key.
+pub fn csg_dictionary_blob(doc: &Document, key: &[u8]) -> Option<Vec<u8>> {
     csg_dictionary_blob_in(doc, "CSGDictionaryService", key)
         .or_else(|| csg_dictionary_blob_in(doc, "NonReplicatedCSGDictionaryService", key))
 }

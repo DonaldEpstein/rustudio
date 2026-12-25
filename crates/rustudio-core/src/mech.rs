@@ -544,6 +544,11 @@ pub const RESHADE_MAX_GROUPS: u64 = 1 << 20; // compute groups of a pass
 pub const PROJECT_DEBOUNCE_MS: u64 = 150; // a project folder's disk changes are applied once the folder has been quiet this long (well inside the 1 s promise)
 pub const SEAT_COOLDOWN_S: f32 = 1.0; // after leaving a seat the humanoid doesn't sit again for this long (estimated; Roblox debounces re-sitting)
 
+// Collision data of MeshParts and unions (rustudio-physics/src/csgphs.rs).
+pub const CSGPHS_MAX_BYTES: usize = 64 << 20; // most it may unpack to (matches Studio)
+pub const CSGPHS_MAX_VERTS: usize = 1 << 18; // corners of all hulls of one part (estimate; the largest seen has 3704)
+pub const CSGPHS_MAX_COORD: f32 = 1_000_000.0; // studs from the part's centre (estimate; past it a float can't place a hull's corners)
+
 pub const CLIMB_REACH: f32 = 0.7; // FindLadder caller Studio, (R6; scaled by head size); measured truss face 1.0 accepted, 1.1 rejected. Query length is twice this.
 pub const CLIMB_REACH_R15: f32 = 1.2; // Studio rig branch, constant; both rigs multiply by the character Model's scale (parent).
 pub const CLIMB_QUERY_TOP: f32 = 1.0; // Studio: the broad query box ends 1 stud above the root ; measured own Studio pid 6184 (truss bottom +0.9 climbs, +1.1 does not)
