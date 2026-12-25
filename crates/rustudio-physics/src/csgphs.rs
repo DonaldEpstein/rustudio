@@ -514,6 +514,14 @@ mod tests {
         assert!(hull_sizes(&words, 46, 3, 12).is_err());
     }
 
+    /// Studio refuses a frame that doesn't say how much it unpacks to.
+    #[test]
+    fn written_frames_have_their_unpacked_size() {
+        let blob = crate::physics_mesh::encode_hulls(FIDELITY_HULL, &[cube().points]).unwrap();
+        let size = zstd::zstd_safe::get_frame_content_size(&blob[12..]).unwrap();
+        assert_eq!(size, Some(unpack(&blob[12..]).unwrap().len() as u64));
+    }
+
     /// A cube as rustudio 0.11.4 and older saved it: without the unpacked size
     /// and with the corners in another order.
     #[test]

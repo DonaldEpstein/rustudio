@@ -1184,7 +1184,8 @@ pub fn encode_hulls(fidelity: u32, hulls: &[Vec<Vec3>]) -> Result<Vec<u8>, Strin
         raw.extend_from_slice(&p.z.to_bits().to_le_bytes());
     }
 
-    let compressed = zstd::stream::encode_all(&raw[..], 3)
+    // (In one go: Studio needs the size, which a streamed frame leaves out.)
+    let compressed = zstd::bulk::compress(&raw, 3)
         .map_err(|e| format!("CSGPHS zstd encode failed: {e}"))?;
     let mut blob = Vec::with_capacity(12 + compressed.len());
     blob.extend_from_slice(b"CSGPHS");
