@@ -1008,6 +1008,16 @@ fn untyped_text(inst: &rbx_dom_weak::Instance) -> Vec<(Ustr, Variant)> {
     inst.properties.iter().filter_map(text).collect()
 }
 
+/// A union or MeshPart of an older file: its collision data is in PhysicsData,
+/// which Studio uses only while PhysicalConfigData is empty. The class default
+/// of the latter is a box, so it must not stand in for the missing value.
+fn has_only_physics_data(inst: &rbx_dom_weak::Instance) -> bool {
+    matches!(
+        inst.properties.get(&crate::ukey!("PhysicsData")),
+        Some(Variant::BinaryString(b)) if !AsRef::<[u8]>::as_ref(b).is_empty()
+    ) && !inst.properties.contains_key(&crate::ukey!("PhysicalConfigData"))
+}
+
 fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(WeakDom, Vec<Ref>)> {
     static KEYS: std::sync::OnceLock<[Ustr; 4]> = std::sync::OnceLock::new();
     let keys = *KEYS.get_or_init(|| DECAL_VIEWS.map(ustr));
@@ -1017,6 +1027,8 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
     let mut upgrade_unions = Vec::new();
     let mut texts = Vec::new();
     let mut mesh_sizes = Vec::new();
+    let mut physics_data = Vec::new();
+    let mut config_data = false;
     let mut known_meshes = std::collections::HashMap::new();
     let packages = crate::ukey!("Packages");
     let mut nested_packages = Vec::new();
@@ -1068,6 +1080,11 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
                 if !found.is_empty() {
                     texts.push((cur, found));
                 }
+            } else {
+                if has_only_physics_data(inst) {
+                    physics_data.push(cur);
+                }
+                config_data = config_data || inst.properties.contains_key(&crate::ukey!("PhysicalConfigData"));
             }
             colors = colors || has_legacy_color(inst);
             for &child in inst.children().iter().rev() {
@@ -1075,7 +1092,12 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
             }
         }
     }
+    if !config_data {
+        // No instance has the property, so the file won't either.
+        physics_data.clear();
+    }
     if !skipped_roots
+        && physics_data.is_empty()
         && non_archivable_descendants.is_empty()
         && !colors
         && decals.is_empty()
@@ -1111,6 +1133,12 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
     for (r, size) in mesh_sizes {
         if let Some(inst) = map.get(&r).and_then(|&mapped| clean.get_by_ref_mut(mapped)) {
             inst.properties.insert(crate::ukey!("InitialSize"), Variant::Vector3(crate::math::rv3(size)));
+        }
+    }
+    for r in physics_data {
+        if let Some(inst) = map.get(&r).and_then(|&mapped| clean.get_by_ref_mut(mapped)) {
+            let empty = rbx_dom_weak::types::SharedString::new(Vec::new());
+            inst.properties.insert(crate::ukey!("PhysicalConfigData"), Variant::SharedString(empty));
         }
     }
     for (r, values) in texts {
@@ -4638,7 +4666,7 @@ impl Document {
 
     /// `prop` by an already interned name (the runtime's member routes).
     pub fn prop_key(&self, r: Ref, key: rbx_dom_weak::Ustr) -> Option<Variant> {
-        static SPECIAL_KEYS: std::sync::OnceLock<[Ustr; 21]> = std::sync::OnceLock::new();
+        static SPECIAL_KEYS: std::sync::OnceLock<[Ustr; 22]> = std::sync::OnceLock::new();
         let [
             k_enabled,
             k_disabled,
@@ -4661,6 +4689,7 @@ impl Document {
             k_use2022_xml,
             k_mesh_size,
             k_initial_size,
+            k_collision,
         ] = *SPECIAL_KEYS.get_or_init(|| {
             [
                 ustr("Enabled"),
@@ -4684,6 +4713,7 @@ impl Document {
                 ustr("Use2022MaterialsXml"),
                 ustr("MeshSize"),
                 ustr("InitialSize"),
+                ustr("PhysicalConfigData"),
             ]
         });
         let inst = self.dom.get_by_ref(r)?;
@@ -4791,6 +4821,9 @@ impl Document {
         }
         if let Some(v) = inst.properties.get(&key) {
             return Some(v.clone());
+        }
+        if key == k_collision && has_only_physics_data(inst) {
+            return Some(Variant::SharedString(rbx_dom_weak::types::SharedString::new(Vec::new())));
         }
         // Content properties (AudioContent, ImageContent, SkyboxBackContent…)
         // fall back to any stored legacy ContentId twin before the class default.
@@ -10187,6 +10220,34 @@ mod spill_tests {
         };
         assert_eq!(volume("Own"), 8.0);
         assert!(volume("None").is_nan());
+    }
+
+    /// A binary file has a value of each property for every union. The one it
+    /// gets for a union that only has the older PhysicsData must not be a box,
+    /// which Studio would use instead; one without any data still is a box.
+    #[test]
+    fn saving_old_and_new_unions_together_keeps_the_old_collision_data() {
+        use rbx_dom_weak::types::{BinaryString, SharedString};
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let new = Variant::SharedString(SharedString::new(b"CSGPHS new".to_vec()));
+        let old = Variant::BinaryString(BinaryString::from(b"CSGPHS old".to_vec()));
+        doc.dom.insert(ws, InstanceBuilder::new("UnionOperation").with_name("New").with_property("PhysicalConfigData", new.clone()));
+        doc.dom.insert(ws, InstanceBuilder::new("UnionOperation").with_name("Old").with_property("PhysicsData", old.clone()));
+        doc.dom.insert(ws, InstanceBuilder::new("UnionOperation").with_name("None"));
+        let empty = Some(Variant::SharedString(SharedString::new(Vec::new())));
+        let block = Some(Variant::SharedString(SharedString::new(b"CSGPHS\0\0\0\0BLOCK".to_vec())));
+        let old_union = doc.dom.descendants().find(|i| i.name == "Old").unwrap().referent();
+        assert_eq!(doc.prop(old_union, "PhysicalConfigData"), empty);
+        let saved = Document::from_place_bytes(&doc.encode_all(false).unwrap(), "unions.rbxl".into()).unwrap();
+        let prop = |name: &str, key: &str| {
+            let union = saved.dom.descendants().find(|i| i.name == name).unwrap();
+            saved.prop(union.referent(), key)
+        };
+        assert_eq!(prop("New", "PhysicalConfigData"), Some(new));
+        assert_eq!(prop("Old", "PhysicsData"), Some(old));
+        assert_eq!(prop("Old", "PhysicalConfigData"), empty);
+        assert_eq!(prop("None", "PhysicalConfigData"), block);
     }
 
     #[test]
