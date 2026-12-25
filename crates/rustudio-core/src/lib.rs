@@ -37,6 +37,7 @@ pub mod motion_trace;
 pub mod sim_clock;
 pub mod heap;
 pub mod load_trace;
+pub mod loading;
 pub mod log;
 pub mod studio_content;
 pub mod studio_vfs;

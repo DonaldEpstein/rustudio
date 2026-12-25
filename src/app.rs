@@ -6478,6 +6478,14 @@ impl RustudioApp {
         }
     }
 
+    /// Whether a headless run may start the next frame without waiting for its
+    /// time (offscreen.rs).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn skips_wait(&mut self) -> bool {
+        let opening = self.ed.place_loading();
+        self.ed.harness.run.skips_waits(&mut self.ed.game, opening)
+    }
+
     /// One frame, in eframe's window or offscreen (src/offscreen.rs).
     pub fn frame(&mut self, ui: &mut egui::Ui) {
         // A display frame ends here and the next begins (the profiler gathers
@@ -6722,7 +6730,7 @@ impl RustudioApp {
         }
         ed.game.frame_no += 1;
         let frame_start = Instant::now();
-        let now = Instant::now();
+        let now = rustudio_core::sim_clock::wall();
         let dt = now.duration_since(ed.last_frame).as_secs_f32();
         ed.last_frame = now;
         rustudio_core::load_trace::frame(ed.game.frame_no.saturating_sub(1) as u64, dt as f64 * 1000.0);

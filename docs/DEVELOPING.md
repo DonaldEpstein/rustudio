@@ -46,6 +46,9 @@ Mostly for automated testing and benchmarking.
 
 ```sh
 rustudio --screenshot out.png # draw ~120 frames, save the window, exit
+# The same without a window or editor, and without waiting between the frames
+# while nothing is loading (about 1.2 s instead of 2.9 s):
+rustudio place.rbxl --headless --no-ui --screenshot out.png
 rustudio --self-test out.json # drive the editor with scripted input, exit
 rustudio place.rbxl --bench out.json [--play] [--seconds 10] # frame times (avg, 1% low, slowest frames)
 rustudio --stats place.rbxl # what's in a place (counts by class)
@@ -57,6 +60,11 @@ rustudio place.rbxl --play --window 1148x1072 --click 110,143@40 \
 # Several shots timed from the start of Play: shot-2s.png, shot-10s.png, ...
 # (each with .view.png, the viewport alone) and shot.frames.json (frame times)
 rustudio place.rbxl --play --from-play --shots 2,5,10,20,40 --screenshot shot.png
+# The same shots on simulated time, as fast as the machine allows (a 10 s shot
+# of the demo place: 7 s instead of 11 s; most of the rest is Play starting).
+# See "Play on simulated time" below for what differs:
+rustudio place.rbxl --headless --play-only --from-play --shots 2,5,10 --screenshot shot.png \
+  --fixed-dt 1/60
 # A fractional time keeps its decimals (--shots 2.5 -> shot-2.5s.png, 6 or 6.0
 # -> shot-6s.png); every file written is printed as "[shot] /abs/path.png" on
 # stdout and at the end of the --log file.
@@ -103,6 +111,25 @@ runs them with your files:
 `RUSTUDIO_TEST_REAL_FILES=1 cargo test -p rustudio-player`. Do that after a
 change to the default scripts, the PlayerModule's input or Studio's fonts. A new
 crate whose tests use rustudio-core needs the `isolate_tests!` line too.
+
+### Play on simulated time
+
+Play runs in real time unless `--fixed-dt 1/60` is given. With it every frame
+advances the game by 1/60 s, however long the frame took, and three runs of the
+demo place gave the same pictures to the pixel. What differs from real time:
+
+- `os.clock`, `tick`, `os.time`, `task.wait`, physics, tweens, animations and
+  sound positions follow simulated time. The date starts at 2026-01-01.
+- Downloads cost no simulated time: a frame waits for those in flight (up to
+  60 s), so assets are never seen loading. HTTP requests of scripts are not
+  waited for: in simulated time their answers come late.
+- The server and the client run in turn on one thread, with no lag between them
+  (`--rtt` adds some). Bugs of the threaded Play don't show.
+- The automatic graphics quality still follows real frame times, so a glow or a
+  shadow can differ from a real-time shot. `RUSTUDIO_PERF_QUALITY=manual` keeps
+  both at full quality.
+- Heavy frames don't slow the game down. Use real time or `--bench` for
+  performance and stutter.
 `RUSTUDIO_DETERMINISTIC=1` makes a run reproducible, for comparing with REE:
 the Play VM's random seed is fixed, objects get ids in creation order, and
 neither the settings file nor the game-settings file is read or written.

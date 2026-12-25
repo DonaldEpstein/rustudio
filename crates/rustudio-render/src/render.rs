@@ -630,8 +630,8 @@ impl LightShadows {
 
 /// Seconds since the first light shadow was planned (lshadow.rs fades).
 fn lshadow_clock() -> f64 {
-    static T0: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
-    T0.elapsed().as_secs_f64()
+    static T0: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(rustudio_core::sim_clock::now);
+    rustudio_core::sim_clock::since(*T0).as_secs_f64()
 }
 const SAMPLES: u32 = 4;
 const SHADOW_SIZE: u32 = rustudio_core::mech::SHADOW_MAP_TEXELS;
@@ -9405,7 +9405,7 @@ impl Renderer {
             last_cam_pos: Vec3::ZERO,
             last_cull_vp: Mat4::IDENTITY,
             glass_layout,
-            material_epoch: Instant::now(),
+            material_epoch: rustudio_core::sim_clock::now(),
             post_due: false,
             post_encoder: None,
             shadow,
@@ -12139,10 +12139,10 @@ impl Renderer {
                     let job_raw = base_raw.clone();
                     let spawned = std::thread::Builder::new()
                         .name("rustudio-sky-env".into())
-                        .spawn(move || {
+                        .spawn(rustudio_core::loading::counted(move || {
                             let mips = prefilter_env_mips(&job_raw, pre, atmos.as_ref());
                             let _ = tx.send((sky_gen, base, desired_key, mips));
-                        });
+                        }));
                     if spawned.is_ok() {
                         self.sky_env_job = Some((desired_key, rx));
                     } else {
@@ -13714,7 +13714,7 @@ impl Renderer {
             && !frame.wireframe
             && !low_detail
             && frame.quality.is_none_or(|p| p.level() >= 4 || !rustudio_core::rustudio_settings::weak_gpu());
-        globals.cam_pos[3] = self.material_epoch.elapsed().as_secs_f32();
+        globals.cam_pos[3] = rustudio_core::sim_clock::since(self.material_epoch).as_secs_f32();
         // Deterministic isolated render probes (no effect in ordinary runs).
         if let Some(t) = env_material_time() {
             globals.cam_pos[3] = t;
