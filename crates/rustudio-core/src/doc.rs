@@ -713,6 +713,21 @@ pub fn db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
             });
             folder.default_properties.entry("IconTint").or_insert(black);
         }
+        // A mesh part or union without mass values of its own has NaN in
+        // Studio: its mass then comes from its collision data or its box.
+        let unknown = Vector3::new(f32::NAN, f32::NAN, f32::NAN);
+        for (name, default) in [
+            ("UnscaledVolume", Variant::Float32(f32::NAN)),
+            ("UnscaledCofm", Variant::Vector3(unknown)),
+            ("UnscaledVolInertiaDiags", Variant::Vector3(unknown)),
+            ("UnscaledVolInertiaOffDiags", Variant::Vector3(unknown)),
+        ] {
+            for class in db.classes.values_mut() {
+                if let Some(value) = class.default_properties.get_mut(name) {
+                    *value = default.clone();
+                }
+            }
+        }
         db
     })
 }
@@ -10142,6 +10157,26 @@ mod spill_tests {
                 .unwrap();
             assert_eq!(rt.prop(rt_snd, "PlaybackSpeed"), Some(Variant::Float32(0.5)));
         }
+    }
+
+    /// A binary file has a value of each property for every union. One without
+    /// mass values must not get any, which Studio would take for its own.
+    #[test]
+    fn saving_unions_together_gives_none_a_made_up_mass() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        doc.dom.insert(ws, InstanceBuilder::new("UnionOperation").with_name("Own").with_property("UnscaledVolume", 8.0f32));
+        doc.dom.insert(ws, InstanceBuilder::new("UnionOperation").with_name("None"));
+        let saved = Document::from_place_bytes(&doc.encode_all(false).unwrap(), "unions.rbxl".into()).unwrap();
+        let volume = |name: &str| {
+            let union = saved.dom.descendants().find(|i| i.name == name).unwrap();
+            match union.properties.get(&ustr("UnscaledVolume")) {
+                Some(&Variant::Float32(v)) => v,
+                other => panic!("{name}: {other:?}"),
+            }
+        };
+        assert_eq!(volume("Own"), 8.0);
+        assert!(volume("None").is_nan());
     }
 
     #[test]
