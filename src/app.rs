@@ -967,7 +967,7 @@ impl RustudioApp {
             selector_cache: Default::default(),
             selection_info: Default::default(),
             harness,
-            last_frame: Instant::now(),
+            last_frame: rustudio_core::sim_clock::wall(),
             fps: 0.0,
             fps_counter: FpsCounter::default(),
             sim_rate: 0.0,
@@ -6295,7 +6295,7 @@ impl RustudioApp {
         let now = Instant::now();
         self.ed.app_suspended = false;
         let suspended_for = self.ed.app_suspended_at.take().map(|t| t.elapsed());
-        self.ed.last_frame = now;
+        self.ed.last_frame = rustudio_core::sim_clock::wall();
         self.last_hidden_tick = now;
         self.last_mcp_bg_tick = now;
         self.ed.fps_counter.reset();
@@ -6405,8 +6405,9 @@ impl RustudioApp {
             self.watchdog.hidden();
             let ed = &mut self.ed;
             ed.game.frame_no += 1;
-            let dt = now.saturating_duration_since(ed.last_frame).as_secs_f32();
-            ed.last_frame = now;
+            let wall = rustudio_core::sim_clock::wall();
+            let dt = wall.saturating_duration_since(ed.last_frame).as_secs_f32();
+            ed.last_frame = wall;
             ed.game.poll_assets();
             ed.poll_pending_decal_replaces();
             ed.flush_output_changes();
@@ -6731,7 +6732,7 @@ impl RustudioApp {
         ed.game.frame_no += 1;
         let frame_start = Instant::now();
         let now = rustudio_core::sim_clock::wall();
-        let dt = now.duration_since(ed.last_frame).as_secs_f32();
+        let dt = now.saturating_duration_since(ed.last_frame).as_secs_f32();
         ed.last_frame = now;
         rustudio_core::load_trace::frame(ed.game.frame_no.saturating_sub(1) as u64, dt as f64 * 1000.0);
         if ctx.current_pass_index() == 0 {
