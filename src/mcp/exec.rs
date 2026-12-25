@@ -2797,7 +2797,8 @@ mod tests {
             super::Step::Done(r) if r.is_error => r.summary(),
             _ => panic!("{file}: expected a refusal"),
         };
-        let e = error("/nowhere/gem.png");
+        let missing = std::env::temp_dir().join("rustudio-nowhere-missing-gem.png");
+        let e = error(&missing.to_string_lossy());
         assert!(e.contains("on the device rustudio runs on"), "{e}");
         // Read, and stopped only by the missing account.
         let e = error("data:image/png;base64,iVBORw0KGgo=");

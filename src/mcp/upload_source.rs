@@ -34,6 +34,9 @@ pub(super) fn item(file: &str) -> Result<ImportItem, String> {
     if file.starts_with("https://") {
         let name = url_file_name(file);
         let mut item = classify_import_bytes(name, Vec::new()).ok_or_else(|| unsupported(file))?;
+        if item.mime == "application/zip" {
+            return Err(unsupported(file));
+        }
         item.path = PathBuf::from(file);
         item.bytes = None;
         return Ok(item);
@@ -236,11 +239,15 @@ mod tests {
 
     #[test]
     fn an_unreadable_path_says_where_paths_are_read() {
-        for path in ["/nowhere/gem.png", "/nowhere/else/pack.glb"] {
-            let e = item(path).unwrap_err();
+        let missing_dir = std::env::temp_dir().join("rustudio-nowhere-missing-dir");
+        for path in [
+            missing_dir.join("gem.png"),
+            missing_dir.join("else").join("pack.glb"),
+        ] {
+            let e = item(&path.to_string_lossy()).unwrap_err();
             assert!(e.contains("on the device rustudio runs on") && e.contains("data: URI"), "{e}");
         }
-        assert!(check_dir(std::path::Path::new("/nowhere")).unwrap_err().contains("on the device rustudio runs on"));
+        assert!(check_dir(&missing_dir).unwrap_err().contains("on the device rustudio runs on"));
         assert!(item("gem.png").unwrap_err().contains("absolute path"));
     }
 
@@ -249,6 +256,7 @@ mod tests {
         let i = item("https://example.com/a/gem.png?sig=1/2.exe#x").unwrap();
         assert_eq!((i.display_name.as_str(), i.mime), ("gem", "image/png"));
         assert!(item("http://example.com/gem.png").unwrap_err().contains("only https"));
+        assert!(item("https://example.com/archive.zip").unwrap_err().contains("Unsupported file format"));
         assert!(item("https://example.png").is_err());
         assert!(item("https://example.com/gem").is_err());
     }
