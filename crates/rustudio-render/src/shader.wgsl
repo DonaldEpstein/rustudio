@@ -102,7 +102,7 @@ struct Globals {
     sky_tint: vec4<f32>,     // the sky (and its light) by time of day: 1 by day, a dim blue at dusk, 0 deep at night
     lightgrid: vec4<f32>,    // xyz Studio's light grid's first voxel, w studs out along the normal (0 = none yet)
     atmos: vec4<f32>,        // Atmosphere: rgb haze band colour, w band strength at the horizon (0 = none)
-    env_spec: vec4<f32>,     // x EnvironmentSpecularScale (0 when the Technology has no sky reflection), y roughness
+    env_spec: vec4<f32>,     // x sky reflection fade per stud, y roughness, z sun shadow maps (0 = voxel sun), w indoor probe blend
     lightocc: vec4<f32>,     // xyz the light occupancy grid's first voxel, w studs per voxel (0 = no grid)
     atmos_cube: array<vec4<f32>, 6>, // Atmosphere haze toward +X, -X, +Y, -Y, +Z, -Z (irradiance x FogColor)
     atmos_sky: vec4<f32>,    // x fogOffset.x, y fogOffset.y, z Glare, w Offset
@@ -1243,6 +1243,14 @@ fn env_cube(n: vec3<f32>, sky: f32) -> vec3<f32> {
     return mix(inside, outside, sky);
 }
 
+/// Clip w (depth along the view axis) at camera-relative `rel`. Don't use the
+/// fragment position's w for this. It is 1/w on Vulkan but w on Direct3D 12,
+/// where naga 30 passes SV_Position through.
+fn view_depth(rel: vec3<f32>) -> f32 {
+    let m = g.view_proj;
+    return dot(vec4<f32>(rel, 1.0), vec4<f32>(m[0].w, m[1].w, m[2].w, m[3].w));
+}
+
 /// Studio's PrecomputedBRDFTexture (brdfLUT.dds) at (roughness, N·V): the
 /// split-sum (A, B).
 fn brdf_ab(rough: f32, nv: f32) -> vec2<f32> {
@@ -2146,10 +2154,12 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     let kind = f32(code & 7u);
     let layer = i32(code >> 4u) - 1;
     let is_glass = SPEC_SPECIAL_KINDS && kind == 3.0;
-    // Modern Realistic lighting uses the HQ material variant even when
-    // an old Technology property is absent (env_spec.z is legacy state).
+    // Studio only uses the LQ material variant at low quality levels. At
+    // high detail it uses the HQ one in both LightingStyles, with or without
+    // PrioritizeLightingQuality (measured in 0.751).
     // GlassTransparentFS keeps the normal and roughness maps in Soft lighting.
-    let material_lq = layer >= 0 && !is_glass && !spec_pred(32u, g.env_spec.z > 0.5) && spec_pred(16u, g.sun_color.w > 0.5);
+    let material_lq = layer >= 0 && !is_glass && spec_pred(2u, g.perf.x < 1.5)
+        && !spec_pred(32u, g.env_spec.z > 0.5) && spec_pred(16u, g.sun_color.w > 0.5);
     // Material map coordinate and its screen gradients (taken here, in
     // uniform control flow): the mesh's UVs, or the box face in studs.
     var muv = face_studs(pd.objn, in_corner, pd.size_y, in_oblique, pd.oblique_uv) * pd.mscale.xy + pd.mscale.zw;
@@ -2617,7 +2627,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         let lg = light_grid_channels(in_world, geo_n);
         let sv = lg.x;
         let shadow = sun_visibility_with_voxel(in_world, in_world, lg.y) * sun_cover();
-        let med_env = select(vec3<f32>(0.0), env_cube(n, sv), spec_pred(32u, g.env_spec.z > 0.5));
+        let med_env = env_cube(n, sv);
         let med_voxel_sun = spec_pred(16u, g.sun_color.w > 0.5) && !spec_pred(32u, g.env_spec.z > 0.5);
         let med_sun = g.sun_color.rgb * g.sun_dir.w * ndl * shadow * sun_cover()
             + select(vec3<f32>(0.0), g.lamp1.rgb * clamp(-dot(n, l) * shadow, 0.0, 1.0), med_voxel_sun);
@@ -2654,9 +2664,9 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         // for specular fade, including off axis (VARYING4.w or VARYING3.w).
         let v = normalize(g.cam_pos.xyz - in_world);
         let nv = max(dot(n, v), 1e-4);
-        let spec_depth = 1.0 / in.clip.w;
-        let fade = clamp(1.0 - spec_depth * ENV_SPEC_FADE, 0.0, 1.0);
-        let sS = select(0.0, g.sky_grad[1].w * fade, is_glass || spec_pred(32u, g.env_spec.z > 0.5));
+        let spec_depth = view_depth(pd.rel);
+        let fade = clamp(1.0 - spec_depth * select(g.env_spec.x, ENV_SPEC_FADE, is_glass), 0.0, 1.0);
+        let sS = g.sky_grad[1].w * fade;
         // DefaultUnifiedFlatOpaqueVS decodes the flat material's gloss
         // byte to perceptual roughness. SmoothPlastic's highlight matches
         // byte 36 in the controlled panel captures.
@@ -2673,14 +2683,15 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         let fe = (f0 * ab.x + vec3<f32>(ab.y)) / max(ab.x + ab.y, 1e-4);
         let kd = 1.0 - metal;
         // The sun: GGX (a = roughness⁴), Schlick Fresnel at L·H.
+        // All materials get it, under shadow maps and the voxel sun grid
+        // alike (measured in Studio 0.751).
         var sun_spec = vec3<f32>(0.0);
         var fs = vec3<f32>(0.0);
-        // Q21's SmoothPlastic panels use GGX in Soft lighting even
-        // when the selected shadow technique is the voxel grid.
-        if (spec_pred(32u, g.env_spec.z > 0.5) || kind == 2.0 || is_glass) {
+        // Faces turned away from the sun skip it. With v = -l, h would be NaN.
+        if (ndl > 0.0) {
             let h = normalize(v + l);
             let nh = max(dot(n, h), 0.001);
-            let lh = dot(l, h);
+            let lh = min(dot(l, h), 1.0);
             let e = pow(1.0 - lh, 5.0);
             fs = vec3<f32>(e) + f0 * (1.0 - e);
             let a = pow(rough, 4.0);
@@ -2699,11 +2710,9 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         // and Realistic variant (.4..8) omits Lamp1 completely.
         let voxel_sun = spec_pred(16u, g.sun_color.w > 0.5) && !spec_pred(32u, g.env_spec.z > 0.5);
         let back = select(0.0, clamp(-dot(n, l) * shadow, 0.0, 1.0), voxel_sun);
-        // LQ TiledFS.0 uses AmbientColorNoIBL / SkyAmbientNoIBL and
-        // geometric (vertex) normals, with no environment BRDF contribution.
         // Studio 0.750 GlassTransparentFS.8 scales diffuse irradiance
         // by coverage before adding ambient and direct lighting.
-        let env_diffuse = select((kd - fe * sS * kd) * env_cube(n, sv), vec3<f32>(0.0), material_lq)
+        let env_diffuse = (kd - fe * sS * kd) * env_cube(n, sv)
             * select(1.0, glass_alpha, is_glass);
         var light = env_diffuse
             + g.ambient.rgb + g.outdoor.rgb * sv * sky_gain()
@@ -3890,8 +3899,8 @@ fn terrain_shade(in: TerrainOut) -> vec4<f32> {
     let cam_d = length(to_cam);
     let v = to_cam / max(cam_d, 1e-6);
     let nv = max(dot(n, v), 1e-4);
-    let fade = clamp(1.0 - cam_d * ENV_SPEC_FADE, 0.0, 1.0);
-    let sS = select(0.0, g.sky_grad[1].w * fade, g.env_spec.z > 0.5);
+    let fade = clamp(1.0 - cam_d * g.env_spec.x, 0.0, 1.0);
+    let sS = g.sky_grad[1].w * fade;
     let f0 = mix(vec3<f32>(0.04), base, metal);
     var fe = vec3<f32>(0.0);
     if (sS > 0.0) {

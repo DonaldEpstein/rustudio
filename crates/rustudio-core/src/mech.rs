@@ -1063,6 +1063,15 @@ pub const ENV_REFLECT_UP_GAIN: f32 = 1.588235; // spec env × mix(SkyGradientBot
 pub const ENV_INDOOR_FACES: &str = "rbxasset://textures/sky/indoor512_"; // + bk/dn/ft/lf/rt/up .tex: the indoor environment (PrefilteredEnvIndoorTexture; its irradiance × EnvironmentDiffuseScale is AmbientCube[6..11])
 // CB0[28].y in the captured HQ SurfaceAppearance and terrain draws.
 pub const ENV_SPEC_FADE: f32 = 1.0 / 1200.0;
+// How far away, in studs, sky reflections fade out at quality levels 1 to 21
+// (0 = no reflections). The first row is without
+// Lighting.PrioritizeLightingQuality and the second is with it. LightingStyle
+// doesn't change it. Measured in Studio 0.751, except the 1200s, which are
+// ENV_SPEC_FADE's distance (checks/parity/sky-reflections.md).
+pub const ENV_SPEC_REACH: [[f32; 21]; 2] = [
+    [0., 0., 0., 0., 0., 0., 0., 0., 15., 31., 57., 98., 158., 238., 350., 499., 688., 916., 1200., 1200., 1200.],
+    [0., 0., 0., 0., 0., 35., 72., 121., 177., 244., 319., 402., 498., 606., 708., 818., 936., 1070., 1200., 1200., 1200.],
+];
 // Screen-space ambient occlusion, as Studio's SSAO passes (
 // SSAODepthDownFS, SSAOFS, SSAOBlurX/YFS, SSAOCompositFS; LinearizeDepthFS;
 // setup). On by default in Studio's edit view (calibration: a white
