@@ -499,7 +499,12 @@ impl Game {
             // The driver's pipeline cache from the last run, before the
             // first pipelines are made (pipeline_cache.rs).
             rustudio_render::pipeline_cache::init(&rs.device, &rs.adapter.get_info(), rustudio_core::assets::cache_dir());
-            Renderer::with_caps_boxed(&rs.device, &rs.queue, &caps)
+            let mut renderer = Renderer::with_caps_boxed(&rs.device, &rs.queue, &caps);
+            // (a test compiles only what it draws)
+            if !cfg!(test) {
+                renderer.prebuild_pipelines(&rs.device, &rs.queue);
+            }
+            renderer
         });
         let automatic_quality = match gpu_name.as_deref() {
             Some(name) => rustudio_render::quality::Automatic::for_gpu(name),
