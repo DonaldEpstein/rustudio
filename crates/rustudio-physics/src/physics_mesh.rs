@@ -1036,6 +1036,8 @@ fn edgebreaker_encode(hull: &CanonicalHull) -> (Vec<Vec3>, Vec<u8>) {
             }
         }
     }
+    // Studio unpacks a triangle's corners as the new one, then the two of the
+    // edge it came over, and goes on over the edge opposite the second.
     let next = |c: usize| (c / 3) * 3 + (c + 1) % 3;
     let prev = |c: usize| (c / 3) * 3 + (c + 2) % 3;
 
@@ -1053,7 +1055,7 @@ fn edgebreaker_encode(hull: &CanonicalHull) -> (Vec<Vec3>, Vec<u8>) {
             ordered.push(hull.verts[v]);
         }
 
-        let mut stack: Vec<usize> = vec![opp[0]];
+        let mut stack: Vec<usize> = vec![opp[1]];
         while let Some(mut c) = stack.pop() {
             loop {
                 let t = c / 3;
@@ -1062,8 +1064,8 @@ fn edgebreaker_encode(hull: &CanonicalHull) -> (Vec<Vec3>, Vec<u8>) {
                 }
                 tri_vis[t] = true;
                 let v = cv[c];
-                let r = opp[prev(c)];
-                let l = opp[next(c)];
+                let r = opp[next(c)];
+                let l = opp[prev(c)];
                 if !vert_vis[v] {
                     // C = 0
                     vert_vis[v] = true;

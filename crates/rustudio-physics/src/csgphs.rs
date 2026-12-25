@@ -514,12 +514,113 @@ mod tests {
         assert!(hull_sizes(&words, 46, 3, 12).is_err());
     }
 
+    /// The triangles of the first hull as Studio works them out of the CLERS
+    /// symbols: a new triangle has edge 0 on the last one's open edge, and the
+    /// symbol says which of its other two are done.
+    fn clers_faces(raw: &[u8]) -> Vec<[usize; 3]> {
+        const RIM: i32 = -1; // a later triangle closes on it
+        const CLOSING: i32 = -2; // closes on the rim edge around its corner
+        const AHEAD: i32 = -3; // the next triangle goes there
+        let (nbits, at) = (u32_at(raw, 6) as usize, 60 + u32_at(raw, 5) as usize);
+        let nwords = nbits.div_ceil(32);
+        let mut bits = (0..nbits).map(|i| {
+            let k = if i / 32 + 1 < nwords || nbits % 32 == 0 { 32 } else { nbits % 32 };
+            u32_at(&raw[at..], i / 32) >> (k - 1 - i % 32) & 1
+        });
+        let next = |e: usize| e / 3 * 3 + (e + 1) % 3;
+        let prev = |e: usize| e / 3 * 3 + (e + 2) % 3;
+        let mut corner = vec![0, 1, 2];
+        let mut twin = vec![RIM, AHEAD, RIM];
+        let (mut verts, mut edge, mut splits) = (3, 1, Vec::new());
+        loop {
+            let e = corner.len();
+            corner.extend([usize::MAX, corner[prev(edge)], corner[next(edge)]]);
+            twin.extend([edge as i32, AHEAD, AHEAD]);
+            twin[edge] = e as i32;
+            let symbol = if bits.next() == Some(0) { 0 } else { 4 | bits.next().unwrap() << 1 | bits.next().unwrap() };
+            edge = e + 1;
+            match symbol {
+                0 => {
+                    corner[e] = verts;
+                    verts += 1;
+                    twin[e + 2] = RIM;
+                    continue;
+                }
+                4 => {
+                    splits.push(e + 2);
+                    continue;
+                }
+                5 => {
+                    twin[e + 1] = CLOSING;
+                    edge = e + 2;
+                    continue;
+                }
+                6 => {}
+                _ => twin[e + 1] = CLOSING,
+            }
+            // 6 and 7 close edge 2, and each earlier edge that then meets the rim.
+            twin[e + 2] = CLOSING;
+            let mut open = e + 2;
+            while twin[open] == CLOSING {
+                let mut other = next(open);
+                while twin[other] >= 0 {
+                    other = next(twin[other] as usize);
+                }
+                if twin[other] != RIM {
+                    break;
+                }
+                (twin[open], twin[other]) = (other as i32, open as i32);
+                let (shared, start) = (corner[prev(other)], prev(open));
+                corner[prev(start)] = shared;
+                open = start;
+                while open != other && twin[open] >= 0 {
+                    open = prev(twin[open] as usize);
+                    corner[prev(open)] = shared;
+                }
+            }
+            if symbol == 7 {
+                match splits.pop() {
+                    Some(split) => edge = split,
+                    None => return corner.as_chunks().0.to_vec(),
+                }
+            }
+        }
+    }
+
     /// Studio refuses a frame that doesn't say how much it unpacks to.
     #[test]
     fn written_frames_have_their_unpacked_size() {
         let blob = crate::physics_mesh::encode_hulls(FIDELITY_HULL, &[cube().points]).unwrap();
         let size = zstd::zstd_safe::get_frame_content_size(&blob[12..]).unwrap();
         assert_eq!(size, Some(unpack(&blob[12..]).unwrap().len() as u64));
+    }
+
+    /// Studio works the triangles out of the symbols when it edits a union.
+    #[test]
+    fn written_hulls_unpack_to_the_same_solid() {
+        // A ball of 90 corners, turned so that no two of its layers line up.
+        let ball: Vec<Vec3> = (0..90)
+            .map(|i| {
+                let (z, turn) = (1.0 - (i as f32 + 0.5) / 45.0, i as f32 * 2.399_963);
+                let r = (1.0 - z * z).sqrt();
+                Vec3::new(r * turn.cos(), r * turn.sin(), z) * 2.0
+            })
+            .collect();
+        for hull in [cube().points, slab().points, ball] {
+            let blob = crate::physics_mesh::encode_hulls(FIDELITY_HULL, &[hull.clone()]).unwrap();
+            let points = &read(&blob).unwrap().unwrap().hulls[0].points;
+            let faces = clers_faces(&unpack(&blob[12..]).unwrap());
+            assert_eq!((points.len(), faces.len()), (hull.len(), 2 * hull.len() - 4));
+            let edges: std::collections::HashSet<_> = faces.iter().flat_map(|f| [(f[0], f[1]), (f[1], f[2]), (f[2], f[0])]).collect();
+            assert_eq!(edges.len(), faces.len() * 3);
+            assert!(edges.iter().all(|&(a, b)| edges.contains(&(b, a))), "not closed");
+            // Every triangle looks outward, so together they are the hull.
+            let centre = points.iter().sum::<Vec3>() / points.len() as f32;
+            for f in faces {
+                let [a, b, c] = f.map(|i| points[i]);
+                assert!((b - a).cross(c - a).dot(a - centre) > 0.0, "{f:?}");
+            }
+        }
     }
 
     /// A cube as rustudio 0.11.4 and older saved it: without the unpacked size
