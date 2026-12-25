@@ -1843,6 +1843,21 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             store_prop(lua, p, "InternalCharacterAppearanceLoaded", Variant::Bool(true))
         })?,
     )?;
+    r.set(
+        "gui_spawned",
+        lua.create_function(|lua, player: Value| {
+            let Some(p) = opt_inst(&player) else { return Ok(false) };
+            Ok(world(lua)?.gui_spawned.contains(&p))
+        })?,
+    )?;
+    r.set(
+        "mark_gui_spawned",
+        lua.create_function(|lua, player: Value| {
+            let Some(p) = opt_inst(&player) else { return Ok(()) };
+            world(lua)?.gui_spawned.insert(p);
+            Ok(())
+        })?,
+    )?;
     for (fn_name, core_only) in [("fire_game", false), ("fire_core", true)] {
         r.set(
             fn_name,

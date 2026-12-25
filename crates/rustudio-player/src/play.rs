@@ -7007,6 +7007,11 @@ impl Game {
         ) else {
             return Vec::new();
         };
+        self.with_side(Side::Server, |rt, _, _| {
+            if let Some(mut w) = rt.world_mut() {
+                w.gui_spawned.insert(player);
+            }
+        });
         if !first && !replicate::resets_player_gui(&self.doc) {
             return Vec::new();
         }

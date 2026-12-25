@@ -623,6 +623,12 @@ side {
     /// What the reset for a `CharacterWrite` removes from PlayerGui
     /// (`replicate::stale_player_gui`).
     pub stale_gui: Vec<Ref>,
+    /// Players whose `PlayerGui` has already been populated on their first
+    /// spawn. Stored by `Ref` in `World` rather than a weak-keyed Luau table
+    /// so collecting an unreferenced `Player` userdata cannot forget the
+    /// initial spawn and duplicate `StarterGui` on the next `Player.Character`
+    /// write.
+    pub gui_spawned: HashSet<Ref>,
     /// Players a script took out of Players this frame, for the session to
     /// fail the InvokeClient calls waiting on them (players_chat.rs
     /// player_leaving).
@@ -2540,6 +2546,7 @@ impl World {
             had_character: false,
             gui_reset_due: false,
             stale_gui: Vec::new(),
+            gui_spawned: HashSet::new(),
             players_left: Vec::new(),
             left_players: HashSet::new(),
             leaving_player: Ref::none(),

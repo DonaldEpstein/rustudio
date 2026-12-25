@@ -1792,9 +1792,9 @@ local function client_setup(dt)
 	return ui ~= nil or pending_whisper ~= nil or not client_ready or (not ui and not expchat_target_synced)
 end
 
--- Players whose PlayerGui a spawn filled: a later spawn copies StarterGui's
--- resetting guis only (REE services/players.rs reset_player_gui).
-local gui_spawned = setmetatable({}, { __mode = "k" })
+-- Players whose PlayerGui a spawn filled are tracked by Ref in Rust
+-- (`R.gui_spawned` / `R.mark_gui_spawned`) so Luau GC of an unreferenced
+-- Player userdata cannot forget the initial spawn.
 
 -- A server script's Character write (players_chat.rs character_write): the
 -- old character is destroyed a second on, as a departed player's is, unless
@@ -1869,8 +1869,8 @@ function __rs_spawn_player_gui(player)
 		return not (x:IsA("LayerCollector") and not x.ResetOnSpawn)
 	end
 	local starter = game:FindService("StarterGui")
-	local first = not gui_spawned[player]
-	gui_spawned[player] = true
+	local first = not R.gui_spawned(player)
+	R.mark_gui_spawned(player)
 	if not first and starter and not starter.ResetPlayerGuiOnSpawn then return end
 	if not first then
 		local kids = gui:GetChildren()
@@ -1891,7 +1891,7 @@ end
 -- Whether a spawn has already filled this player's PlayerGui. After a
 -- character a script set, a loaded one is not the player's first (play.rs).
 function __rs_player_gui_spawned(player)
-	return gui_spawned[player] == true
+	return R.gui_spawned(player)
 end
 
 -- When a script sets a Character that isn't in the DataModel yet, the
@@ -1908,7 +1908,7 @@ end
 -- The engine queues this after constructing an avatar and dispatching server
 -- CharacterAdded. Assigning Player.Character in Luau does not load an appearance.
 function __rs_character_appearance_loaded(player, character)
-	gui_spawned[player] = true
+	R.mark_gui_spawned(player)
 	if player.Character ~= character then return end
 	local humanoid = character:FindFirstChildOfClass("Humanoid")
 	if humanoid and not humanoid:FindFirstChildOfClass("HumanoidDescription") then

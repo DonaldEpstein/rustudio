@@ -9294,6 +9294,13 @@ mod parallel_solo_parity_tests {
             });
             if auto {
                 pair.wait_character();
+                // Force a full server Luau GC cycle while no script holds a
+                // strong reference to Player; the initial PlayerGui spawn must
+                // still be remembered so the next Character write resets
+                // instead of cloning StarterGui a second time.
+                if let Some(rt) = pair.host.play.as_ref().and_then(|s| s.server.as_ref()) {
+                    let _ = rt.runtime.lua.gc_collect();
+                }
             } else {
                 for _ in 0..60 {
                     pair.step(&kb);
