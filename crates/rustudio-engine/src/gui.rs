@@ -1200,6 +1200,8 @@ struct Hit {
     painted: bool,
     /// True when this hit came from a `CoreGui` root (e.g. SettingsHub, Topbar).
     core: bool,
+    /// On a SurfaceGui, which takes clicks but not mouse movement.
+    surface: bool,
 }
 
 enum Img {
@@ -1506,6 +1508,8 @@ pub struct Gui {
     pressed: Option<(Ref, u8)>,
     /// Whether the pointer was over a sinking GuiObject on the last `input` call.
     last_over_sink: bool,
+    /// Whether `last_over_sink` was only because of a SurfaceGui.
+    last_sink_on_surface: bool,
     /// Whether the mouse wheel was over a sinking / scrolling GuiObject on the last `input` call.
     last_wheel_sunk: bool,
     /// The object being dragged with the left button.
