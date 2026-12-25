@@ -30,6 +30,11 @@ pub struct Game {
     pub default_player_scripts: bool,
     pub log_cleared: bool,
     pub log_drained: usize,
+    /// The last frame something was loading (`loading`), as far as a headless
+    /// screenshot run looked (run_harness.rs).
+    pub loading_at: u64,
+    /// The edit view left parts or terrain for later frames.
+    pub(crate) scene_more: bool,
     pub viewport_drawn: bool,
     pub doc: Document,
     pub cam: Camera,
@@ -512,6 +517,8 @@ impl Game {
             default_player_scripts: true,
             log_cleared: false,
             log_drained: 0,
+            loading_at: 0,
+            scene_more: false,
             viewport_drawn: false,
             doc: Document::new_place(),
             cam: Camera::default(),
@@ -906,6 +913,23 @@ impl Game {
     pub fn materials_busy(&self) -> bool {
         rustudio_render::matpack::busy()
             || rustudio_render::matpack::generation() != self.material_gen
+    }
+
+    /// Whether the edit view may still change because something it shows is
+    /// loading: a file, an image, a mesh, a material, a font, the sky, the
+    /// light grid, or parts and terrain left for a later frame.
+    pub fn loading(&self) -> bool {
+        rustudio_core::loading::busy()
+            || rustudio_core::studio_content::is_installing()
+            || self.assets.busy()
+            || self.account.busy()
+            || self.textures.counts().0 > 0
+            || self.meshes.counts().0 > 0
+            || self.materials_busy()
+            || self.asset_gen != self.draws_asset_gen
+            || self.scene_more
+            || !self.draw_cache.waiting.is_empty()
+            || self.lighting.lightgrid_pending()
     }
 
     pub fn play_step(&self, dt: f32) -> f32 {

@@ -365,6 +365,9 @@ pub const UNDO_MERGE_MS: u64 = 700;
 
 // Harness
 pub const SCREENSHOT_FRAMES: u64 = 120;
+/// A `--headless` screenshot is taken once nothing has been loading for this
+/// many frames: what has loaded can ask for more the frame after (estimate).
+pub const SCREENSHOT_QUIET_FRAMES: u64 = 20;
 
 // Scripts (Luau runtime)
 /// A resume running longer than this errors "Script timeout: exhausted
