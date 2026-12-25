@@ -10,12 +10,13 @@ what the project is; this is how to find your way around and check your work.
 cargo test --profile quick -p rustudio-engine --lib name_of_test
 # a binary to try out: target/agent/rustudio
 cargo build --profile agent
-# every test, before you hand over
+# every test; slow, and CI runs it on every pull request
 cargo test --workspace
 ```
 
-Use `cargo build --release` only for benchmarks and for what gets installed.
-To keep rebuilds short:
+Run focused tests while you work, and the full suite when a change reaches
+across crates. Use `cargo build --release` only for benchmarks and for what
+gets installed. To keep rebuilds short:
 
 - Don't set `CARGO_INCREMENTAL=0` on your own machine.
 - Keep one target directory and one build folder for each line of work.
