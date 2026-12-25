@@ -12545,6 +12545,8 @@ mod client_start_order_tests {
             ("a TextButton", "{ class = 'TextButton' }", false),
             ("under PlayerGui", "{ playerGui = true }", true),
         ];
+        // A menu opened by another test would hide these GUIs from the mouse.
+        let _channel = rustudio_engine::gui::share_channel(2);
         let mut game = Game::new(None);
         let view = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         game.viewport_rect = view;
