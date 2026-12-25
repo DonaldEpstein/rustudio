@@ -55,7 +55,11 @@ pub struct Layers {
     items: HashMap<Ref, rustc_hash::FxHashMap<Ref, Vec<Prep>>>,
     gen: HashMap<Ref, u64>,
     targets: HashMap<Ref, Target>,
+    /// Replaced texture IDs kept alive through the current frame's paint pass
+    /// and freed on the next `render_viewport_frames` call.
+    retired_ids: Vec<egui::TextureId>,
     blit: Option<Blit>,
+    fallback_glass: Option<wgpu::BindGroup>,
     /// The world's globals from the last frame (material params, exposure).
     pub(super) base: Option<Globals>,
     /// Bumped whenever Renderer::rebind_globals replaces any globals binding.
@@ -375,6 +379,17 @@ impl Renderer {
         Some(png)
     }
 
+    /// True when any offscreen ViewportFrame target or deferred free is live.
+    pub fn has_vf_targets(&self) -> bool {
+        !self.vf.targets.is_empty() || !self.vf.retired_ids.is_empty()
+    }
+
+    /// Resets the per-frame material upload throttle for preview-only frames
+    /// that have no main world render pass.
+    pub fn reset_material_uploads(&mut self) {
+        self.material_uploads = 0;
+    }
+
     /// Draws the ViewportFrames in `reqs` whose parts, camera, size or
     /// lighting changed since their last draw; frees the targets of frames
     /// not asked for in 30 s. After the frame's `render` (skinned vertices
@@ -382,6 +397,10 @@ impl Renderer {
     pub fn render_viewport_frames(&mut self, rs: &egui_wgpu::RenderState, reqs: &HashMap<Ref, Request>) {
         self.pool.flush();
         self.vf.drawn = 0;
+        for id in self.vf.retired_ids.drain(..) {
+            rs.renderer.write().free_texture(&id);
+            crate::world_gui::unregister_native(id);
+        }
         let now = Instant::now();
         let mut gone = Vec::new();
         self.vf.targets.retain(|r, t| {
@@ -398,10 +417,20 @@ impl Renderer {
         // Layers no frame asks for and nothing holds: forget their generation.
         let Renderer { vf, .. } = self;
         vf.gen.retain(|l, _| vf.items.get(l).is_some_and(|s| !s.is_empty()) || vf.targets.contains_key(l));
-        let (Some(base), Some(glass_bg)) = (self.vf.base, self.target.as_ref().map(|t| t.glass_bg.clone())) else {
+        if reqs.is_empty() {
             return;
-        };
+        }
+        // A restored widget can be visible before the first world draw.
+        // ViewportFrames supply their own camera and lighting. Their shader
+        // doesn't sample the glass snapshot, but the pipeline needs its group.
         let device = &rs.device;
+        let base = self.vf.base.unwrap_or_else(bytemuck::Zeroable::zeroed);
+        let glass_bg = match &self.target {
+            Some(target) => target.glass_bg.clone(),
+            None => self.vf.fallback_glass.get_or_insert_with(|| {
+                Self::glass_group(device, &self.glass_layout, self.tight, &self.black_view, &self.black_view)
+            }).clone(),
+        };
         if self.vf.blit.is_none() {
             let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("viewport frame blit"),
@@ -453,8 +482,9 @@ impl Renderer {
             let size = [req.size[0].clamp(1, 4096), req.size[1].clamp(1, 4096)];
             if self.vf.targets.get(&vf).is_none_or(|t| t.size != size) {
                 if let Some(old) = self.vf.targets.remove(&vf) {
-                    rs.renderer.write().free_texture(&old.id);
-                    crate::world_gui::unregister_native(old.id);
+                    // Defer freeing until the next pass so any mesh already
+                    // emitted earlier in this frame still resolves `old.id`.
+                    self.vf.retired_ids.push(old.id);
                 }
                 let t = self.vf_target(rs, size);
                 self.vf.targets.insert(vf, t);

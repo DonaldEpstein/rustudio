@@ -1710,6 +1710,8 @@ pub(crate) struct ThreadedPlay {
     /// (made earlier in the same UI pass), waiting for the next dispatch:
     /// `(client_id, edits)`.
     early_client_edits: Vec<(u64, Vec<EditorEdit>)>,
+    /// Luau chunks running on a client's thread: chunk id to client id.
+    client_evals: rustc_hash::FxHashMap<u64, u64>,
     /// Opt-in `RUSTUDIO_STALL_TRACE` timestamps for Main client-frame staleness.
     stall_last_main_at: Option<rustudio_core::time::Instant>,
     stall_last_client_apply_at: Option<rustudio_core::time::Instant>,
@@ -3524,6 +3526,7 @@ impl Game {
             leave_requested: false,
             failed_clients: Vec::new(),
             early_client_edits: Vec::new(),
+            client_evals: Default::default(),
             stall_last_main_at: None,
             stall_last_client_apply_at: None,
             stall_last_emit_at: None,
@@ -3869,6 +3872,74 @@ impl Game {
             f(game)
         })
             .and_then(|reply| reply.recv()).ok()
+    }
+
+    /// The client `Side::Client` means to the editor when clients run on their
+    /// own threads: the one in front, else the one last viewed. None when they
+    /// don't (the Play worker's game then has the clients itself).
+    pub(crate) fn local_client_in_front(&self) -> Option<u64> {
+        let worker = self.play_thread.as_ref().filter(|t| t.parallel_clients)?;
+        if let Some(idx) = self.focused_play_client() {
+            // In multi-window mode, `focused_client` indexes `client_windows`,
+            // whose order can differ from `local_clients` (first-frame order).
+            if self.is_multi_window() {
+                if let Some(cid) = self
+                    .play
+                    .as_ref()
+                    .and_then(|s| s.client_windows.get(idx))
+                    .map(|w| w.client_id)
+                {
+                    if worker.local_clients.iter().any(|c| c.client_id == cid) {
+                        return Some(cid);
+                    }
+                }
+            }
+            return worker
+                .local_clients
+                .get(idx)
+                .or(worker.local_clients.first())
+                .map(|c| c.client_id);
+        }
+        worker
+            .local_clients
+            .get(worker.local_viewed)
+            .or(worker.local_clients.first())
+            .map(|c| c.client_id)
+    }
+
+    /// `on_play_worker` for a client that runs on its own thread. (The Play
+    /// worker's own copy of it only relays: no script of the player runs
+    /// there and what a chunk makes there never reaches the client.) None when
+    /// the client has not joined yet or is gone.
+    pub(crate) fn on_local_client<R: Send + 'static>(
+        &mut self,
+        client_id: u64,
+        f: impl FnOnce(&mut Game) -> R + Send + 'static,
+    ) -> Option<R> {
+        self.play_thread.as_ref()?;
+        let edits = EditorEdits::take(self);
+        let multi_window = self.is_multi_window();
+        let worker = self.play_thread.as_mut()?;
+        worker.flush_edits(multi_window, edits);
+        worker.local_clients.iter().find(|c| c.client_id == client_id)?.run(f)
+    }
+
+    /// Which client a chunk of `luau_eval` runs on, by the chunk's id: its
+    /// outcome is there whichever client is in front by then.
+    pub(crate) fn note_client_eval(&mut self, id: u64, client_id: u64) {
+        if let Some(t) = self.play_thread.as_mut() {
+            t.client_evals.insert(id, client_id);
+        }
+    }
+
+    pub(crate) fn client_eval(&self, id: u64) -> Option<u64> {
+        self.play_thread.as_ref()?.client_evals.get(&id).copied()
+    }
+
+    pub(crate) fn end_client_eval(&mut self, id: u64) {
+        if let Some(t) = self.play_thread.as_mut() {
+            t.client_evals.remove(&id);
+        }
     }
 
     pub(crate) fn threaded_status(&self) -> Option<String> {
@@ -5485,6 +5556,52 @@ mod server_mailbox_tests {
             "",
         );
         play_until(&mut game, "the script goes on", |g| g.log.iter().any(|l| l.text.contains("loaded: false then true")));
+        game.stop_play(&mut ());
+    }
+
+    /// A chunk for the client (the command bar, MCP) runs in the client's own
+    /// DataModel: what it makes is there and not on the server, and it prints
+    /// as the client; one that yields is answered too.
+    #[test]
+    fn a_client_chunk_runs_on_the_clients_own_thread() {
+        let mut game = parallel_solo_play("");
+        play_until(&mut game, "the client joins", |g| g.parallel_client_joined());
+        assert_eq!(
+            game.run_luau_client(0, "game.Players.LocalPlayer:SetAttribute('Own', 'client')"),
+            None
+        );
+        let run = |game: &mut Game, side: Side, id: u64, code: &str| {
+            game.mcp_eval_start(side, code, id).unwrap();
+            let ctx = egui::Context::default();
+            for _ in 0..200 {
+                if let Some(outcome) = game.mcp_eval_poll(side, id) {
+                    return outcome;
+                }
+                game.frame_no += 1;
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("no outcome for {code}");
+        };
+        let made = run(
+            &mut game,
+            Side::Client,
+            1,
+            "Instance.new('Sound', workspace).Name = 'FromClient'
+            task.wait()
+            print('client chunk ran')
+            return game.Players.LocalPlayer:GetAttribute('Own')",
+        );
+        assert_eq!(made["values"][0], "client", "{made}");
+        let made = run(&mut game, Side::Server, 2, "Instance.new('Sound', workspace).Name = 'FromServer' print('server chunk ran')");
+        assert_eq!(made["ok"], true, "{made}");
+        assert_eq!(game.run_luau_client(0, "assert(workspace:FindFirstChild('FromClient'))"), None);
+        assert_eq!(game.run_luau(Side::Server, "assert(not workspace:FindFirstChild('FromClient'))"), None);
+        assert_eq!(game.run_luau(Side::Server, "assert(workspace:FindFirstChild('FromServer'))"), None);
+        play_until(&mut game, "both print as their side", |g| {
+            let printed = |text: &str| g.log.iter().any(|l| l.text.starts_with(text));
+            printed("[Client] client chunk ran") && printed("[Server] server chunk ran")
+        });
         game.stop_play(&mut ());
     }
 

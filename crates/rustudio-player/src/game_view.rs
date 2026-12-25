@@ -1630,13 +1630,17 @@ impl Game {
             }
         }
         self.sync_draws_of(false, &live_redo);
+        self.sync_viewport_frame_draws(&live_redo);
+    }
+
+    fn sync_viewport_frame_draws(&mut self, live_redo: &[Ref]) {
         // ViewportFrames' parts: the same resolution, their own scene,
         // cache and renderer layer.
         std::mem::swap(&mut self.scene, &mut self.vf_scene);
         std::mem::swap(&mut self.draw_cache, &mut self.vf_draw_cache);
         std::mem::swap(&mut self.draws_asset_gen, &mut self.vf_draws_asset_gen);
         let stats = self.draw_stats;
-        self.sync_draws_of(true, &live_redo);
+        self.sync_draws_of(true, live_redo);
         self.draw_stats = stats;
         std::mem::swap(&mut self.scene, &mut self.vf_scene);
         std::mem::swap(&mut self.draw_cache, &mut self.vf_draw_cache);
@@ -4752,6 +4756,30 @@ impl Game {
                 self.hotbar_mouse_drag = None;
             }
             false
+        }
+    }
+
+    /// True when widget ViewportFrame scene entries or GPU targets are live
+    /// and need cleanup if all previews disappear while the place tab is hidden.
+    pub fn has_widget_vf_state(&self) -> bool {
+        self.vf_scene.has_viewport_frames()
+            || self.renderer.as_ref().is_some_and(|r| r.has_vf_targets())
+    }
+
+    /// Draw only the visible plugin previews when there is no world pass.
+    /// Keep the world's draw cache, terrain and GUI out of this update.
+    pub fn render_widget_viewport_frames(&mut self, requests: &std::collections::HashMap<Ref, Request>) {
+        let roots = requests.keys().copied().collect();
+        self.vf_scene.set_viewport_frames(&self.doc, &roots);
+        self.vf_scene.sync(&mut self.doc);
+        if self.renderer.is_none() {
+            return;
+        }
+        rustudio_render::render_thread::wait();
+        self.sync_viewport_frame_draws(&[]);
+        if let (Some(r), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
+            r.reset_material_uploads();
+            r.render_viewport_frames(rs, requests);
         }
     }
 

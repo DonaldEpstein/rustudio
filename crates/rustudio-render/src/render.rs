@@ -1098,6 +1098,26 @@ pub mod gpu_check {
             alpha: 1.0,
             ..scene.parts[0].draw
         };
+
+        // A restored dock can show a plugin before the first world target exists.
+        let req = vf::Request {
+            size: [64, 64],
+            cam: Xform { pos: Vec3::new(0.0, 0.0, 10.0), rot: glam::Mat3::IDENTITY },
+            fov_y: 1.0,
+            ambient: [0.5; 3],
+            light: [1.0; 3],
+            light_dir: -Vec3::Y,
+            background: [0.0, 0.0, 0.0, 1.0],
+        };
+        let (preview, block) = (Ref::new(), Ref::new());
+        r.set_layer(block, Some(preview));
+        r.set_item(block, vec![host]);
+        r.render_viewport_frames(&rs, &std::collections::HashMap::from([(preview, req)]));
+        assert_eq!(r.vf.drawn, 1);
+        assert!(r.vf_texture(preview).is_some());
+        assert!(r.target_size().is_none());
+        r.remove_layered_item(block);
+
         let texture = PartDraw { custom_mesh: Some(plane), texture: Some(0), tex_mode: TexMode::Decal, cast_shadow: false, ..host };
         r.set_item(Ref::new(), vec![host, texture]);
         // Exercise water and glass depth plus a transparent instance
@@ -1246,15 +1266,6 @@ pub mod gpu_check {
         let (layer, part) = (Ref::new(), Ref::new());
         r.set_layer(part, Some(layer));
         r.set_item(part, vec![PartDraw { custom_mesh: None, ..scene.parts[0].draw }]);
-        let req = vf::Request {
-            size: [64, 64],
-            cam: Xform { pos: Vec3::new(0.0, 0.0, 10.0), rot: glam::Mat3::IDENTITY },
-            fov_y: 1.0,
-            ambient: [0.5; 3],
-            light: [1.0; 3],
-            light_dir: -Vec3::Y,
-            background: [0.0, 0.0, 0.0, 1.0],
-        };
         r.render_viewport_frames(&rs, &std::collections::HashMap::from([(layer, req)]));
         let main_vf_tex = r.vf_texture(layer).expect("the ViewportFrame was not drawn");
         // Detached PlayClient extra viewports keep isolated ViewportFrame layers and
@@ -3579,6 +3590,86 @@ mod cull_tests {
         r.finish_frame(rs);
         crate::render_thread::wait();
         r.read_frame(rs).expect("read_frame").2
+    }
+
+    /// Two SurfaceGuis with the same 2x2 picture enlarged, in one frame: the
+    /// one loaded as nearest neighbour (ResampleMode Pixelated) has only the
+    /// picture's two colours, the smooth one (Default) blends between them.
+    #[test]
+    fn world_gui_keeps_pixelated_images_sharp_beside_smooth_ones() {
+        use crate::world_gui::{push_surface, SurfacePlace};
+        use egui::epaint::{textures::TextureOptions, Color32, ColorImage, ImageDelta};
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, _)) = setup() else { return };
+        let size = [256u32, 128];
+        let image = ColorImage::new([2, 2], vec![Color32::RED, Color32::BLUE, Color32::RED, Color32::BLUE]);
+        let ids = [egui::TextureId::Managed(9001), egui::TextureId::Managed(9002)];
+        for (id, options) in ids.into_iter().zip([TextureOptions::LINEAR, TextureOptions::NEAREST]) {
+            rs.renderer.write().update_texture(&rs.device, &rs.queue, id, &ImageDelta::full(image.clone(), options));
+        }
+        let mut dom = rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel"));
+        let mut batches = Vec::new();
+        for (id, left) in ids.into_iter().zip([-0.9f32, 0.1]) {
+            let root = dom.insert(dom.root_ref(), rbx_dom_weak::InstanceBuilder::new("SurfaceGui"));
+            let mut mesh = egui::Mesh::with_texture(id);
+            let unit = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(1.0));
+            mesh.add_rect_with_uv(unit, unit, Color32::WHITE);
+            // (a unit canvas facing the camera; LightInfluence 0, Brightness 1)
+            let place = SurfacePlace {
+                clip: [[0.8, 0.0, 0.0, 0.0], [0.0, -1.6, 0.0, 0.0], [left, 0.8, 0.5, 1.0]],
+                rel: [[1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 1.0], [0.0, 0.0, -5.0, 0.0]],
+            };
+            push_surface(&mut batches, root, place, std::sync::Arc::new(mesh));
+        }
+        let cam = Vec3::new(0.0, 0.0, 8.0);
+        let view_rel = Mat4::look_to_rh(Vec3::ZERO, -Vec3::Z, Vec3::Y);
+        let mut globals: Globals = bytemuck::Zeroable::zeroed();
+        globals.view_proj = (Mat4::perspective_infinite_reverse_rh(1.0, 2.0, 0.1) * view_rel).to_cols_array_2d();
+        globals.cam_pos = [cam.x, cam.y, cam.z, 0.0];
+        globals.params = [0.0, 1.0, 0.0, 0.0]; // (no lights, exposure 1)
+        // The middle row of each picture, from the first to the last column.
+        let mut rows = [Vec::new(), Vec::new()];
+        for _ in 0..200 {
+            let frame = Frame {
+                globals,
+                postfx: Default::default(),
+                quality: None,
+                cull_view_proj: Mat4::perspective_rh(1.0, 2.0, 0.1, 100.0) * Mat4::look_to_rh(cam, -Vec3::Z, Vec3::Y),
+                fov_y: 1.0,
+                lights: &[],
+                shadows: false,
+                immediate_shadows: false,
+                sun_cascades: crate::sun_shadow::cascades(cam, -Vec3::Z, [1.0, 0.5], Vec3::Y, 0.2),
+                lines: &[],
+                sky: false,
+                water: Default::default(),
+                clouds: None,
+                probe: None,
+                wireframe: false,
+                adorn: &[],
+            };
+            r.render(&rs, size, &frame);
+            r.draw_world_gui(&rs, (0, None), &batches, None);
+            r.finish_frame(&rs);
+            crate::render_thread::wait();
+            let picture = r.read_frame(&rs).expect("read_frame").2;
+            let y = size[1] as usize / 2;
+            for (row, x0) in rows.iter_mut().zip([13usize, 141]) {
+                *row = (x0 + 2..x0 + 100).map(|x| { let i = (y * size[0] as usize + x) * 4; [picture[i], picture[i + 2]] }).collect();
+            }
+            // (the smooth one waits for its mip copy, made on another thread)
+            if rows[0][0][0] > 150 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mixed = |row: &[[u8; 2]]| row.iter().filter(|[red, blue]| *red > 40 && *blue > 40).count();
+        for row in &rows {
+            assert!(row[0][0] > 150 && row[0][1] < 40, "red at the left: {:?}", row[0]);
+            assert!(row[97][1] > 150 && row[97][0] < 40, "blue at the right: {:?}", row[97]);
+        }
+        assert!(mixed(&rows[0]) > 20, "Default blends: {:?}", rows[0]);
+        assert!(mixed(&rows[1]) <= 1, "Pixelated has a hard edge: {:?}", rows[1]);
     }
 
     /// Enlarged 2x2 ColorMap + different-size 4x4 EmissiveMask rendered side by
@@ -12610,6 +12701,23 @@ impl Renderer {
         }
     }
 
+    fn glass_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        tight: bool,
+        color: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        let entries = [
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(color) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
+        ];
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("glass scene snapshot"), layout,
+            entries: if tight { &[] } else { &entries },
+        })
+    }
+
     fn try_make_target(&mut self, rs: &egui_wgpu::RenderState, size: [u32; 2], samples: u32) -> bool {
         self.ensure_pipelines(rs, samples);
         #[cfg(target_arch = "wasm32")]
@@ -12680,18 +12788,7 @@ impl Renderer {
         let glass_depth = glass_depth_tex.create_view(&Default::default());
         owned_textures.push(glass_depth_tex);
         let scene_copy_view = scene_copy.create_view(&Default::default());
-        let glass_entries: Vec<_> = if self.tight {
-            Vec::new()
-        } else {
-            vec![
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&scene_copy_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&glass_depth) },
-            ]
-        };
-        let glass_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("glass scene snapshot"), layout: &self.glass_layout,
-            entries: &glass_entries,
-        });
+        let glass_bg = Self::glass_group(device, &self.glass_layout, self.tight, &scene_copy_view, &glass_depth);
         let display = tex(
             "viewport",
             DISPLAY_FORMAT,

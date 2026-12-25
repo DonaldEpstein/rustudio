@@ -57,9 +57,53 @@ pub(super) fn has_disabled_rig_joint_in_doc(doc: &Document, model: Ref, root: Re
     })
 }
 
+/// Whether `Humanoid.EvaluateStateMachine` is off in `doc`. The Humanoid keeps
+/// the state it had and nothing holds the body up, so a limb whose joint is
+/// disabled hangs loose whatever that state is (Studio, an R6 character with
+/// ball sockets: `GetState()` reads FallingDown while the body topples).
+pub(super) fn state_machine_off(doc: &Document, humanoid: Ref) -> bool {
+    matches!(doc.prop(humanoid, "EvaluateStateMachine"), Some(Variant::Bool(false)))
+}
+
+/// Splits a character's limbs into bodies of their own, or puts them back into
+/// one, as its state and rig joints ask. Returns whether they are loose.
+pub(super) fn sync_loose_limbs(
+    doc: &mut Document,
+    physics: &mut rustudio_physics::physics::Physics,
+    model: Ref,
+    root: Ref,
+    state: State,
+    evaluating: bool,
+) -> bool {
+    let disabled_rig_joint = (!evaluating || matches!(state, State::Ragdoll | State::PlatformStanding))
+        && has_disabled_rig_joint_in_doc(doc, model, root);
+    let loose = matches!(state, State::Ragdoll | State::Physics) || disabled_rig_joint;
+    if loose {
+        let ragdoll_synth = state == State::Ragdoll && !disabled_rig_joint;
+        let _ = physics.set_humanoid_articulated(doc, model, root, true, ragdoll_synth);
+    } else if physics.is_humanoid_articulated(model) {
+        if let Some((rxf, v_avg)) = physics.set_humanoid_articulated(doc, model, root, false, false) {
+            let parts: Vec<(Ref, Xform)> = doc
+                .dom
+                .descendants_of(model)
+                .filter(|i| doc::is_a(&i.class, "BasePart"))
+                .filter_map(|i| {
+                    let r = i.referent();
+                    rustudio_render::scene::xform_of(doc, r).map(|x| (r, x))
+                })
+                .collect();
+            physics.add_humanoid(doc, model, root, &parts);
+            physics.teleport_humanoid(model, &rxf);
+            physics.set_velocity(root, v_avg);
+        }
+    }
+    loose
+}
+
 /// Collects character models in `cd` whose limbs are articulated by physics
-/// (`Ragdoll`, `Physics`, or `PlatformStanding` with a disabled non-root rig joint)
-/// so `ClientJoints` does not overwrite their replicated limb CFrames.
+/// (`Ragdoll`, `Physics`, or a disabled non-root rig joint in
+/// `PlatformStanding` or with the state machine off) so `ClientJoints` does not
+/// overwrite their replicated limb CFrames.
 pub(super) fn collect_articulated_rigs(
     cd: &Document,
     humanoid_states: &HashMap<Ref, &'static str>,
@@ -71,7 +115,7 @@ pub(super) fn collect_articulated_rigs(
         };
         if matches!(st, "Ragdoll" | "Physics") {
             out.insert(model);
-        } else if st == "PlatformStanding" {
+        } else if st == "PlatformStanding" || (st != "Dead" && state_machine_off(cd, h)) {
             let root = cd.find_named(model, "HumanoidRootPart").or_else(|| match cd.prop(model, "PrimaryPart") {
                 Some(Variant::Ref(r)) if r.is_some() && cd.exists(r) => Some(r),
                 _ => None,
@@ -1545,7 +1589,11 @@ impl Game {
                 s.physics.humanoid_air_friction(model, &air_parts, false);
             }
             self.sync_client_controller_manager(model);
-            if out.limbs_off {
+            let loose = self
+                .play
+                .as_mut()
+                .is_some_and(|s| sync_loose_limbs(&mut self.doc, &mut s.physics, model, root, state_after, false));
+            if out.limbs_off && !loose {
                 self.hum_state_collide(model, state_after);
             }
             self.hum_sync_collide(model);
@@ -1669,38 +1717,12 @@ impl Game {
         // Live Ragdoll / Physics limb articulation (and PlatformStanding when a
         // ragdoll script has disabled non-root rig joints): split the character
         // into articulated dynamic limb bodies and re-couple on exit.
-        let disabled_rig_joint = matches!(state_after, State::Ragdoll | State::PlatformStanding)
-            && self.has_disabled_rig_joint(model, root);
-        let want_art = matches!(state_after, State::Ragdoll | State::Physics)
-            || (state_after == State::PlatformStanding && disabled_rig_joint);
-        if out.limbs_off && !want_art {
+        let loose = self
+            .play
+            .as_mut()
+            .is_some_and(|s| sync_loose_limbs(&mut self.doc, &mut s.physics, model, root, state_after, true));
+        if out.limbs_off && !loose {
             self.hum_state_collide(model, state_after);
-        }
-        let is_art = self.play.as_ref().is_some_and(|s| s.physics.is_humanoid_articulated(model));
-        if want_art {
-            let ragdoll_synth = state_after == State::Ragdoll && !disabled_rig_joint;
-            if let Some(s) = self.play.as_mut() {
-                let _ = s.physics.set_humanoid_articulated(&mut self.doc, model, root, true, ragdoll_synth);
-            }
-        } else if is_art {
-            if let Some(s) = self.play.as_mut() {
-                let recoupled = s.physics.set_humanoid_articulated(&mut self.doc, model, root, false, false);
-                if let Some((rxf, v_avg)) = recoupled {
-                    let parts: Vec<(Ref, Xform)> = self
-                        .doc
-                        .dom
-                        .descendants_of(model)
-                        .filter(|i| doc::is_a(&i.class, "BasePart"))
-                        .filter_map(|i| {
-                            let r = i.referent();
-                            rustudio_render::scene::xform_of(&self.doc, r).map(|x| (r, x))
-                        })
-                        .collect();
-                    s.physics.add_humanoid(&self.doc, model, root, &parts);
-                    s.physics.teleport_humanoid(model, &rxf);
-                    s.physics.set_velocity(root, v_avg);
-                }
-            }
         }
         self.hum_sync_collide(model);
         out
@@ -2004,13 +2026,6 @@ impl Game {
     /// Whether `Humanoid.EvaluateStateMachine` is enabled (true by default).
     fn evaluate_state_machine(&self, humanoid: Ref) -> bool {
         !matches!(self.owned_humanoid_prop(humanoid, "EvaluateStateMachine"), Some(Variant::Bool(false)))
-    }
-
-    /// Whether a non-root `Motor6D`, `Motor`, or `AnimationConstraint` in `model`
-    /// is explicitly disabled (`Enabled == false`), indicating a script-driven
-    /// ragdoll or joint-broken rig.
-    pub(super) fn has_disabled_rig_joint(&self, model: Ref, root: Ref) -> bool {
-        has_disabled_rig_joint_in_doc(&self.doc, model, root)
     }
 
     /// Updates `ControllerPartSensor` instances attached to the character's
@@ -2590,6 +2605,13 @@ impl Game {
             ch.accessories_seen = seen;
             rig_rebuilt = true;
         }
+        // Loose limbs live as individual bodies in general physics until the
+        // character reassembles: never re-skip them or rebuild a HumBody.
+        let loose = s.physics.is_humanoid_articulated(model);
+        if loose {
+            s.physics.join_loose_humanoid(model, &parts);
+            return;
+        }
         // Claim late descendants before the physics sync. Otherwise the
         // character body can collide with a duplicate in the loose world: an
         // avatar's CollisionPart (Massless, colliding, welded to the root)
@@ -2725,27 +2747,55 @@ impl Game {
         let Some((count, prev)) = self.play.as_ref().map(|s| (s.client_count, s.active_client)) else { return };
         for idx in 0..count {
             self.swap_client(idx);
-            let Some(s) = self.play.as_mut() else { continue };
-            let char_server_owned = s.character_server_owned(&self.doc);
-            let Some(ch) = s.character.as_mut() else { continue };
-            let Some((server_was, client_was)) = ch.dynamic.roots_seen.take() else { continue };
-            let root = ch.rig.root;
-            let client = s
-                .map
-                .s2c
-                .get(&root)
-                .filter(|_| !char_server_owned)
-                .and_then(|c| s.other_doc.as_ref().and_then(|cd| rustudio_render::scene::xform_of(cd, *c)));
-            let server = rustudio_render::scene::xform_of(&self.doc, root);
-            let moved = |now: Option<Xform>, was: Option<Xform>| match (now, was) {
-                (Some(n), Some(w)) => ((n.pos - w.pos).length() > 1e-4 || !(n.rot - w.rot).abs_diff_eq(Mat3::ZERO, 1e-4)).then_some(n),
-                _ => None,
-            };
-            // (The body may have just moved to a server write the client copy hasn't
-            // had yet: each side against its own value; the server's write first.)
-            ch.dynamic.script_root = moved(server, server_was).or_else(|| moved(client, client_was));
+            let Some(moved) = self.hum_root_moved() else { continue };
+            if let Some(ch) = self.play.as_mut().and_then(|s| s.character.as_mut()) {
+                ch.dynamic.script_root = moved;
+            }
         }
         self.swap_client(prev);
+    }
+
+    /// Where a script moved the active client's root since `hum_roots_seen`
+    /// (None: it did not), once a snapshot (outer None: there is none).
+    fn hum_root_moved(&mut self) -> Option<Option<Xform>> {
+        let s = self.play.as_mut()?;
+        let char_server_owned = s.character_server_owned(&self.doc);
+        let ch = s.character.as_mut()?;
+        let (server_was, client_was) = ch.dynamic.roots_seen.take()?;
+        let root = ch.rig.root;
+        let client = s
+            .map
+            .s2c
+            .get(&root)
+            .filter(|_| !char_server_owned)
+            .and_then(|c| s.other_doc.as_ref().and_then(|cd| rustudio_render::scene::xform_of(cd, *c)));
+        let server = rustudio_render::scene::xform_of(&self.doc, root);
+        let moved = |now: Option<Xform>, was: Option<Xform>| match (now, was) {
+            (Some(n), Some(w)) => ((n.pos - w.pos).length() > 1e-4 || !(n.rot - w.rot).abs_diff_eq(Mat3::ZERO, 1e-4)).then_some(n),
+            _ => None,
+        };
+        // (The body may have just moved to a server write the client copy hasn't
+        // had yet: each side against its own value; the server's write first.)
+        Some(moved(server, server_was).or_else(|| moved(client, client_was)))
+    }
+
+    /// After Stepped / PreSimulation: a root they moved (CFrame, PivotTo,
+    /// MoveTo) is where the world steps the active client's body from.
+    /// stepHumanoid read the root before them, and the step's pose would put
+    /// the character back.
+    pub(super) fn hum_stepped_root_write(&mut self, model: Ref) {
+        let Some(Some(xf)) = self.hum_root_moved() else { return };
+        let Some(s) = self.play.as_mut() else { return };
+        if s.physics.is_humanoid_remote_owned(model) {
+            return;
+        }
+        let Some((root, unseated)) = s.character.as_ref().map(|c| (c.rig.root, c.seat.is_none())) else { return };
+        let held = Self::root_anchored(&self.doc, s, root, unseated);
+        s.physics.teleport_humanoid(model, &xf);
+        s.physics.anchor_humanoid(model, held.then_some(xf));
+        if let Some(ch) = s.character.as_mut() {
+            ch.last_root = Some(xf);
+        }
     }
 
     /// After the Animator and Stepped: the colliders follow the animated
@@ -2826,7 +2876,11 @@ impl Game {
         }
         let articulated = s.physics.is_humanoid_articulated(model);
         let pose = if articulated { Vec::new() } else { ch.rig.solve(root_xf, &ch.dynamic.transforms) };
-        ch.last_root = Some(root_xf);
+        ch.last_root = if articulated {
+            rustudio_render::scene::xform_of(&self.doc, ch.rig.root).or(Some(root_xf))
+        } else {
+            Some(root_xf)
+        };
         ch.body.pos = root_xf.pos - Vec3::Y * ch.root_lift;
         ch.yaw = rustudio_physics::humanoid::yaw_of_look(-root_xf.rot.z_axis);
         ch.velocity = s.physics.humanoid_com_velocity(model).unwrap_or(v);
@@ -5585,6 +5639,63 @@ mod floor_material_tests {
             assert_eq!(peer.char_owner.epoch, cur_epoch);
             assert!(peer.char_owner.latest_pose.is_none(), "stale client pose must be discarded while anchored");
         }
+        game.stop_play(&mut ());
+    }
+
+    /// In-process Play (mobile/WASM/fixed-step/ServerAuthority) must not freeze
+    /// a living ragdoll on Frame 2 when `ensure_hum_body` runs: loose limbs
+    /// stay out of `physics.skip` and keep falling under gravity.
+    #[test]
+    fn in_process_living_ragdoll_stays_loose_past_frame_two() {
+        use rbx_dom_weak::types::{CFrame, Enum, Matrix3, Variant, Vector3};
+        use rbx_dom_weak::InstanceBuilder;
+        use rustudio_engine::runtime::{RunMode, Side};
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.default_player_scripts = false;
+        let ws = game.doc.workspace().unwrap();
+        game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Floor")
+                .with_property("Anchored", Variant::Bool(true))
+                .with_property("Size", Variant::Vector3(Vector3::new(100.0, 2.0, 100.0)))
+                .with_property("CFrame", Variant::CFrame(CFrame::new(Vector3::new(0.0, -1.0, 0.0), Matrix3::identity()))),
+        );
+        let sp = game.doc.find_child(game.doc.dom.root_ref(), "StarterPlayer").unwrap();
+        game.doc.dom.get_by_ref_mut(sp).unwrap().properties.insert(
+            rbx_dom_weak::ustr("GameSettingsAvatar"),
+            Variant::Enum(Enum::from_u32(0)), // R6
+        );
+        game.start_play(RunMode::Play, &mut (), false, None);
+        let ctx = egui::Context::default();
+        for _ in 0..30 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), false, false);
+        }
+        let ragdoll = r#"
+            local p = game:GetService("Players"):GetPlayers()[1]
+            local c = p.Character
+            local h = c:FindFirstChildOfClass("Humanoid")
+            local root = c.HumanoidRootPart
+            root.CFrame = CFrame.new(0, 20, 0)
+            h.RequiresNeck = false
+            h.EvaluateStateMachine = false
+            for _, v in c:GetDescendants() do
+                if v:IsA("Motor6D") and v.Name ~= "RootJoint" then
+                    v.Enabled = false
+                end
+            end
+        "#;
+        assert_eq!(game.run_luau(Side::Server, ragdoll), None);
+        for _ in 0..30 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), false, false);
+        }
+        let check = r#"
+            local c = game:GetService("Players"):GetPlayers()[1].Character
+            assert(c.Torso.Position.Y < 18.0, "living ragdoll froze in air: Y=" .. tostring(c.Torso.Position.Y))
+            assert(c["Left Arm"].Position.Y < 18.0, "loose limb froze in air: Y=" .. tostring(c["Left Arm"].Position.Y))
+        "#;
+        assert_eq!(game.run_luau(Side::Server, check), None);
         game.stop_play(&mut ());
     }
 }

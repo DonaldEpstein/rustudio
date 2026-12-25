@@ -4126,6 +4126,41 @@ pub fn union_mesh_from_child_data(doc: &Document, r: Ref) -> Option<MeshAsset> {
     })
 }
 
+/// The `InitialSize` of a MeshPart showing `mesh`: the file's own bounds, which
+/// Roblox scales by Size / InitialSize. A flat axis counts as the smallest part
+/// size, as in an imported mesh. `None` for a mesh without any extent.
+pub fn initial_size(mesh: &MeshData) -> Option<Vec3> {
+    let extent = mesh.max - mesh.min;
+    (extent.is_finite() && extent.max_element() > 0.0).then(|| extent.max(Vec3::splat(crate::mech::MIN_PART_SIZE)))
+}
+
+/// The `InitialSize` a file must have for a MeshPart that has none (absent, or
+/// the class default 0, 0, 0), when its mesh is on this machine. `known` keeps
+/// the answer per mesh over one save.
+pub(crate) fn missing_initial_size(
+    inst: &rbx_dom_weak::Instance,
+    known: &mut std::collections::HashMap<String, Option<Vec3>>,
+) -> Option<Vec3> {
+    use rbx_dom_weak::types::Variant;
+    if inst.class != "MeshPart" {
+        return None;
+    }
+    if let Some(Variant::Vector3(v)) = inst.properties.get(&crate::ukey!("InitialSize")) {
+        if v.x != 0.0 || v.y != 0.0 || v.z != 0.0 {
+            return None;
+        }
+    }
+    let uri = [crate::ukey!("MeshContent"), crate::ukey!("MeshId")]
+        .iter()
+        .find_map(|key| content_string(inst.properties.get(key).cloned()).filter(|uri| !uri.is_empty()))?;
+    if let Some(&size) = known.get(&uri) {
+        return size;
+    }
+    let size = crate::assets::mesh_extent(&uri).map(|e| e.max(Vec3::splat(crate::mech::MIN_PART_SIZE)));
+    known.insert(uri, size);
+    size
+}
+
 /// Returns the parsed bounding-box extent of a `PartOperation`'s resolved local
 /// mesh (for Properties `MeshSize` fallback when `InitialSize` is missing/zero).
 pub fn union_mesh_extent(doc: &Document, r: Ref) -> Option<Vec3> {
@@ -4429,4 +4464,62 @@ pub struct MeshAsset {
     /// CharacterMesh: Studio 0.747 hangs the Boy torso's crotch below the
     /// Torso box, its top flush with the box top).
     pub origin: bool,
+}
+
+#[cfg(test)]
+mod mesh_part_size_tests {
+    use super::*;
+    use rbx_dom_weak::types::{Content, ContentId, Variant, Vector3};
+    use rbx_dom_weak::{ustr, InstanceBuilder};
+
+    /// A box of `size` far from the origin, as an OBJ.
+    fn box_obj(size: [f32; 3]) -> Vec<u8> {
+        let mut obj = String::new();
+        for i in 0..8 {
+            let at = |axis: usize| 100.0 + if i >> axis & 1 == 1 { size[axis] } else { 0.0 };
+            obj += &format!("v {} {} {}\n", at(0), at(1), at(2));
+        }
+        for [a, b, c, d] in [[1, 3, 4, 2], [5, 6, 8, 7], [1, 2, 6, 5], [3, 7, 8, 4], [1, 5, 7, 3], [2, 4, 8, 6]] {
+            obj += &format!("f {a} {b} {c}\nf {a} {c} {d}\n");
+        }
+        obj.into_bytes()
+    }
+
+    #[test]
+    fn saving_gives_a_mesh_part_without_initial_size_its_meshs() {
+        let id = "rbxtemp://test-initial-size-on-save";
+        crate::assets::register_generated(id, box_obj([400.0, 120.0, 200.0]));
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let part = |name: &str, uri: &str| {
+            InstanceBuilder::new("MeshPart")
+                .with_name(name)
+                .with_property("Size", Vector3::new(4.0, 1.2, 2.0))
+                .with_property("MeshId", ContentId::from(uri))
+                .with_property("MeshContent", Content::from_uri(uri))
+        };
+        doc.insert(ws, part("Unset", id));
+        // What a binary file gives back for a part it had no value for.
+        doc.insert(ws, part("Zero", id).with_property("InitialSize", Vector3::new(0.0, 0.0, 0.0)));
+        doc.insert(ws, part("Studio", id).with_property("InitialSize", Vector3::new(8.0, 9.0, 10.0)));
+        doc.insert(ws, part("Unknown", "rbxassetid://990250002"));
+        let revision = doc.place_revision;
+
+        for xml in [false, true] {
+            let bytes = doc.encode_all(xml).unwrap();
+            let saved = Document::from_place_bytes(&bytes, "saved".into()).unwrap();
+            let ws = saved.workspace().unwrap();
+            let value = |part: &str, prop: &str| {
+                let r = saved.find_named(ws, part).unwrap();
+                saved.dom.get_by_ref(r).unwrap().properties.get(&ustr(prop)).cloned()
+            };
+            let mesh = Some(Variant::Vector3(Vector3::new(400.0, 120.0, 200.0)));
+            assert_eq!(value("Unset", "InitialSize"), mesh, "xml: {xml}");
+            assert_eq!(value("Zero", "InitialSize"), mesh, "xml: {xml}");
+            assert_eq!(value("Studio", "InitialSize"), Some(Variant::Vector3(Vector3::new(8.0, 9.0, 10.0))));
+            assert!(matches!(value("Unknown", "InitialSize"), None | Some(Variant::Vector3(Vector3 { x: 0.0, .. }))));
+            assert_eq!(value("Unset", "Size"), Some(Variant::Vector3(Vector3::new(4.0, 1.2, 2.0))));
+        }
+        assert_eq!(doc.place_revision, revision, "saving is not an edit");
+    }
 }

@@ -1394,6 +1394,8 @@ fn character_write(lua: &Lua, player: Ref, value: &Value) -> mlua::Result<bool> 
         world(lua)?.fire(player, "CharacterAdded", vec![arg]);
         if in_dm {
             call("__rs_spawn_player_gui", MultiValue::from_vec(vec![inst_value(lua, player)?]))?;
+        } else {
+            call("__rs_player_gui_waits", MultiValue::from_vec(vec![inst_value(lua, player)?, inst_value(lua, new)?]))?;
         }
     }
     world(lua)?.record(RepOp::Event(player, "CharacterWrite"));
@@ -1486,6 +1488,24 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
     match (class, key) {
         ("Player", "Character") if world(lua)?.side == Side::Server && world(lua)?.mode != RunMode::Edit => {
             character_write(lua, r, value)
+        }
+        // A LocalScript's write is the generic one. A camera with no subject
+        // takes the new character first [measured in Studio Play 2026-12-24:
+        // "CameraSubject, CameraType, Character"].
+        ("Player", "Character") if world(lua)?.mode != RunMode::Edit => {
+            let model = {
+                let w = world(lua)?;
+                let d = w.d();
+                let local = d.find_child(d.dom.root_ref(), "Players").and_then(|p| d.prop(p, "LocalPlayer"));
+                let new = local == Some(Variant::Ref(r));
+                opt_inst(value)
+                    .filter(|&m| new && d.prop(r, "Character") != Some(Variant::Ref(m)))
+                    .filter(|&m| d.class_of(m).is_some_and(|c| doc::is_a(&c, "Model")))
+            };
+            if let Some(m) = model {
+                super::world::camera::character_set(lua, m)?;
+            }
+            Ok(false)
         }
         // Setting Player.Team [verified: matches Roblox]: the team
         // is only a way to set TeamColor and Neutral; the Team itself follows
@@ -1823,6 +1843,21 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             store_prop(lua, p, "InternalCharacterAppearanceLoaded", Variant::Bool(true))
         })?,
     )?;
+    r.set(
+        "gui_spawned",
+        lua.create_function(|lua, player: Value| {
+            let Some(p) = opt_inst(&player) else { return Ok(false) };
+            Ok(world(lua)?.gui_spawned.contains(&p))
+        })?,
+    )?;
+    r.set(
+        "mark_gui_spawned",
+        lua.create_function(|lua, player: Value| {
+            let Some(p) = opt_inst(&player) else { return Ok(()) };
+            world(lua)?.gui_spawned.insert(p);
+            Ok(())
+        })?,
+    )?;
     for (fn_name, core_only) in [("fire_game", false), ("fire_core", true)] {
         r.set(
             fn_name,
@@ -1922,10 +1957,14 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     r.set(
+        "defers",
+        lua.create_function(|lua, event: String| Ok(world(lua)?.signal_mode.defers(&event, &[])))?,
+    )?;
+    r.set(
         "load_character",
-        lua.create_function(|lua, p: Value| {
+        lua.create_function(|lua, (p, seq): (Value, Option<u64>)| {
             if let Some(p) = opt_inst(&p) {
-                world(lua)?.load_character.push(p);
+                world(lua)?.load_character.push((p, seq.unwrap_or(0)));
             }
             Ok(())
         })?,
@@ -2568,6 +2607,7 @@ pub fn account_identity(uid: i64, max: std::time::Duration) -> Option<Identity> 
 
 /// A line or command the local player sent (TextChannel:SendAsync, whisper,
 /// or legacy chat), to carry to the server runtime.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Outgoing {
     pub kind: String,
     pub channel: Option<Ref>,
@@ -2576,6 +2616,17 @@ pub struct Outgoing {
     pub metadata: String,
     pub id: String,
     pub target_uid: i64,
+}
+
+impl Outgoing {
+    /// The line for another DataModel, its channel being `to` of this one's.
+    /// None when that one doesn't have the channel.
+    pub fn carried(mut self, to: impl FnOnce(Ref) -> Option<Ref>) -> Option<Self> {
+        if let Some(channel) = self.channel {
+            self.channel = Some(to(channel)?);
+        }
+        Some(self)
+    }
 }
 
 /// The client's queued SendAsync / chat messages.
@@ -2605,13 +2656,13 @@ pub fn take_outgoing(lua: &Lua) -> Vec<Outgoing> {
 
 /// The server runtime receives a message: Player.Chatted, commands,
 /// ShouldDeliverCallback. Returns the user ids it's delivered to.
-pub fn server_receive(lua: &Lua, player: Ref, channel: Option<Ref>, m: &Outgoing) -> Vec<i64> {
+pub fn server_receive(lua: &Lua, player: Ref, m: &Outgoing) -> Vec<i64> {
     let f: Function = match lua.globals().get("__rs_pc_server_receive") {
         Ok(f) => f,
         Err(_) => return Vec::new(),
     };
     let res = (|| -> mlua::Result<Vec<i64>> {
-        let ch_val = match channel {
+        let ch_val = match m.channel {
             Some(c) => inst_value(lua, c)?,
             None => Value::Nil,
         };
@@ -2640,12 +2691,12 @@ pub fn server_receive(lua: &Lua, player: Ref, channel: Option<Ref>, m: &Outgoing
 
 /// The client runtime receives a delivered message (MessageReceived, the
 /// CoreGui window line, and the BubbleChat BillboardGui).
-pub fn client_receive(lua: &Lua, channel: Option<Ref>, sender: i64, m: &Outgoing) {
+pub fn client_receive(lua: &Lua, sender: i64, m: &Outgoing) {
     let Ok(f) = lua.globals().get::<Function>("__rs_pc_client_receive") else {
         return;
     };
     let r = (|| -> mlua::Result<()> {
-        let ch_val = match channel {
+        let ch_val = match m.channel {
             Some(c) => inst_value(lua, c)?,
             None => Value::Nil,
         };
@@ -2794,6 +2845,53 @@ mod tests {
             .eval()
             .expect("messages");
         assert_eq!(res, r##"<font color="#6b327c">Builder:</font>|<font color="#ff0000">OnRed:</font>"##);
+    }
+
+    /// As in Studio, SendAsync returns at once for a line and doesn't return
+    /// for a command, whose thread isn't kept.
+    #[test]
+    fn send_async_of_a_command_does_not_return() {
+        let mut doc = Document::new_place();
+        doc.ensure_services();
+        let players = doc.find_child(doc.dom.root_ref(), "Players").unwrap();
+        doc.dom.insert(players, rbx_dom_weak::InstanceBuilder::new("Player").with_name("Me").with_property("UserId", 5i64));
+        let rt = Runtime::new().expect("runtime");
+        let mut w = World::new(doc, RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().expect("globals");
+        rt.lua
+            .load(
+                r#"
+                local T = game:GetService("TextChatService")
+                local channel = Instance.new("TextChannel")
+                channel.Parent = T
+                local command = Instance.new("TextChatCommand")
+                command.PrimaryAlias = "/do"
+                command.Parent = T
+                returned, threads = {}, setmetatable({}, { __mode = "v" })
+                for _, text in { "words", "/do it" } do
+                    threads[text] = task.spawn(function()
+                        channel:SendAsync(text)
+                        table.insert(returned, text)
+                    end)
+                end
+                "#,
+            )
+            .exec()
+            .expect("sends");
+        let sent: Vec<String> = take_outgoing(&rt.lua).into_iter().map(|m| m.kind).collect();
+        assert!(sent.contains(&"cmd".to_string()), "{sent:?}");
+        for _ in 0..3 {
+            rt.resume_legacy(30.0);
+            rt.dispatch();
+        }
+        rt.lua.gc_collect().unwrap();
+        rt.lua.gc_collect().unwrap();
+        rt.lua
+            .load("assert(table.concat(returned, ',') == 'words', table.concat(returned, ',')) assert(threads['/do it'] == nil, 'kept')")
+            .exec()
+            .unwrap();
     }
 
     #[test]

@@ -788,7 +788,7 @@ impl ClientSim {
                 || self.local_unanchored.contains(r)
                 || self.delegated.contains(r)
                 || exclude.contains(r)
-                || p.hums.of_part.contains_key(r)
+                || p.in_humanoid(*r)
             {
                 continue;
             }
@@ -799,7 +799,7 @@ impl ClientSim {
             }
         }
         self.near.retain(|r, seen| {
-            if self.local_unanchored.contains(r) || self.delegated.contains(r) || exclude.contains(r) || p.hums.of_part.contains_key(r) {
+            if self.local_unanchored.contains(r) || self.delegated.contains(r) || exclude.contains(r) || p.in_humanoid(*r) {
                 return false;
             }
             if frame.saturating_sub(*seen) <= NEAR_KEEP {
@@ -887,7 +887,7 @@ impl ClientSim {
             let anchored_marks = p.anchored_marks.replace(Vec::new()).unwrap_or_default();
             for r in anchored_marks {
                 let Some(&s) = c2s.get(&r) else { continue };
-                if self.delegated.contains(&r) || p.hums.of_part.contains_key(&r) || !cd.exists(r) || !sd.exists(s) {
+                if self.delegated.contains(&r) || p.in_humanoid(r) || !cd.exists(r) || !sd.exists(s) {
                     continue;
                 }
                 let c_anch = is_anchored(cd, r);
@@ -909,7 +909,7 @@ impl ClientSim {
         }
         let fresh = p.fresh.replace(Vec::new()).unwrap_or_default();
         for r in fresh {
-            if p.hums.of_part.contains_key(&r) || self.delegated.contains(&r) {
+            if p.in_humanoid(r) || self.delegated.contains(&r) {
                 continue;
             }
             let Some(pb) = p.parts.get(&r) else { continue };

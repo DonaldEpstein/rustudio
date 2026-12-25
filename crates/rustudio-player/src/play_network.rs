@@ -1203,6 +1203,7 @@ fn update_is_empty(update: &Update) -> bool {
         && update.char_grant.is_none()
         && update.char_impulses.is_empty()
         && update.kicked.is_none()
+        && update.chat.is_empty()
 }
 
 fn send_update(link: &Link, mut update: Update) -> Result<(), String> {
@@ -1474,6 +1475,11 @@ impl Peer {
                 self.invokes.insert(id);
             }
         }
+        let chat = proxy
+            .chat
+            .drain(..)
+            .filter_map(|(sender, line)| Some((sender, line.carried(|c| s.map.s2c.get(&c).copied())?)))
+            .collect();
         let streamed = self
             .streams
             .extract_if(.., |(_, done)| done.load(Ordering::Acquire))
@@ -1591,6 +1597,7 @@ impl Peer {
             char_grant,
             char_impulses,
             kicked,
+            chat,
         };
         if let Some(welcome_doc) = local_welcome_doc {
             rustudio_core::load_trace::mark("session: join sent");
@@ -2353,6 +2360,15 @@ impl Guest {
                         continue;
                     }
                     if let (Some(&target), Some(&value)) = (map.s2c.get(&owner), map.s2c.get(&arg)) {
+                        // (the host only reset its own filtered copy of the client.
+                        // What LocalScripts made is on this side.)
+                        if matches!(signal, PlayerSignal::CharacterAdded) {
+                            let stale = match (mirror, rt.world_mut()) {
+                                (Some(server), Some(w)) => replicate::stale_player_gui(server, w.d(), map, target),
+                                _ => Vec::new(),
+                            };
+                            rt.reset_own_player_gui(target, stale);
+                        }
                         rt.fire(target, signal.name(), vec![rt.inst(value)]);
                         rt.dispatch();
                     }
@@ -2395,9 +2411,6 @@ impl Guest {
             }
             if !delta.ops.is_empty() {
                 replicate::apply(mirror.unwrap(), rt, map, delta.ops);
-                if let Some(mut w) = rt.world_mut() {
-                    w.character_writes.clear();
-                }
                 rt.settle_tool_arrivals();
                 for (r, call) in particles {
                     if let Some(&c) = map.s2c.get(&r) {
@@ -2549,8 +2562,10 @@ impl Guest {
             if let Some((cam, hum)) = subject {
                 if self.camera_subject != Some(hum) {
                     // (the first character's Humanoid, then a new one for
-                    // Attach, Track, Follow and Custom only, as play.rs's
-                    // in-process client: REE loopback camera_respawn)
+                    // Attach, Track, Follow and Custom only, as in REE
+                    // loopback camera_respawn. Unlike the in-process client's
+                    // camera, also one that was parented before it was set,
+                    // which Studio's camera doesn't follow.)
                     let first = self.camera_subject.is_none();
                     let follows = rt.world_mut().is_some_and(|w| {
                         matches!(rustudio_render::scene::enum_u32(w.d().prop(cam, "CameraType")), Some(1 | 3 | 4 | 5))
@@ -2606,6 +2621,11 @@ impl Guest {
                     }
                     CallKind::Invoke(id) => rt.serve_client_invoke(r, id, &call.args, &remap),
                     _ => {}
+                }
+            }
+            for (sender, line) in frame.chat {
+                if let Some(line) = line.carried(remap) {
+                    rustudio_engine::runtime::domains::players_chat::client_receive(&rt.lua, sender, &line);
                 }
             }
             rt.dispatch();
@@ -2785,6 +2805,7 @@ impl Guest {
                     || frame.char_grant.is_some()
                     || !frame.char_impulses.is_empty()
                     || !frame.calls.is_empty()
+                    || !frame.chat.is_empty()
                     || !frame.bodies.is_empty()
                     || frame
                         .changes
@@ -3540,6 +3561,7 @@ impl Guest {
         }
         if state == Some("PlatformStanding")
             || matches!(cd.prop(hum, "PlatformStand"), Some(Variant::Bool(true)))
+            || hum_glue::state_machine_off(cd, hum)
         {
             return hum_glue::has_disabled_rig_joint_in_doc(cd, parent, cr);
         }
@@ -3591,8 +3613,9 @@ impl Guest {
                 if is_root {
                     return true;
                 }
-                // Articulated ragdolls (`Ragdoll`, `Physics`, or `PlatformStanding`
-                // with disabled non-root rig joints) skip `ClientJoints` and
+                // Articulated ragdolls (`Ragdoll`, `Physics`, or disabled non-root
+                // rig joints in `PlatformStanding` or with the state machine off)
+                // skip `ClientJoints` and
                 // replicate every limb from physics; interpolate all their limbs
                 // alongside the root so root and limbs share one playout timestamp
                 // instead of tearing apart.
@@ -3608,6 +3631,7 @@ impl Guest {
                 }
                 if state == Some("PlatformStanding")
                     || matches!(cd.prop(hum, "PlatformStand"), Some(Variant::Bool(true)))
+                    || hum_glue::state_machine_off(cd, hum)
                 {
                     let root = cd.find_named(parent, "HumanoidRootPart").or_else(|| {
                         match cd.prop(parent, "PrimaryPart") {
@@ -5900,6 +5924,114 @@ mod parallel_solo_parity_tests {
         );
     }
 
+    /// With immediate signals `LoadCharacter` returns once the spawn is over,
+    /// so the lines after it can take away what a CharacterAdded handler added,
+    /// and the new GUI's LocalScripts still see what was there during it. With
+    /// deferred signals it returns before the handlers. Both orders were
+    /// measured in Studio Play 2026-12-22.
+    #[test]
+    fn parallel_solo_load_character_returns_after_the_spawn() {
+        const LOAD: &str = r#"
+            local p = game:GetService("Players"):GetPlayers()[1]
+            local order = {}
+            _G.order = order
+            p.CharacterRemoving:Connect(function() table.insert(order, "removing") end)
+            p.CharacterAdded:Connect(function(c)
+                table.insert(order, "added")
+                Instance.new("Folder", c).Name = "Shield"
+            end)
+            local menu = p.PlayerGui.Menu
+            Instance.new("BoolValue", p).Name = "SkipMenu"
+            p:LoadCharacter()
+            table.insert(order, "returned")
+            _G.gui_was_reset = menu.Parent == nil and p.PlayerGui:FindFirstChild("Menu") ~= nil
+            p.SkipMenu:Destroy()
+            local shield = p.Character:FindFirstChild("Shield")
+            if shield then shield:Destroy() end
+        "#;
+        // (Workspace.SignalBehavior, the server's order, what is left on both sides)
+        for (behavior, order, left) in [
+            (1, "removing added returned", "no Shield, no Menu"),
+            (2, "removing returned added", "Shield, Menu"),
+        ] {
+            let kb = PlayKeyboard::unfocused();
+            let mut pair = LocalSoloPair::new(|doc| {
+                let root = doc.dom.root_ref();
+                let ws = doc.workspace().unwrap();
+                let mode = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(behavior));
+                doc.dom.get_by_ref_mut(ws).unwrap().properties.insert(ustr("SignalBehavior2"), mode);
+                let sg = doc.find_child(root, "StarterGui").unwrap();
+                let menu = doc.dom.insert(sg, InstanceBuilder::new("ScreenGui").with_name("Menu"));
+                doc.dom.insert(menu, InstanceBuilder::new("LocalScript").with_property("Source", r#"
+                    if game:GetService("Players").LocalPlayer:FindFirstChild("SkipMenu") then script.Parent:Destroy() end
+                "#));
+            });
+            pair.wait_character();
+            assert_eq!(pair.host.run_luau(Side::Server, LOAD), None);
+            for _ in 0..60 {
+                pair.step(&kb);
+            }
+            let check = format!(r#"
+                local got = table.concat(_G.order, " ")
+                assert(got == "{order}", got)
+                assert(_G.gui_was_reset or {behavior} == 2, "the PlayerGui wasn't reset yet")
+            "#);
+            assert_eq!(pair.host.run_luau(Side::Server, &check), None, "SignalBehavior {behavior}");
+            let check = format!(r#"
+                local p = game:GetService("Players").LocalPlayer
+                local got = (p.Character:FindFirstChild("Shield") and "" or "no ") .. "Shield, "
+                    .. (p.PlayerGui:FindFirstChild("Menu") and "" or "no ") .. "Menu"
+                assert(got == "{left}", got)
+            "#);
+            assert_eq!(pair.guest_game.run_luau(Side::Client, &check), None, "SignalBehavior {behavior}");
+        }
+    }
+
+    /// A nested `Player:LoadCharacter()` called inside `CharacterAdded` under
+    /// Immediate signals must wait for its own second spawn rather than waking
+    /// up when the outer respawn completes on the same frame.
+    #[test]
+    fn parallel_solo_nested_load_character_waits_for_its_own_spawn() {
+        let kb = PlayKeyboard::unfocused();
+        let mut pair = LocalSoloPair::new(|doc| {
+            let ws = doc.workspace().unwrap();
+            let mode = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1));
+            doc.dom.get_by_ref_mut(ws).unwrap().properties.insert(ustr("SignalBehavior2"), mode);
+        });
+        pair.wait_character();
+        const SCRIPT: &str = r#"
+            local p = game:GetService("Players"):GetPlayers()[1]
+            local events = {}
+            _G.events = events
+            local spawns = 0
+            local first_char = nil
+            p.CharacterAdded:Connect(function(c)
+                spawns += 1
+                table.insert(events, "added" .. spawns)
+                if spawns == 1 then
+                    first_char = c
+                    task.spawn(function()
+                        p:LoadCharacter()
+                        assert(p.Character ~= first_char, "nested LoadCharacter returned before the second spawn")
+                        assert(spawns >= 2, "nested LoadCharacter returned with spawns=" .. tostring(spawns))
+                        table.insert(events, "inner_returned")
+                    end)
+                end
+            end)
+            p:LoadCharacter()
+            table.insert(events, "outer_returned")
+        "#;
+        assert_eq!(pair.host.run_luau(Side::Server, SCRIPT), None);
+        for _ in 0..60 {
+            pair.step(&kb);
+        }
+        let check = r#"
+            local got = table.concat(_G.events, " ")
+            assert(got == "added1 outer_returned added2 inner_returned", got)
+        "#;
+        assert_eq!(pair.host.run_luau(Side::Server, check), None);
+    }
+
     #[test]
     fn parallel_solo_guest_plays_autoplay_and_server_triggered_sounds() {
         let mut pair = LocalSoloPair::new(|doc| {
@@ -7735,6 +7867,13 @@ mod parallel_solo_parity_tests {
             .insert(rustudio_core::ukey!("Enabled"), Variant::Bool(false));
         assert!(Guest::is_interpolatable_part(&cd, arm, &c2s, Some(&client_states), &sim_states, None));
 
+        // With the state machine off, the state it stopped in doesn't matter.
+        sim_states.insert(sr_hum, "FallingDown");
+        assert!(!Guest::is_interpolatable_part(&cd, arm, &c2s, Some(&client_states), &sim_states, None));
+        cd.dom.get_by_ref_mut(hum).unwrap().properties.insert(ustr("EvaluateStateMachine"), Variant::Bool(false));
+        assert!(Guest::is_interpolatable_part(&cd, arm, &c2s, Some(&client_states), &sim_states, None));
+        cd.dom.get_by_ref_mut(hum).unwrap().properties.insert(ustr("EvaluateStateMachine"), Variant::Bool(true));
+
         // Returning to Running restores root-only interpolation so limb entries evict.
         sim_states.insert(sr_hum, "Running");
         client_states.insert(hum, "Running");
@@ -8238,6 +8377,143 @@ mod parallel_solo_parity_tests {
         );
     }
 
+    /// The ways a LocalScript moves its character, and when in the frame.
+    const CLIENT_MOVES: [&str; 4] =
+        ["hrp.CFrame = CFrame.new(to)", "hrp.Position = to", "char:PivotTo(CFrame.new(to))", "char:MoveTo(to)"];
+    const MOVE_TIMES: [&str; 6] = [
+        "",
+        "task.wait()",
+        "RunService.Stepped:Wait()",
+        "RunService.PreSimulation:Wait()",
+        "RunService.Heartbeat:Wait()",
+        "RunService.RenderStepped:Wait()",
+    ];
+
+    fn client_move(write: &str, when: &str, x: f32) -> String {
+        format!(
+            "local RunService = game:GetService('RunService')
+            local char = game.Players.LocalPlayer.Character
+            local hrp = char.HumanoidRootPart
+            local to = Vector3.new({x}, 4, 0)
+            task.spawn(function() {when} {write} end)"
+        )
+    }
+
+    /// The client owns its character: where a LocalScript puts it is where it
+    /// stays and what the server gets, standing, walking, and turning with the
+    /// camera (shift lock, first person), whenever in the frame it is written.
+    /// A server teleport still wins.
+    #[test]
+    fn a_client_moves_its_own_character_and_it_stays() {
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+        let mut side = 60.0f32;
+        for how in ["standing", "walking", "turning"] {
+            let mut kb = PlayKeyboard::unfocused();
+            if how == "walking" {
+                kb = PlayKeyboard::focused();
+                pair.guest_game.phys.ingest_events(&[egui::Event::Key {
+                    key: egui::Key::W,
+                    physical_key: Some(egui::Key::W),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            if how == "turning" {
+                let turn = r#"
+                    UserSettings():GetService("UserGameSettings").RotationType = Enum.RotationType.CameraRelative
+                    local angle = 0
+                    game:GetService("RunService"):BindToRenderStep("Turn", Enum.RenderPriority.Camera.Value + 1, function()
+                        angle += 0.02
+                        local at = game.Players.LocalPlayer.Character.HumanoidRootPart.Position
+                        local look = CFrame.lookAt(at, at + Vector3.new(math.cos(angle), 0, math.sin(angle)))
+                        workspace.CurrentCamera.CFrame = look
+                        workspace.CurrentCamera.Focus = look * CFrame.new(0, 0, -5)
+                    end)"#;
+                assert_eq!(pair.guest_game.run_luau(Side::Client, turn), None);
+            }
+            for write in CLIENT_MOVES {
+                for when in MOVE_TIMES {
+                    side = -side;
+                    let case = format!("{how}: {when} {write}");
+                    assert_eq!(pair.guest_game.run_luau(Side::Client, &client_move(write, when, side)), None, "{case}");
+                    for frame in 0..12 {
+                        pair.step(&kb);
+                        let at = pair.guest_vec("game.Players.LocalPlayer.Character.HumanoidRootPart.Position");
+                        // (a move from a wait lands within the first frames)
+                        assert!(frame < 2 || (at.x - side).abs() < 8.0, "{case}: frame {frame}, client at {at:?}");
+                    }
+                    let at = pair.host_root_pos();
+                    assert!((at.x - side).abs() < 8.0, "{case}: server at {at:?}");
+                }
+            }
+            pair.guest_game.phys = Default::default();
+        }
+
+        // Both sides move it in the same frame: the server's place holds.
+        let kb = PlayKeyboard::unfocused();
+        let server = "game.Players:GetPlayers()[1].Character.HumanoidRootPart.CFrame = CFrame.new(20, 4, -30)";
+        assert_eq!(pair.guest_game.run_luau(Side::Client, &client_move(CLIENT_MOVES[0], "", 60.0)), None);
+        assert_eq!(pair.host.run_luau(Side::Server, server), None);
+        for _ in 0..12 {
+            pair.step(&kb);
+        }
+        let expr = "game.Players:GetPlayers()[1].Character.HumanoidRootPart.Position";
+        for at in [pair.guest_vec(expr), pair.host_root_pos()] {
+            assert!((at.x - 20.0).abs() < 1.0 && (at.z + 30.0).abs() < 1.0, "server teleport: {at:?}");
+        }
+    }
+
+    /// The same with the client in the server's own process (phones, the web,
+    /// a fixed-step replay).
+    #[test]
+    fn a_client_in_process_moves_its_own_character_and_it_stays() {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.keep_game_settings = false;
+        game.doc.ensure_services();
+        let ws = game.doc.workspace().unwrap();
+        game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Baseplate")
+                .with_property("Anchored", true)
+                .with_property("Size", Vector3::new(256.0, 2.0, 256.0))
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, -1.0, 0.0), CFrame::identity().orientation)),
+        );
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let x = |game: &mut Game, side: Side| {
+            let root = "local r = game.Players:GetPlayers()[1].Character.HumanoidRootPart";
+            let err = game.run_luau(side, &format!("{root} error('RES[' .. r.Position.X .. ']', 0)")).unwrap_or_default();
+            err.split("RES[").nth(1).and_then(|s| s.split(']').next()?.parse::<f32>().ok())
+        };
+        for _ in 0..600 {
+            if x(&mut game, Side::Client).is_some() {
+                break;
+            }
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        for _ in 0..30 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        let mut side = 60.0f32;
+        for write in CLIENT_MOVES {
+            for when in MOVE_TIMES {
+                side = -side;
+                assert_eq!(game.run_luau(Side::Client, &client_move(write, when, side)), None, "{when} {write}");
+                for _ in 0..8 {
+                    game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+                }
+                for at in [Side::Client, Side::Server] {
+                    let x = x(&mut game, at).expect("a character");
+                    assert!((x - side).abs() < 1.0, "{when} {write}: {at:?} has it at {x}, not {side}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn set_network_owner_nil_and_auto_roundtrip_handoff() {
         let mut pair = LocalSoloPair::new(|_| {});
@@ -8348,6 +8624,94 @@ mod parallel_solo_parity_tests {
             fell_y < paused_y - 3.0,
             "clearing GameplayPaused must resume falling: paused={paused_y:.2}, fell={fell_y:.2}"
         );
+    }
+
+    /// As in Studio's Play: a line sent to a channel reaches every player in
+    /// it, one that starts with a command's alias triggers it on the server
+    /// instead, wherever the command is, and an unknown one is a line. The
+    /// same for a client that started before its place was there and for one
+    /// that waited, from a script and from the chat box.
+    #[test]
+    fn chat_reaches_the_server_and_every_player() {
+        let new_game = || {
+            let mut game = Game::new(None);
+            game.fixed_dt = Some(1.0 / 60.0);
+            game.keep_game_settings = false;
+            game
+        };
+        let mut host = new_game();
+        host.doc.ensure_services();
+        host.start_play_multi_hosted(2, &mut (), false, None);
+        let mut peers = Vec::new();
+        let mut clients = Vec::new();
+        for name in ["Player1", "Player2"] {
+            let (peer_link, guest_link) = local_pair();
+            let slot = host.add_play_slot(&mut (), true).expect("a slot");
+            peers.push(Peer::new_local(host.play.as_ref().unwrap().client_ids[slot], peer_link));
+            clients.push((new_game(), Guest::new_local(guest_link, name.into(), None)));
+        }
+        host.server_front();
+        host.play.as_mut().unwrap().showing = Side::Server;
+        host.sync_audio_mutes();
+        host.shown_front();
+        let mut place = Document::new_place();
+        place.ensure_services();
+        let player = InstanceBuilder::new("Player").with_name("Player1").with_property("UserId", -1i64);
+        let (game, guest) = &mut clients[0];
+        guest.start_early(game, EarlyPlace::new(&place, None, player).unwrap());
+        assert!(guest.is_early());
+
+        let kb = PlayKeyboard::unfocused();
+        let dt = 1.0 / 60.0;
+        let mut run = |host: &mut Game, clients: &mut Vec<(Game, Guest)>, steps: usize| {
+            for _ in 0..steps {
+                receive_local_peers(host, &mut peers, &mut ());
+                host.step_play(dt, &mut (), &kb, false);
+                publish_local_peers(host, &mut peers, &mut ());
+                for (game, guest) in clients.iter_mut() {
+                    guest.tick_with_keyboard(game, &mut (), &kb, dt, true).unwrap();
+                }
+            }
+        };
+        run(&mut host, &mut clients, 60);
+        let server = r#"
+            _G.got = {}
+            local T = game:GetService("TextChatService")
+            for alias, parent in { ["/direct"] = T, ["/infolder"] = T.TextChatCommands } do
+                local c = Instance.new("TextChatCommand")
+                c.PrimaryAlias = alias
+                c.Triggered:Connect(function(source, text) table.insert(_G.got, source.UserId .. " " .. text) end)
+                c.Parent = parent
+            end"#;
+        assert_eq!(host.run_luau(Side::Server, server), None);
+        let listen = r#"
+            _G.got = {}
+            game:GetService("TextChatService").MessageReceived:Connect(function(m)
+                table.insert(_G.got, m.TextSource.UserId .. " " .. m.Text .. " " .. m.Status.Name)
+            end)"#;
+        for (game, _) in &mut clients {
+            assert_eq!(game.run_luau(Side::Client, listen), None);
+        }
+        run(&mut host, &mut clients, 5);
+
+        let got = |game: &mut Game, side: Side| LocalSoloPair::eval(game, side, "table.concat(_G.got, ', ')");
+        for (i, id) in [(0, -1), (1, -2)] {
+            let send = r#"
+                for _, text in { "plain words", "/direct hello", "/infolder hello", "/nosuch hello" } do
+                    task.spawn(function() game:GetService("TextChatService").TextChannels.RBXGeneral:SendAsync(text) end)
+                end"#;
+            assert_eq!(clients[i].0.run_luau(Side::Client, send), None);
+            run(&mut host, &mut clients, 5);
+            clients[i].0.play.as_mut().unwrap().game.input.chat.push("typed".into());
+            run(&mut host, &mut clients, 5);
+            assert_eq!(got(&mut host, Side::Server), format!("{id} /direct hello, {id} /infolder hello"));
+            for (game, _) in &mut clients {
+                let lines = format!("{id} plain words Success, {id} /nosuch hello Success, {id} typed Success");
+                assert_eq!(got(game, Side::Client), lines, "sent by {id}");
+                assert_eq!(game.run_luau(Side::Client, "table.clear(_G.got)"), None);
+            }
+            assert_eq!(host.run_luau(Side::Server, "table.clear(_G.got)"), None);
+        }
     }
 
     #[test]
@@ -8875,6 +9239,242 @@ mod parallel_solo_parity_tests {
             .collect();
         let old = |call| ("Old".to_string(), call);
         assert_eq!(calls, [old(Some(7)), old(None), old(Some(3)), ("Effect".to_string(), Some(20))]);
+    }
+
+    /// Every respawn resets the PlayerGui that a client's own LocalScripts
+    /// filled, before CharacterAdded. In this Play the client is a guest. Only
+    /// the host's filtered copy used to be reset, and it never holds those
+    /// GUIs, so they stayed for good. The cases and what is left after each
+    /// were measured in Studio Play 2026-12-22.
+    #[test]
+    fn parallel_solo_respawns_reset_the_clients_own_gui() {
+        const NEW: &str = r#"
+            local p = game:GetService("Players"):GetPlayers()[1]
+            local function rig()
+                local m = Instance.new("Model") m.Name = p.Name
+                local r = Instance.new("Part") r.Name = "HumanoidRootPart" r.Anchored = true
+                r.Position = Vector3.new(0, 10, 0) r.Parent = m
+                Instance.new("Humanoid").Parent = m
+                m.PrimaryPart = r
+                return m
+            end
+        "#;
+        const LOAD: &str = "p:LoadCharacter()";
+        const SET: &str = "local c = rig() c.Parent = workspace p.Character = c";
+        const SET_THEN_PARENT: &str = "local c = rig() p.Character = c c.Parent = workspace";
+        const NIL_THEN_SET: &str = "local c = rig() p.Character = nil c.Parent = workspace p.Character = c";
+        // (setting a model that isn't parented yet changes nothing until it is)
+        const SET_UNPARENTED: &str = "_G.late = rig() p.Character = _G.late";
+        const PARENT_IT: &str = "_G.late.Parent = workspace";
+        const NIL: &str = "p.Character = nil";
+        const SAME: &str = "p.Character = p.Character";
+        const RESET_OFF: &str = "game:GetService('StarterGui').ResetPlayerGuiOnSpawn = false";
+        // Hud, Folder, Keeps, FromAdded, SgResets, SgKeeps, ServerMade
+        const RESET: &str = "0 0 1 1 1 1 0";
+        const LEFT: &str = "1 1 1 0 1 1 1";
+        const ONLY_ADDED: &str = "1 1 1 1 1 1 1";
+        // (is the first character auto-loaded, then each respawn and what is left after it)
+        let sessions: [(bool, &[(&str, &str)]); 5] = [
+            (true, &[(NIL_THEN_SET, RESET), (LOAD, RESET), (SET_UNPARENTED, LEFT), (PARENT_IT, RESET), (LOAD, RESET)]),
+            // (one that is replaced while it waits never becomes the Character)
+            (true, &[(SET_UNPARENTED, LEFT), (SET, RESET), (PARENT_IT, LEFT), (SET_UNPARENTED, LEFT), (LOAD, RESET), (PARENT_IT, LEFT)]),
+            (true, &[(LOAD, RESET), (SET, RESET), (SET_THEN_PARENT, RESET), (NIL, LEFT), (SET, RESET), (SAME, LEFT), (LOAD, RESET)]),
+            (false, &[(SET, ONLY_ADDED), (SET, RESET), (LOAD, RESET)]),
+            (false, &[(SET, ONLY_ADDED), (LOAD, RESET), (RESET_OFF, LEFT), (SET, ONLY_ADDED), (LOAD, ONLY_ADDED)]),
+        ];
+        let kb = PlayKeyboard::unfocused();
+        for (n, (auto, steps)) in sessions.into_iter().enumerate() {
+            let mut pair = LocalSoloPair::new(|doc| {
+                let root = doc.dom.root_ref();
+                let players = doc.find_child(root, "Players").unwrap();
+                doc.dom.get_by_ref_mut(players).unwrap().properties.insert(ustr("CharacterAutoLoads"), Variant::Bool(auto));
+                let sg = doc.find_child(root, "StarterGui").unwrap();
+                doc.dom.insert(sg, InstanceBuilder::new("ScreenGui").with_name("SgResets"));
+                doc.dom.insert(sg, InstanceBuilder::new("ScreenGui").with_name("SgKeeps").with_property("ResetOnSpawn", false));
+            });
+            if auto {
+                pair.wait_character();
+                // Force a full server Luau GC cycle while no script holds a
+                // strong reference to Player; the initial PlayerGui spawn must
+                // still be remembered so the next Character write resets
+                // instead of cloning StarterGui a second time.
+                if let Some(rt) = pair.host.play.as_ref().and_then(|s| s.server.as_ref()) {
+                    let _ = rt.runtime.lua.gc_collect();
+                }
+            } else {
+                for _ in 0..60 {
+                    pair.step(&kb);
+                }
+            }
+            assert_eq!(
+                pair.guest_game.run_luau(Side::Client, r#"
+                    local lp = game:GetService("Players").LocalPlayer
+                    lp.CharacterAdded:Connect(function()
+                        _G.hud_at_added = lp.PlayerGui:FindFirstChild("Hud") ~= nil
+                        local g = Instance.new("ScreenGui") g.Name = "FromAdded" g.Parent = lp.PlayerGui
+                    end)
+                "#),
+                None
+            );
+            for (i, (respawn, left)) in steps.iter().enumerate() {
+                let case = format!("session {n}, step {i}: {respawn}");
+                assert_eq!(
+                    pair.guest_game.run_luau(Side::Client, r#"
+                        local pg = game:GetService("Players").LocalPlayer.PlayerGui
+                        for _, name in { "Hud", "Folder", "Keeps", "FromAdded" } do
+                            local old = pg:FindFirstChild(name)
+                            while old do old:Destroy() old = pg:FindFirstChild(name) end
+                        end
+                        _G.hud_at_added = nil
+                        for _, name in { "Hud", "Keeps" } do
+                            local g = Instance.new("ScreenGui") g.Name = name g.ResetOnSpawn = name == "Hud" g.Parent = pg
+                        end
+                        local f = Instance.new("Folder") f.Name = "Folder" f.Parent = pg
+                    "#),
+                    None
+                );
+                assert_eq!(
+                    pair.host.run_luau(Side::Server, r#"
+                        local pg = game:GetService("Players"):GetPlayers()[1].PlayerGui
+                        local old = pg:FindFirstChild("ServerMade")
+                        if old then old:Destroy() end
+                        local g = Instance.new("ScreenGui") g.Name = "ServerMade" g.Parent = pg
+                    "#),
+                    None
+                );
+                for _ in 0..10 {
+                    pair.step(&kb);
+                }
+                assert_eq!(pair.host.run_luau(Side::Server, &format!("{NEW}\n{respawn}")), None, "{case}");
+                for _ in 0..30 {
+                    pair.step(&kb);
+                }
+                let counts = LocalSoloPair::eval(
+                    &mut pair.guest_game,
+                    Side::Client,
+                    r#"(function()
+                        local out = {}
+                        for _, name in { "Hud", "Folder", "Keeps", "FromAdded", "SgResets", "SgKeeps", "ServerMade" } do
+                            local k = 0
+                            for _, c in game.Players.LocalPlayer.PlayerGui:GetChildren() do if c.Name == name then k += 1 end end
+                            table.insert(out, k)
+                        end
+                        return table.concat(out, " ")
+                    end)()"#,
+                );
+                // (a first character fills an empty PlayerGui)
+                assert_eq!(&counts, left, "{case}");
+                if *left == RESET {
+                    let hud = LocalSoloPair::eval(&mut pair.guest_game, Side::Client, "_G.hud_at_added");
+                    assert_eq!(hud, "false", "{case}: reset before CharacterAdded");
+                }
+            }
+        }
+    }
+
+    /// A server ragdoll script on a living character: ball sockets, the limbs'
+    /// Motor6Ds disabled, and PlatformStand on or the state machine off. The
+    /// limbs hang from the body on both sides, a pushed limb moves by itself, and
+    /// a moved character takes them along. With the joints and the Humanoid back
+    /// on it stands up.
+    #[test]
+    fn parallel_solo_a_living_character_goes_limp_and_gets_up() {
+        const PARTS: &str = r#"
+            local c = game:GetService("Players"):GetPlayers()[1].Character
+            local root, torso, h = c.HumanoidRootPart, c.Torso, c.Humanoid
+            local function joined()
+                for _, m in torso:GetChildren() do
+                    if m:IsA("Motor6D") then
+                        local gap = ((torso.CFrame * m.C0).Position - (m.Part1.CFrame * m.C1).Position).Magnitude
+                        assert(gap < 0.5, string.format("%s is %.2f studs from its joint", m.Part1.Name, gap))
+                    end
+                end
+            end
+        "#;
+        for (limp, whole) in [
+            ("h.EvaluateStateMachine = false", "h.EvaluateStateMachine = true"),
+            ("h.PlatformStand = true", "h.PlatformStand = false"),
+        ] {
+            let kb = PlayKeyboard::unfocused();
+            let mut pair = LocalSoloPair::new(|doc| {
+                let sp = doc.find_child(doc.dom.root_ref(), "StarterPlayer").unwrap();
+                let r6 = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0));
+                doc.dom.get_by_ref_mut(sp).unwrap().properties.insert(ustr("GameSettingsAvatar"), r6);
+                // Keep default Animate's random/async idle animation out of the
+                // initial ragdoll pose (same as `LocalSoloPair::without_idle`).
+                let animate = InstanceBuilder::new("LocalScript").with_name("Animate");
+                match doc.find_child(sp, "StarterCharacterScripts") {
+                    Some(scripts) => doc.dom.insert(scripts, animate),
+                    None => doc.dom.insert(sp, InstanceBuilder::new("StarterCharacterScripts").with_child(animate)),
+                };
+            });
+            pair.wait_character();
+            let run = |pair: &mut LocalSoloPair, side: Side, code: &str, steps: usize| {
+                let game = if side == Side::Server { &mut pair.host } else { &mut pair.guest_game };
+                assert_eq!(game.run_luau(side, &format!("{PARTS}{code}")), None, "{side:?}, {limp}");
+                for _ in 0..steps {
+                    pair.step(&kb);
+                }
+            };
+            run(&mut pair, Side::Server, &format!(r#"
+                for _, m in torso:GetChildren() do
+                    if m:IsA("Motor6D") then
+                        local socket = Instance.new("BallSocketConstraint")
+                        local a0, a1 = Instance.new("Attachment"), Instance.new("Attachment")
+                        a0.CFrame, a1.CFrame = m.C0, m.C1
+                        a0.Parent, a1.Parent = m.Part0, m.Part1
+                        socket.Attachment0, socket.Attachment1 = a0, a1
+                        socket.Parent = torso
+                        m.Enabled = false
+                    end
+                end
+                h.RequiresNeck = false
+                {limp}
+            "#), 90);
+            for side in [Side::Client, Side::Server] {
+                run(&mut pair, side, r#"
+                    assert(torso.Position.Y < 2.5, "the body still stands: " .. torso.Position.Y)
+                    joined()
+                "#, 0);
+            }
+            run(&mut pair, Side::Client, r#"
+                local arm = c["Left Arm"]
+                local above = arm.Position.Y - torso.Position.Y
+                _G.rose = 0
+                game:GetService("RunService").Heartbeat:Connect(function()
+                    _G.rose = math.max(_G.rose, arm.Position.Y - torso.Position.Y - above)
+                end)
+                arm.AssemblyLinearVelocity = Vector3.new(0, 30, 0)
+            "#, 30);
+            run(&mut pair, Side::Client, r#"
+                assert(_G.rose > 0.2, string.format("the arm rose only %.2f above the body", _G.rose))
+            "#, 60);
+            run(&mut pair, Side::Server, r#"
+                _G.x = torso.Position.X
+                c:PivotTo(c:GetPivot() + Vector3.new(20, 1, 0))
+            "#, 60);
+            run(&mut pair, Side::Server, r#"
+                local moved = torso.Position.X - _G.x
+                assert(math.abs(moved - 20) < 2, "the body moved " .. moved)
+            "#, 0);
+            for side in [Side::Client, Side::Server] {
+                run(&mut pair, side, "joined()", 0);
+            }
+            run(&mut pair, Side::Server, &format!(r#"
+                for _, v in c:GetDescendants() do
+                    if v:IsA("BallSocketConstraint") then v:Destroy() end
+                    if v:IsA("Motor6D") then v.Enabled = true end
+                end
+                h.RequiresNeck = true
+                {whole}
+            "#), 240);
+            for side in [Side::Client, Side::Server] {
+                run(&mut pair, side, r#"
+                    joined()
+                    assert(torso.CFrame.UpVector.Y > 0.9 and torso.Position.Y > 2.5, "not back up: " .. tostring(torso.CFrame))
+                "#, 0);
+            }
+        }
     }
 
     /// A server script that swaps `Player.Character = newCharacter` (e.g.

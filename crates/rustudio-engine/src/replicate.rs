@@ -462,6 +462,10 @@ pub struct RepMap {
     stitch_client: HashMap<crate::stitch::StitchKey, (Ref, u64)>,
     stitch_client_deferred: Vec<(Ref, crate::stitch::StitchKey)>,
     stitch_server: HashMap<Ref, crate::stitch::StitchKey>,
+    /// The server's model whose Humanoid came into the Workspace while it was
+    /// this player's Character ("CharacterEntered"), until the client has it
+    /// there too and its camera follows (`follow_entered`).
+    entered_character: Option<Ref>,
 }
 
 /// One unit of replication work.
@@ -1521,14 +1525,22 @@ fn forget_value_refs(client: &Runtime, map: &mut RepMap, gone: &[Ref]) {
 }
 
 /// Sets the Ref properties that were waiting for instances that arrived.
-fn flush_refs(client: &Runtime, map: &mut RepMap) {
+fn flush_refs(server: &Document, client: &Runtime, map: &mut RepMap) {
     while let Some(s) = map.arrived.pop() {
         let Some(waiting) = map.pending_refs.remove(&s) else { continue };
         let Some(ct) = map.s2c.get(&s).copied() else { continue };
         for (c, name) in waiting {
-            if map.c2s.contains_key(&c) {
-                client.apply_prop_arrived(c, &name, Variant::Ref(ct));
+            let Some(&owner) = map.c2s.get(&c) else { continue };
+            if name == LATE_CHARACTER {
+                // (one that was replaced while it waited changes nothing)
+                if matches!(server.prop(owner, "Character"), Some(Variant::Ref(now)) if now == s) {
+                    client.apply_sound_event(c, "CharacterWrite");
+                    note_stale_gui(server, client, map, c);
+                    client.apply_prop_arrived(c, "Character", Variant::Ref(ct));
+                }
+                continue;
             }
+            client.apply_prop_arrived(c, &name, Variant::Ref(ct));
         }
     }
 }
@@ -2019,6 +2031,53 @@ pub fn finish_streaming(server: &Document, client: &Runtime, map: &mut RepMap) {
     }
 }
 
+/// What a character spawn leaves in PlayerGui: a LayerCollector (ScreenGui,
+/// BillboardGui, SurfaceGui) with ResetOnSpawn false. Everything else there
+/// goes (measured in Studio Play, a script's Folder too).
+pub fn kept_on_spawn(d: &Document, r: Ref) -> bool {
+    d.class_of(r).is_some_and(|c| rustudio_core::doc::is_a(&c, "LayerCollector"))
+        && matches!(d.prop(r, "ResetOnSpawn"), Some(Variant::Bool(false)))
+}
+
+/// StarterGui.ResetPlayerGuiOnSpawn. While it's off, only a player's first
+/// spawn fills the PlayerGui. Later ones remove nothing from it and copy
+/// nothing into it, on either side [measured in Studio Play 2026-12-22].
+pub fn resets_player_gui(d: &Document) -> bool {
+    !d.find_child(d.dom.root_ref(), "StarterGui")
+        .is_some_and(|sg| matches!(d.prop(sg, "ResetPlayerGuiOnSpawn"), Some(Variant::Bool(false))))
+}
+
+/// The children of client `player`'s PlayerGui that its next reset removes:
+/// everything a spawn doesn't keep, except what the server's PlayerGui also
+/// holds. The server has reset its own by then, so those are the new copies
+/// from StarterGui.
+pub fn stale_player_gui(server: &Document, client: &Document, map: &RepMap, player: Ref) -> Vec<Ref> {
+    let Some(gui) = client.find_child(player, "PlayerGui") else { return Vec::new() };
+    let server_gui = map.c2s.get(&gui).copied();
+    let children = client.dom.get_by_ref(gui).map(|i| i.children().to_vec()).unwrap_or_default();
+    children
+        .into_iter()
+        .filter(|&c| {
+            let on_server = map.c2s.get(&c).and_then(|s| server.dom.get_by_ref(*s)).map(|i| i.parent());
+            !kept_on_spawn(client, c) && (on_server.is_none() || on_server != server_gui)
+        })
+        .collect()
+}
+
+/// Tells client `player`'s runtime what to remove when its next Character
+/// arrives (`Runtime::apply_prop`).
+fn note_stale_gui(server: &Document, client: &Runtime, map: &RepMap, player: Ref) {
+    if let Some(mut w) = client.world_mut() {
+        if w.local_player() == Some(player) {
+            w.stale_gui = stale_player_gui(server, w.d(), map, player);
+        }
+    }
+}
+
+/// The name `RepMap::pending_refs` has for a Player.Character set by a script
+/// while its model hasn't reached the client.
+const LATE_CHARACTER: &str = "Character (written)";
+
 /// Applies server changes to the client, all of them now (engine steps
 /// that read the client copy right after, like a character spawn). The
 /// client runtime must be entered (its World holds the client document) so
@@ -2151,6 +2210,8 @@ fn drain(
         }
     }
 
+    follow_entered(server, client, map);
+
     let elapsed = start.elapsed();
     map.frame_used += elapsed;
     let is_proxy = client.world_mut().is_some_and(|w| w.play_peer.is_some());
@@ -2164,7 +2225,37 @@ fn drain(
     }
     seat_occupants(client, &created);
     note_server_humanoids(client, &created);
+    // (a `CharacterWrite` belongs to this batch's Character change. Left
+    // behind, it would fire CharacterAdded again for the next loaded character.
+    // An immediate batch keeps those whose change is still in the queue.)
+    if include_streams && map.queue.is_empty() {
+        if let Some(mut w) = client.world_mut() {
+            w.character_writes.clear();
+        }
+    }
     created
+}
+
+/// Moves the client's camera to `RepMap::entered_character` once the client has
+/// it. That can be several frames later, for example in a model that is still
+/// streaming in. One that is no longer the Character is dropped.
+///
+/// Runs before each op, for the one before it. An op can run handlers
+/// (Immediate signals), and a subject that CharacterAdded sets has to stay.
+fn follow_entered(server: &Document, client: &Runtime, map: &mut RepMap) {
+    let (Some(s), Some(player)) = (map.entered_character, map.for_player) else { return };
+    if server.prop(player, "Character") != Some(Variant::Ref(s)) {
+        map.entered_character = None;
+        return;
+    }
+    // (the client's Character is still to come)
+    if map.queued_props.contains(&(player, RepKey::Prop(ustr("Character")))) {
+        return;
+    }
+    let Some(&c) = map.s2c.get(&s) else { return };
+    if crate::runtime::domains::world::camera::character_entered(&client.lua, c).unwrap_or(true) {
+        map.entered_character = None;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2268,6 +2359,7 @@ fn drain_live_lane(
             rustudio_core::bench::add("rep_moved_parts", 0.0, u64::from(map.frame_items - before));
             continue;
         }
+        follow_entered(server, client, map);
         let p = map.queue.pop_front().unwrap();
         map.frame_items += 1;
         let _sc = rustudio_core::bench::scope(match &p.kind {
@@ -2319,7 +2411,7 @@ fn drain_live_lane(
                 server.dom.descendants_of(r).count().saturating_sub(1),
             ));
         }
-        flush_refs(client, map);
+        flush_refs(server, client, map);
     }
 }
 
@@ -2366,6 +2458,7 @@ fn drain_stream_lane(
         if budgeted && !created.is_empty() && created.len() >= 24 {
             break;
         }
+        follow_entered(server, client, map);
         let p = map.lane_mut(lane).pop_front().unwrap();
         match p.kind {
             PendingKind::StreamArrive(r) => {
@@ -2389,7 +2482,7 @@ fn drain_stream_lane(
             }
             PendingKind::Op(_) => unreachable!("live ops never enter streaming lanes"),
         }
-        flush_refs(client, map);
+        flush_refs(server, client, map);
     }
 }
 
@@ -3084,6 +3177,23 @@ fn apply_op(
                     return;
                 }
             }
+            if name == "Character" && client.world_mut().is_some_and(|w| w.character_writes.contains(&c)) {
+                // A script's new Character that the client doesn't have yet,
+                // because it was set before it was parented. The client keeps
+                // the old one until the model arrives, then gets
+                // CharacterRemoving and CharacterAdded together [measured in
+                // Studio Play 2026-12-22].
+                if let Variant::Ref(t) = v {
+                    if t.is_some() && !map.s2c.contains_key(&t) {
+                        map.pending_refs.entry(t).or_default().push((c, LATE_CHARACTER.to_string()));
+                        if let Some(mut w) = client.world_mut() {
+                            w.character_writes.remove(&c);
+                        }
+                        return;
+                    }
+                }
+                note_stale_gui(server, client, map, c);
+            }
             let v = remap_value(server, c, &name, v, map);
             // (a value naming what the client lacks reads nil there: rewritten
             // from one it lacks to another, it changes nothing; REE loopback/
@@ -3166,6 +3276,12 @@ fn apply_op(
                 if w.play_peer.is_some() && replicated_for_opts(server, r, map.for_player, !map.joined) {
                     w.record(RepOp::Particles(c, call));
                 }
+            }
+        }
+        RepOp::Event(model, "CharacterEntered") => {
+            // (not another player's, or one that a script has replaced since)
+            if map.for_player.is_some_and(|p| server.prop(p, "Character") == Some(Variant::Ref(model))) {
+                map.entered_character = Some(model);
             }
         }
         RepOp::Event(r, name) => {
@@ -4820,6 +4936,117 @@ mod tests {
         }
         assert!(saw_app, "AppUI never arrived");
         assert!(saw_char, "Player.Character never arrived");
+    }
+
+    /// The camera is on a character a script sets by the time a client script
+    /// can see it, also when its arrival used up the frame's budget, or it
+    /// came in a folder that takes several frames.
+    #[test]
+    fn camera_follows_a_character_in_the_frame_it_arrives() {
+        camera_follows_on_arrival("m.Parent = workspace");
+        camera_follows_on_arrival(
+            "local f = Instance.new('Folder') m.Parent = f
+            for i = 1, 600 do Instance.new('Folder').Parent = f end
+            f.Parent = workspace",
+        );
+    }
+
+    /// A subject that a CharacterAdded handler sets stays, also when a later
+    /// change in the same batch runs the handler (Immediate signals).
+    #[test]
+    fn camera_keeps_the_subject_a_character_added_handler_sets() {
+        let (s, c, mut map) = pair_with_player();
+        s.lua.load("Instance.new('Part', workspace).Name = 'Doomed'").exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        c.world_mut().unwrap().signal_mode = crate::runtime::signal_timing::SignalMode::Immediate;
+        c.lua
+            .load(
+                "workspace.Doomed.AncestryChanged:Connect(function() end)
+                game:GetService('Players').LocalPlayer.CharacterAdded:Connect(function(m)
+                    _G.seen = workspace.CurrentCamera.CameraSubject == m.Humanoid
+                    workspace.CurrentCamera.CameraSubject = workspace.Pointer
+                end)",
+            )
+            .exec()
+            .unwrap();
+        s.lua
+            .load(
+                "local m = Instance.new('Model') Instance.new('Humanoid').Parent = m
+                game:GetService('Players').P1.Character = m
+                m.Parent = workspace
+                workspace.Doomed:Destroy()",
+            )
+            .exec()
+            .unwrap();
+        sync(&s, &c, &mut map, false);
+        let (seen, subject): (Option<bool>, String) =
+            c.lua.load("return _G.seen, tostring(workspace.CurrentCamera.CameraSubject)").eval().unwrap();
+        assert_eq!((seen, subject.as_str()), (Some(true), "Pointer"));
+    }
+
+    /// `pair`, with a Part "Pointer" and the client's own Player "P1".
+    fn pair_with_player() -> (Runtime, Runtime, RepMap) {
+        let (s, c, mut map) = pair();
+        s.lua.load("Instance.new('Part', workspace).Name = 'Pointer'").exec().unwrap();
+        let player = {
+            let mut w = s.world_mut().unwrap();
+            let d = w.dm();
+            let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+            let p = d.dom.insert(players, InstanceBuilder::new("Player").with_name("P1"));
+            w.record(RepOp::Parent(p));
+            p
+        };
+        map.for_player = Some(player);
+        sync(&s, &c, &mut map, false);
+        {
+            let mut w = c.world_mut().unwrap();
+            let d = w.dm();
+            let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+            d.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(map.s2c[&player]));
+        }
+        (s, c, map)
+    }
+
+    fn camera_follows_on_arrival(parenting: &str) {
+        let (s, c, mut map) = pair_with_player();
+        c.lua
+            .load("local cam = workspace.CurrentCamera cam.CameraSubject = workspace.Pointer cam.CameraType = Enum.CameraType.Custom")
+            .exec()
+            .unwrap();
+        s.lua
+            .load(format!(
+                "local m = Instance.new('Model')
+                for i = 1, 40 do Instance.new('Part').Parent = m end
+                Instance.new('Humanoid').Parent = m
+                game:GetService('Players').P1.Character = m
+                {parenting}",
+            ))
+            .exec()
+            .unwrap();
+        let mut first = Some(ops(&s));
+        for _ in 0..100 {
+            {
+                let w = s.world_mut().unwrap();
+                map.begin_frame(1.0 / 60.0);
+                map.frame_budget = Some(Duration::ZERO);
+                apply_budgeted(w.d(), &c, &mut map, first.take().unwrap_or_default());
+            }
+            c.dispatch();
+            let arrived: bool = c
+                .lua
+                .load(
+                    "local m = game:GetService('Players').LocalPlayer.Character
+                    local subject = workspace.CurrentCamera.CameraSubject
+                    assert(not m or subject == m.Humanoid, 'the camera is still on ' .. tostring(subject))
+                    return m ~= nil",
+                )
+                .eval()
+                .unwrap();
+            if arrived {
+                return;
+            }
+        }
+        panic!("the character never arrived");
     }
 
     #[test]

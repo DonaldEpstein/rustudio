@@ -10,6 +10,7 @@ use egui::{Color32, Rect};
 
 use super::*;
 use rustudio_engine::audio::Audio;
+use rustudio_engine::runtime::domains::players_chat as pc;
 use rustudio_engine::runtime::ext::SoundCmd;
 use rustudio_render::scene::vec3_of;
 
@@ -966,46 +967,65 @@ impl Game {
         self.doc.mark_tree(r);
     }
 
-    /// TextChannel:SendAsync messages: from the client runtime to the
-    /// server's (Chatted, ShouldDeliverCallback) and back to the client
-    /// (MessageReceived, the window and the bubble). Player:Kick too.
-    fn pump_text_chat(&mut self) {
-        use rustudio_engine::runtime::domains::players_chat as pc;
-        let Some(player) = self.play.as_ref().map(|p| p.player) else {
-            return;
-        };
-        let out = self
-            .with_side(Side::Client, |rt, _, _| pc::take_outgoing(&rt.lua))
-            .unwrap_or_default();
-        let uid = match self.doc.prop(player, "UserId") {
+    /// What the client sent to the chat since the last call
+    /// (TextChannel:SendAsync, the chat box), with the server's channels.
+    fn take_chat(&mut self) -> Vec<pc::Outgoing> {
+        self.with_side(Side::Client, |rt, _, map| {
+            let sent = pc::take_outgoing(&rt.lua).into_iter();
+            sent.filter_map(|m| m.carried(|c| map.c2s.get(&c).copied())).collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// The server takes a line from the active client's player (Chatted,
+    /// TextChatCommand.Triggered, ShouldDeliverCallback) and each player it
+    /// is delivered to receives it (MessageReceived, the window and the
+    /// bubble), as in Studio.
+    fn receive_chat(&mut self, m: &pc::Outgoing) {
+        let user_id = |game: &Self| match game.play.as_ref().and_then(|s| game.doc.prop(s.player, "UserId")) {
             Some(Variant::Int64(u)) => u,
             _ => 0,
         };
-        for m in out {
-            let server_ch = match m.channel {
-                Some(c) => match self.server_of(c) {
-                    Some(sc) => Some(sc),
-                    None => continue,
-                },
-                None => None,
-            };
-            let to = self
-                .with_side(Side::Server, |rt, _, _| {
-                    let ids = pc::server_receive(&rt.lua, player, server_ch, &m);
-                    rt.dispatch();
-                    ids
-                })
-                .unwrap_or_default();
-            if to.contains(&uid) {
-                let client_ch = server_ch.and_then(|sc| self.client_of(sc));
-                if m.kind == "legacy" || client_ch.is_some() {
-                    self.with_side(Side::Client, |rt, _, _| {
-                        pc::client_receive(&rt.lua, client_ch, uid, &m);
-                        rt.dispatch();
-                    });
-                }
-            }
+        let Some((player, sender_idx, clients)) = self.play.as_ref().map(|s| (s.player, s.active_client, s.client_count))
+        else {
+            return;
+        };
+        let sender = user_id(self);
+        let to = self
+            .with_side(Side::Server, |rt, _, _| {
+                let ids = pc::server_receive(&rt.lua, player, m);
+                rt.dispatch();
+                ids
+            })
+            .unwrap_or_default();
+        if to.is_empty() {
+            return;
         }
+        for idx in 0..clients {
+            self.swap_client(idx);
+            if !to.contains(&user_id(self)) {
+                continue;
+            }
+            let world = self.play.as_mut().and_then(|s| s.client.as_mut()?.world.as_mut());
+            if let Some(peer) = world.and_then(|w| w.play_peer.as_deref_mut()) {
+                peer.chat.push((sender, m.clone()));
+                continue;
+            }
+            self.with_side(Side::Client, |rt, _, map| {
+                if let Some(m) = m.clone().carried(|c| map.s2c.get(&c).copied()) {
+                    pc::client_receive(&rt.lua, sender, &m);
+                    rt.dispatch();
+                }
+            });
+        }
+        self.swap_client(sender_idx);
+    }
+
+    /// Player:Kick from either side.
+    fn pump_kicks(&mut self) {
+        let Some(player) = self.play.as_ref().map(|p| p.player) else {
+            return;
+        };
         let kick = self
             .with_side(Side::Server, |rt, _, _| pc::take_kick(&rt.lua))
             .flatten()
@@ -1441,7 +1461,9 @@ impl Game {
             out_actions.push(GuestAction::Chat(msg));
         }
 
-        self.pump_text_chat();
+        // (the server that receives it runs in the host's Game)
+        out_actions.extend(self.take_chat().into_iter().map(GuestAction::TextChat));
+        self.pump_kicks();
 
         // Player.Idled
         if let Some((last, at)) = self.play.as_ref().map(|s| (s.game.last_activity, s.game.idled_at)) {
@@ -1761,6 +1783,28 @@ impl Game {
                         }
                     });
                 }
+                GuestAction::TextChat(line) => {
+                    if let Some(mut line) = line.carried(|c| self.server_of(c)) {
+                        if !matches!(line.kind.as_str(), "msg" | "cmd" | "whisper_open" | "legacy") {
+                            continue;
+                        }
+                        if line.raw_text.len() > 2048 || line.metadata.len() > 2048 || line.id.len() > 128 {
+                            continue;
+                        }
+                        if let Some(ch) = line.channel {
+                            if !self.doc.class_of(ch).is_some_and(|c| c == "TextChannel") {
+                                continue;
+                            }
+                        }
+                        // Never trust client-supplied pre-escaped RichText; compute from raw_text.
+                        line.text = line
+                            .raw_text
+                            .replace('&', "&amp;")
+                            .replace('<', "&lt;")
+                            .replace('>', "&gt;");
+                        self.receive_chat(&line);
+                    }
+                }
                 GuestAction::Idled(secs) => {
                     if !secs.is_finite() || secs < 0.0 {
                         continue;
@@ -1836,7 +1880,10 @@ impl Game {
             }
         }
 
-        self.pump_text_chat();
+        for line in self.take_chat() {
+            self.receive_chat(&line);
+        }
+        self.pump_kicks();
         self.fire_idled(now);
 
         // Hovering a ClickDetector.
