@@ -450,6 +450,7 @@ impl Gui {
         self.pointer_hovered.clear();
         self.touch_hovered.clear();
         self.touch_pressed.clear();
+        self.plugin_touch = None;
         self.touch_scroll.clear();
         self.touch_dragging.clear();
         self.clear_ime_focus();
@@ -3773,8 +3774,9 @@ impl Gui {
         // Native Humanoid overhead nameplates and health bars anchored above
         // each character's Head: rendered in the 2D overlay layer over 3D parts
         // and hats (never Z-buffer clipped by accessories/geometry) and underneath
-        // ScreenGuis (HUD, menus, chat).
-        if inp.roots == Roots::View && !self.humanoid_roots.is_empty() {
+        // ScreenGuis (HUD, menus, chat). Match Roblox Studio: only shown while
+        // playing/running, never in Edit mode.
+        if inp.playing && inp.roots == Roots::View && !self.humanoid_roots.is_empty() {
             let humanoids_start = world_parts.len();
             let overlay_shapes = self.append_humanoid_billboards(
                 ctx,
@@ -4907,8 +4909,35 @@ impl Gui {
                 .collect();
             (bp, ts)
         });
+        // Plugin GUIs (dock widgets, CoreGui in the edit view) follow Studio's
+        // edit-mode order: the pointer coming
+        // in is an InputBegan (MouseMovement), MouseButton1Down comes before
+        // InputBegan, MouseButton1Click before MouseButton1Up, Activated's
+        // click count is 0.
+        let plugin = self.input_inset.is_some();
         let resp_layer = resp.layer_id;
-        let touch_event_pos = raw_touches.last().map(|&(_, _, pos)| pos);
+        let touch_event_pos = if plugin && !raw_touches.is_empty() {
+            self.plugin_touch
+                .and_then(|tracked| {
+                    raw_touches
+                        .iter()
+                        .rev()
+                        .find(|&&(id, _, _)| id == tracked)
+                        .map(|&(_, _, pos)| pos)
+                })
+                .or_else(|| {
+                    raw_touches
+                        .iter()
+                        .rev()
+                        .find(|&&(_, phase, pos)| {
+                            phase == egui::TouchPhase::Start && rect.contains(pos)
+                        })
+                        .map(|&(_, _, pos)| pos)
+                })
+                .or_else(|| raw_touches.last().map(|&(_, _, pos)| pos))
+        } else {
+            raw_touches.last().map(|&(_, _, pos)| pos)
+        };
         let raw_event_pos = btn_event_pos.or(touch_event_pos);
         let pointer = self
             .pointer_override
@@ -5000,7 +5029,7 @@ impl Gui {
         // GUI coordinates: from the view's top-left, below the top bar inset (as InputObject.Position).
         let inset = self.input_inset.unwrap_or(mech::GUI_TOP_INSET);
         // Plugin GUIs (dock widgets, CoreGui in the edit view) follow Studio's
-        // edit-mode order (checks/plugins/widgets/captures): the pointer coming
+        // edit-mode order: the pointer coming
         // in is an InputBegan (MouseMovement), MouseButton1Down comes before
         // InputBegan, MouseButton1Click before MouseButton1Up, Activated's
         // click count is 0.
@@ -5138,7 +5167,7 @@ impl Gui {
         }
 
         let mut took = top.is_some() && (resp.clicked() || resp.secondary_clicked());
-        let presses: Vec<(egui::PointerButton, bool)> = ctx.input(|i| {
+        let mut presses: Vec<(egui::PointerButton, bool)> = ctx.input(|i| {
             i.events
                 .iter()
                 .filter_map(|e| match e {
@@ -5149,6 +5178,36 @@ impl Gui {
                 })
                 .collect()
         });
+        // egui-winit only promotes one finger to a mouse. A tap on a plugin
+        // while another finger holds the touchpad can arrive as Touch alone.
+        // Keep a single owner and never duplicate a promoted button event.
+        let mut cancelled = false;
+        if plugin && !raw_touches.is_empty() {
+            let primary = egui::PointerButton::Primary;
+            let promoted = presses.iter().any(|&(b, _)| b == primary);
+            for &(id, phase, pos) in &raw_touches {
+                match phase {
+                    egui::TouchPhase::Start if !promoted && self.plugin_touch.is_none()
+                        && self.pressed.is_none() && top.is_some() && raw_event_pos == Some(pos) =>
+                    {
+                        self.plugin_touch = Some(id);
+                        presses.push((primary, true));
+                    }
+                    egui::TouchPhase::End | egui::TouchPhase::Cancel if self.plugin_touch == Some(id) => {
+                        self.plugin_touch = None;
+                        cancelled = phase == egui::TouchPhase::Cancel || raw_event_pos != Some(pos);
+                        if !presses.contains(&(primary, false)) {
+                            presses.push((primary, false));
+                        }
+                        if pointer.is_none() {
+                            self.pressed = None;
+                            super::share().pressed = None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         let had_press = !presses.is_empty();
         for (button, pressed) in presses {
             let b = match button {
@@ -5364,7 +5423,7 @@ impl Gui {
                                         && Rect::from_points(&h.quad).expand(8.0).contains(p)
                                         && h.clip.is_none_or(|c| Rect::from_points(&c).expand(8.0).contains(p))
                                 }));
-                        let block_click = b == 1 && was_mouse_dragging;
+                        let block_click = b == 1 && (was_mouse_dragging || cancelled);
                         if plugin && release_on_pressed && !block_click {
                             // Click, Up, Activated (count 0)
                             let up = self.events.remove(up_at);
@@ -6842,6 +6901,21 @@ impl Gui {
             });
         }
         out
+    }
+
+    pub fn inline_selecting(&self, r: Ref) -> bool {
+        self.tb_selecting == Some(r)
+    }
+
+    /// Dragging on the words selects text. Blank space still moves the GUI.
+    pub fn textbox_text_at(&self, r: Ref, canvas_p: Pos2) -> bool {
+        let Some(layout) = self.tb_layouts.get(&r) else { return false };
+        if layout.is_placeholder || layout.text.is_empty() {
+            return false;
+        }
+        let local = layout.aff.inverse().map_or(canvas_p, |inv| inv.apply(canvas_p));
+        let point = (local - layout.text_origin).to_pos2();
+        layout.galley.rows.iter().any(|row| row.rect().contains(point))
     }
 
     /// Maps a canvas-space position `canvas_p` into a 1-based UTF-8 byte offset inside `tb`'s text.
@@ -8717,6 +8791,22 @@ mod edit_screen_gui_tests {
         gui.focus = None;
         draw(&mut gui, &d, 1.25);
         assert!(mesh(&gui).vertices.len() < caret.vertices.len(), "blur must clear selection and caret");
+
+        // Centered text starts left of the box. Home and End must each expose
+        // the caret while the unfocused label can still use TextTruncate.
+        let long = "first ".repeat(32);
+        d.set_prop_live(tb, rbx_dom_weak::ustr("Text"), Variant::String(long.clone()));
+        d.set_prop_live(tb, rbx_dom_weak::ustr("TextTruncate"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)));
+        gui.sync_widget(&d, &doc::Marks::All);
+        gui.focus = Some(tb);
+        for (time, cursor) in [(1.3, 0), (1.4, long.len()), (1.5, 0)] {
+            gui.tb_cursor = cursor as i32 + 1;
+            draw(&mut gui, &d, time);
+            let layout = &gui.tb_layouts[&tb];
+            let x = layout.text_origin.x + layout.galley.pos_from_cursor(egui::text::CCursor::new(cursor)).left();
+            assert!((0.0..=rect.width()).contains(&x), "caret {cursor} clipped at {x}");
+            assert_eq!(layout.galley.text(), long);
+        }
     }
 
     /// Editing, a StarterGui ScreenGui (IgnoreGuiInset false, ScreenInsets
@@ -9107,6 +9197,31 @@ mod device_screen_tests {
         d.set_prop_live(players, "LocalPlayer".into(), Variant::Ref(lp));
         d.set_prop_live(lp, "Character".into(), Variant::Ref(npc));
         assert_eq!(draw_once(&mut gui, &d), (0, 0), "LocalPlayer's own Humanoid nameplate must be hidden");
+
+        // Edit mode (playing = false): Studio hides Humanoid overhead nameplates
+        // even when DisplayDistanceType is Viewer (0) and the NPC is not LocalPlayer.
+        d.set_prop_live(lp, "Character".into(), Variant::Ref(Ref::none()));
+        let mut edit_out = ctx.run_ui(Default::default(), |ui| {
+            let mut painter = ui.painter().clone();
+            painter.set_clip_rect(rect);
+            gui.draw(
+                ui.ctx(),
+                &painter,
+                DrawIn {
+                    render_state: None,
+                    doc: &d,
+                    cam: &cam,
+                    rect,
+                    store: &mut store,
+                    doc_dir: None,
+                    playing: false,
+                    fixed_step: true,
+                    roots: Roots::View,
+                },
+            );
+        });
+        edit_out.textures_delta.clear();
+        assert_eq!((gui.drawn, gui.world_batches.len()), (0, 0), "Edit mode must hide Humanoid overhead nameplates");
     }
 
     #[test]
@@ -9426,6 +9541,10 @@ mod device_screen_tests {
         });
         out0.textures_delta.clear();
         assert!(out0.platform_output.ime.is_none(), "unfocused TextBox should not emit IME");
+        let layout = &gui.tb_layouts[&tb];
+        let center = layout.text_origin + layout.galley.rect.center().to_vec2();
+        assert!(gui.textbox_text_at(tb, center), "drag on glyphs should select");
+        assert!(!gui.textbox_text_at(tb, center + egui::vec2(72.0, 0.0)), "blank space still moves the box");
 
         // 2. Tap the left padding of the chat InputGroup pill via multi-touch:
         //    chat_pill_hit should focus `tb` and keyboard() should emit PlatformOutput::ime.
@@ -9645,7 +9764,35 @@ mod device_screen_tests {
             .collect();
         assert!(fired.contains(&"MouseButton1Down"), "expected MouseButton1Down, got {fired:?}");
         assert!(fired.contains(&"MouseButton1Click"), "expected MouseButton1Click, got {fired:?}");
-        assert!(fired.contains(&"Activated"), "expected Activated, got {fired:?}");
+        assert_eq!(fired.iter().filter(|&&name| name == "Activated").count(), 1, "{fired:?}");
+
+        // When the primary finger is on a touchpad, an additional tap has
+        // no synthetic pointer events. Repeat to check ownership is released.
+        for phase in [egui::TouchPhase::End, egui::TouchPhase::Cancel, egui::TouchPhase::End] {
+            gui.events.clear();
+            for phase in [egui::TouchPhase::Start, phase] {
+                let raw = egui::RawInput {
+                    screen_rect: Some(rect),
+                    events: vec![egui::Event::Touch {
+                        device_id: touch_dev,
+                        id: egui::TouchId(8),
+                        phase,
+                        pos: tap_pos,
+                        force: None,
+                    }],
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(raw, |ui| {
+                    let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                    gui.input(ui.ctx(), &resp, rect);
+                });
+            }
+            let activated = gui.events.iter().filter(|e| {
+                matches!(e, GuiEvent::Fire(r, "Activated", _) if *r == btn)
+            }).count();
+            assert_eq!(activated, usize::from(phase == egui::TouchPhase::End), "{:?}", gui.events);
+            assert!(gui.pressed.is_none() && gui.plugin_touch.is_none());
+        }
     }
 
     #[test]

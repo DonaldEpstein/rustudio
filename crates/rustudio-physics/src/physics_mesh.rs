@@ -374,7 +374,8 @@ fn hull_of(points: Vec<Vec3>) -> Result<Hull, Vec<Vec3>> {
         }
         let d = n.dot(a);
         // Coplanar triangles give the same plane once.
-        if !planes.iter().rev().take(COMPARED).any(|(m, e)| m.dot(n) > 1.0 - 1e-5 && (e - d).abs() < 1e-5) {
+        let d_tol = 1e-5 * d.abs().max(1.0);
+        if !planes.iter().rev().take(COMPARED).any(|(m, e)| m.dot(n) > 1.0 - 1e-5 && (e - d).abs() < d_tol) {
             planes.push((n, d));
         }
     }
@@ -691,17 +692,26 @@ pub const SWEEP_SHRINK: f32 = 0.05;
 pub fn ray(p: &Pieces, xf: &rustudio_core::math::Xform, scale: Vec3, o: Vec3, dir: Vec3, len: f32) -> Option<(f32, Vec3)> {
     let inv = xf.rot.transpose();
     let s = scale.max(Vec3::splat(1e-6));
-    let lo = (inv * (o - xf.pos)) / s;
-    let ld = (inv * dir) / s;
+    let s_d = s.as_dvec3();
+    let inv_d = inv.as_dmat3();
+    let lo_d = (inv_d * (o - xf.pos).as_dvec3()) / s_d;
+    let ld_d = (inv_d * dir.as_dvec3()) / s_d;
+    let lo = lo_d.as_vec3();
+    let ld = ld_d.as_vec3();
+    let bvh_pad = 1e-4_f32.max(lo.abs().max_element() * 1e-5);
+    let aabb_pad = Vec3::splat(bvh_pad);
     // On a piece's surface counts as inside (Studio: from a point on a
     // PlanterCenter piece's face the ray passes the whole union).
     let mut started_inside = false;
-    p.hull_bvh.walk_aabb(lo - Vec3::splat(1e-4), lo + Vec3::splat(1e-4), |idx| {
+    p.hull_bvh.walk_aabb(lo - aabb_pad, lo + aabb_pad, |idx| {
         let h = &p.hulls[idx];
         if !h.flat
-            && lo.cmpge(h.lo - 1e-4).all()
-            && lo.cmple(h.hi + 1e-4).all()
-            && h.planes.iter().all(|(n, d)| n.dot(lo) <= *d + 1e-5)
+            && lo.cmpge(h.lo - aabb_pad).all()
+            && lo.cmple(h.hi + aabb_pad).all()
+            && h.planes.iter().all(|(n, d)| {
+                let tol = 1e-5 * f64::from(d.abs().max(1.0));
+                n.as_dvec3().dot(lo_d) <= f64::from(*d) + tol
+            })
         {
             started_inside = true;
             true
@@ -714,24 +724,29 @@ pub fn ray(p: &Pieces, xf: &rustudio_core::math::Xform, scale: Vec3, o: Vec3, di
     }
     let mut best: Option<(f32, Vec3)> = None;
     let mut best_t = len;
-    let ld_world_len = (ld * s).length();
-    p.hull_bvh.walk_ray(lo, ld, 1e-4, &mut best_t, |idx, bt| {
+    let ld_world_len = (ld_d * s_d).length();
+    p.hull_bvh.walk_ray(lo, ld, bvh_pad, &mut best_t, |idx, bt| {
         let h = &p.hulls[idx];
-        let mut enter = f32::NEG_INFINITY;
-        let mut exit = f32::INFINITY;
-        for (n, d) in &h.planes {
-            let denom = n.dot(ld);
-            let dist = d - n.dot(lo);
+        let mut enter = f64::NEG_INFINITY;
+        let mut exit = f64::INFINITY;
+        let mut enter_idx: Option<usize> = None;
+        for (pi, (n, d)) in h.planes.iter().enumerate() {
+            let nd = n.as_dvec3();
+            let denom = nd.dot(ld_d);
+            let dist = f64::from(*d) - nd.dot(lo_d);
             if denom.abs() < 1e-12 {
                 if dist < 0.0 {
-                    enter = f32::INFINITY;
+                    enter = f64::INFINITY;
                     break;
                 }
                 continue;
             }
             let t = dist / denom;
             if denom < 0.0 {
-                enter = enter.max(t);
+                if t > enter {
+                    enter = t;
+                    enter_idx = Some(pi);
+                }
             } else if t < exit {
                 exit = t;
             }
@@ -739,47 +754,67 @@ pub fn ray(p: &Pieces, xf: &rustudio_core::math::Xform, scale: Vec3, o: Vec3, di
         // Only touching an edge or corner (no length inside) is a miss;
         // crossing a flat piece is a hit.
         let chord = (exit - enter) * ld_world_len;
-        if enter.is_finite() && enter >= 0.0 && (h.flat || chord > 1e-4) && enter <= *bt && best.is_none_or(|b| enter < b.0) {
+        let enter_f32 = enter as f32;
+        if enter.is_finite()
+            && enter >= 0.0
+            && (h.flat || chord > 1e-4)
+            && enter_f32 <= *bt
+            && best.is_none_or(|b| enter_f32 < b.0)
+        {
             // The faces entered there: through an edge or corner, their
-            // normals summed (as Studio does for a box's).
-            let at = lo + ld * enter;
-            let n: Vec3 = h
-                .planes
-                .iter()
-                .filter(|(n, d)| n.dot(ld) < -1e-12 && (n.dot(at) - d).abs() <= 1e-4)
-                .map(|(n, _)| *n / s)
-                .map(|n| n.normalize_or_zero())
-                .sum();
-            best = Some((enter, (xf.rot * n).normalize_or_zero()));
-            *bt = enter;
+            // normals summed (as Studio does for a box's). Comparing hit
+            // distance `t` in f64 avoids f32 cancellation when `lo` is
+            // magnified by large `InitialSize / Size` (e.g. cm-imported FBX
+            // stair ramps).
+            let t_tol = 1e-5 * enter.abs().max(1.0);
+            let mut n_sum = DVec3::ZERO;
+            for (n, d) in &h.planes {
+                let nd = n.as_dvec3();
+                let denom = nd.dot(ld_d);
+                if denom < -1e-12 {
+                    let t = (f64::from(*d) - nd.dot(lo_d)) / denom;
+                    if (enter - t).abs() <= t_tol {
+                        n_sum += (nd / s_d).normalize_or_zero();
+                    }
+                }
+            }
+            if n_sum.length_squared() < 1e-12 {
+                if let Some(pi) = enter_idx {
+                    n_sum = (h.planes[pi].0.as_dvec3() / s_d).normalize_or_zero();
+                }
+            }
+            best = Some((enter_f32, (xf.rot * n_sum.as_vec3()).normalize_or_zero()));
+            *bt = enter_f32;
         }
     });
-    p.tri_bvh.walk_ray(lo, ld, 1e-4, &mut best_t, |idx, bt| {
+    p.tri_bvh.walk_ray(lo, ld, bvh_pad, &mut best_t, |idx, bt| {
         let t = &p.tris[idx];
-        let (e1, e2) = (t[1] - t[0], t[2] - t[0]);
-        let q = ld.cross(e2);
+        let (t0, t1, t2) = (t[0].as_dvec3(), t[1].as_dvec3(), t[2].as_dvec3());
+        let (e1, e2) = (t1 - t0, t2 - t0);
+        let q = ld_d.cross(e2);
         let det = e1.dot(q);
         if det.abs() < 1e-12 {
             return;
         }
         let inv_det = 1.0 / det;
-        let sv = lo - t[0];
+        let sv = lo_d - t0;
         let u = sv.dot(q) * inv_det;
         if !(0.0..=1.0).contains(&u) {
             return;
         }
         let r = sv.cross(e1);
-        let w = ld.dot(r) * inv_det;
+        let w = ld_d.dot(r) * inv_det;
         if w < 0.0 || u + w > 1.0 {
             return;
         }
-        let dist = e2.dot(r) * inv_det;
+        let dist = (e2.dot(r) * inv_det) as f32;
         if dist >= 0.0 && dist <= *bt && best.is_none_or(|b| dist < b.0) {
             let mut n = e1.cross(e2);
-            if n.dot(ld) > 0.0 {
+            if n.dot(ld_d) > 0.0 {
                 n = -n;
             }
-            best = Some((dist, (xf.rot * (n / s)).normalize_or_zero()));
+            let wn = (n / s_d).normalize_or_zero().as_vec3();
+            best = Some((dist, (xf.rot * wn).normalize_or_zero()));
             *bt = dist;
         }
     });
@@ -1743,5 +1778,54 @@ pub(crate) mod tests {
             "Hull fidelity volume should match outer convex hull (64), got {}",
             h_hull.unscaled_volume
         );
+    }
+
+    #[test]
+    fn ray_preserves_normal_on_heavily_downscaled_cm_stair_ramp() {
+        // Reproduces centimetre-imported FBX stair ramps (e.g. GiantMap H2110 /
+        // H2019: InitialSize ~254x348x523, Size ~8.4x11.52x17.32, scale ~0.033)
+        // hit by vertical NavGrid floor rays starting ~150 studs above.
+        // Previously f32 cancellation in `lo + ld * enter` failed the fixed 1e-4
+        // plane residual check on ~42%+ of columns, returning `Vec3::ZERO`.
+        let pts = vec![
+            Vec3::new(126.79246, -173.88678, -232.41417),
+            Vec3::new(-126.79247, -173.88678, -261.43396),
+            Vec3::new(126.79246, -173.88678, -261.43396),
+            Vec3::new(126.79246, 154.5509, 261.43396),
+            Vec3::new(126.79246, 173.88678, 261.43396),
+            Vec3::new(-126.79247, 173.88678, 261.43396),
+            Vec3::new(-126.79247, 154.5509, 261.43396),
+            Vec3::new(-126.79247, -173.88678, -232.41417),
+        ];
+        let hull = hull_of(pts).expect("stair ramp hull");
+        let hull_bvh = PieceBvh::build(&[(hull.lo, hull.hi)]);
+        let pieces = Pieces {
+            fidelity: FIDELITY_DEFAULT,
+            mass: None,
+            hulls: vec![hull],
+            tris: Vec::new(),
+            hull_bvh,
+            tri_bvh: PieceBvh::default(),
+        };
+        let initial = Vec3::new(253.58493, 347.77356, 522.8679);
+        let size = Vec3::new(8.4, 11.52, 17.32);
+        let s = scale(initial, size);
+        let xf = rustudio_core::math::Xform {
+            pos: Vec3::new(-13.64, -6.0, 33.26),
+            rot: glam::Mat3::IDENTITY,
+        };
+        for top_y in [40.0f32, 80.0, 120.0, 160.0] {
+            for iz in -8..=8 {
+                let z = xf.pos.z + iz as f32;
+                let o = Vec3::new(xf.pos.x, top_y, z);
+                let (dist, normal) = ray(&pieces, &xf, s, o, Vec3::NEG_Y, 250.0)
+                    .unwrap_or_else(|| panic!("ray missed ramp at top_y={top_y} iz={iz}"));
+                assert!(dist > 0.0 && dist < 250.0);
+                assert!(
+                    normal.y > 0.8 && (normal.length() - 1.0).abs() < 1e-4,
+                    "bad ramp normal at top_y={top_y} iz={iz}: {normal:?}"
+                );
+            }
+        }
     }
 }

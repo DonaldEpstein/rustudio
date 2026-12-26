@@ -9,6 +9,12 @@ use rustudio_core::time::{Duration, Instant};
 use super::*;
 use rustudio_core::mech;
 
+/// Scroll offsets are relative to the aligned text origin. Centered and
+/// right/bottom-aligned text can start before the visible area.
+fn text_scroll_bounds(start: f32, end: f32, view: f32) -> std::ops::RangeInclusive<f32> {
+    start.min(0.0)..=(end - view).max(0.0)
+}
+
 fn safe_font_size(size: f32) -> f32 {
     if size.is_finite() {
         size.clamp(mech::GUI_MIN_FONT_SIZE, 2048.0)
@@ -6625,7 +6631,8 @@ impl Walk<'_, '_> {
         let wrapped = boolp(d, r, "TextWrapped", false);
         let line_height = num(d, r, "LineHeight", 1.0);
         // TextTruncate: None 0, AtEnd 1, SplitWord 2.
-        let trunc_mode = enum_u32(eff_prop(d, r, "TextTruncate")).unwrap_or(0);
+        // The caret must be able to reach past a display-only ellipsis.
+        let trunc_mode = if focused { 0 } else { enum_u32(eff_prop(d, r, "TextTruncate")).unwrap_or(0) };
         let truncate = trunc_mode != 0;
         // TextXAlignment: Left 0, Right 1, Center 2. TextYAlignment: Top 0, Center 1, Bottom 2.
         let xa = enum_u32(eff_prop(d, r, "TextXAlignment")).unwrap_or(2);
@@ -7191,8 +7198,12 @@ impl Walk<'_, '_> {
                 } else if caret_rel_x - sx < 0.0 {
                     sx = caret_rel_x;
                 }
-                let max_scroll = ((x + galley.rect.right()) - rect.left() - (view_w - margin)).max(0.0);
-                sx = sx.clamp(0.0, max_scroll);
+                let bounds = text_scroll_bounds(
+                    x + galley.rect.left() - rect.left(),
+                    x + galley.rect.right() - rect.left(),
+                    view_w - margin,
+                );
+                sx = sx.clamp(*bounds.start(), *bounds.end());
                 self.gui.tb_scroll.insert(r, sx);
                 scroll_x = sx;
             } else {
@@ -7219,8 +7230,9 @@ impl Walk<'_, '_> {
                 } else if caret_top - sy < 0.0 {
                     sy = caret_top;
                 }
-                let max_sy = (content_h - view_h).max(0.0);
-                sy = sy.clamp(0.0, max_sy);
+                let top = y - rect.top();
+                let bounds = text_scroll_bounds(top, top + content_h, view_h);
+                sy = sy.clamp(*bounds.start(), *bounds.end());
                 self.gui.tb_scroll_y.insert(r, sy);
                 scroll_y = sy;
             } else {
@@ -7969,6 +7981,18 @@ pub(super) fn list_lines(sizes: &[egui::Vec2], vertical: bool, wraps: bool, room
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn textbox_scroll_reaches_both_ends_for_every_alignment() {
+        let view = 50.0;
+        let content = 130.0;
+        for start in [0.0, -40.0, -80.0] {
+            let end = start + content;
+            let bounds = super::text_scroll_bounds(start, end, view);
+            assert_eq!(start - bounds.start(), 0.0);
+            assert_eq!(end - bounds.end(), view);
+        }
+    }
+
     #[test]
     fn font_sizes_are_valid_after_scaling() {
         for size in [0.0, f32::NAN, f32::INFINITY, f32::from_bits(1)] {

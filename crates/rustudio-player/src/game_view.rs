@@ -2601,9 +2601,36 @@ impl Game {
             let variant_maps = match sp.variant_pack {
                 Some((pack, _)) if d.texture.is_none() && !d.placeholder && d.material < 0.5 => {
                     match rustudio_render::matpack::pack_maps(pack, 0xffff_ffff) {
-                        rustudio_render::matpack::Lookup::Ready(m) if renderer.material_layer(&device, &queue, &m) >= 0 => Some(Some(m)),
+                        // Fall back to the ColorMap decals when array growth failed
+                        // or there are no remaining shader parameter slots.
+                        rustudio_render::matpack::Lookup::Ready(m) => {
+                            match renderer.can_bind_variant(pack) {
+                                rustudio_render::render::VariantBind::Ready => {
+                                    if renderer.material_layer(&device, &queue, &m) >= 0 {
+                                        Some(Some(m))
+                                    } else {
+                                        match renderer.can_bind_variant(pack) {
+                                            rustudio_render::render::VariantBind::Ready => {
+                                                waiting = true;
+                                                Some(None)
+                                            }
+                                            rustudio_render::render::VariantBind::RetryLater => {
+                                                waiting = true;
+                                                None
+                                            }
+                                            rustudio_render::render::VariantBind::Exhausted => None,
+                                        }
+                                    }
+                                }
+                                rustudio_render::render::VariantBind::RetryLater => {
+                                    waiting = true;
+                                    None
+                                }
+                                rustudio_render::render::VariantBind::Exhausted => None,
+                            }
+                        }
                         // (loading, or its released maps on their way back)
-                        rustudio_render::matpack::Lookup::Ready(_) | rustudio_render::matpack::Lookup::Pending => {
+                        rustudio_render::matpack::Lookup::Pending => {
                             waiting = true;
                             Some(None)
                         }
@@ -2621,7 +2648,11 @@ impl Game {
                     .unwrap_or(0.0)
                     .clamp(0.0, 1.0);
             let sd_decals = rustudio_core::bench::scope("sd_decals");
-            for dec in &sp.decals {
+            // While a mesh asset (MeshPart or FileMesh SpecialMesh) is still
+            // loading, the part stays invisible (`d.alpha = 0.0`): do not emit
+            // fallback box decals or MaterialVariant quads onto its bounding box.
+            let mesh_missing = sp.mesh_asset.is_some() && d.custom_mesh.is_none();
+            for dec in if mesh_missing { &[][..] } else { sp.decals.as_slice() } {
                 if dec.base_surface && (variant_maps.is_some() || d.texture.is_some()) {
                     continue;
                 }
@@ -3080,7 +3111,15 @@ impl Game {
                                 rot: sp.xf.rot,
                             };
                             g.size = extent;
-                            g.custom_mesh = Some(mesh);
+                            let g_double = matches!(
+                                self.doc.prop(gm.handle, "DoubleSided"),
+                                Some(rbx_dom_weak::types::Variant::Bool(true))
+                            );
+                            g.custom_mesh = Some(renderer.mesh_cull_slot(
+                                mesh,
+                                !g_double,
+                                rustudio_render::render::MeshFidelity::Precise,
+                            ));
                             g.placeholder = false;
                             g.surfaces = 0;
                             g.mat_layer = -1;
@@ -4258,10 +4297,17 @@ impl Game {
         // WireframeHandleAdornments (domains/world_misc.rs).
         let (wire_lines, wire_texts) = rustudio_engine::runtime::domains::world::misc::wire_geometry(&self.doc);
         lines.extend(wire_lines.into_iter().map(|(pos, color)| LineVertex { pos, color }));
-        let ppp = capped_render_ppp(
+        let scale = rustudio_core::rustudio_settings::performance_value("resolution")
+            .parse::<f32>()
+            .unwrap_or(100.0)
+            / 100.0;
+        let res_scale = if bg_server { (scale * 0.75).clamp(0.5, 0.75) } else { scale };
+        let native_ppp = ctx.native_pixels_per_point().unwrap_or_else(|| ctx.pixels_per_point());
+        let ppp = effective_render_ppp(
             ctx.pixels_per_point(),
-            ctx.native_pixels_per_point().unwrap_or_else(|| ctx.pixels_per_point()),
+            native_ppp,
             mobile_render_dpr_cap(),
+            res_scale,
         );
         let mut size = [
             (rect.width() * ppp).round().max(1.0) as u32,
@@ -4270,17 +4316,11 @@ impl Game {
         // (a fixed render size: the camera takes its aspect)
         let rrect = match self.view_render_size {
             Some(s) => {
-                size = s;
-                Rect::from_min_size(rect.min, egui::vec2(s[0] as f32, s[1] as f32) / ppp)
+                size = s.map(|n| (n as f32 * res_scale).round().max(1.0) as u32);
+                Rect::from_min_size(rect.min, egui::vec2(s[0] as f32, s[1] as f32) / ctx.pixels_per_point())
             }
             None => rect,
         };
-        let scale = rustudio_core::rustudio_settings::performance_value("resolution")
-            .parse::<f32>()
-            .unwrap_or(100.0)
-            / 100.0;
-        let res_scale = if bg_server { (scale * 0.75).clamp(0.5, 0.75) } else { scale };
-        size = size.map(|n| (n as f32 * res_scale).round().max(1.0) as u32);
         if self.view_render_size.is_none() && self.fixed_dt.is_none() && !bg_server && self.viewport_drawn {
             let cur_size = self.renderer.as_ref().and_then(|r| r.target_size());
             let settle = if cfg!(target_os = "windows") {
@@ -5048,11 +5088,27 @@ pub(crate) fn combine_render_dpr_cap(base_cap: Option<f32>, thermal_cap: Option<
 /// `ppp` directly would inflate the 3D resolution by `1 / zoom_factor` when
 /// UI zoom is < 1.0 (e.g. `zoom = 0.8` inflated a 3x iPhone from 1621×749 to
 /// 2026×936, +57% pixels).
+/// Combines the mobile native-DPR ceiling with the user's `3D resolution`
+/// setting (`0.25..=1.0`) without compounding them into double-downscaled
+/// pixels: on high-DPI mobile screens where `mobile_render_dpr_cap()` already
+/// scales native pixels down (e.g. `1.25 / 2.55 = 0.49`), choosing `50%`
+/// resolution stays at `0.49` instead of multiplying to `0.245`.
+pub(crate) fn effective_render_ppp(
+    ppp: f32,
+    native_ppp: f32,
+    max_native_dpr: Option<f32>,
+    res_scale: f32,
+) -> f32 {
+    let res_scale = res_scale.clamp(0.25, 1.0);
+    let cap_scale = match max_native_dpr {
+        Some(cap) if native_ppp > cap && native_ppp > 0.0 => cap / native_ppp,
+        _ => 1.0,
+    };
+    ppp * cap_scale.min(res_scale)
+}
+
 pub(crate) fn capped_render_ppp(ppp: f32, native_ppp: f32, max_native_dpr: Option<f32>) -> f32 {
-    match max_native_dpr {
-        Some(cap) if native_ppp > cap && native_ppp > 0.0 => ppp * (cap / native_ppp),
-        _ => ppp,
-    }
+    effective_render_ppp(ppp, native_ppp, max_native_dpr, 1.0)
 }
 
 /// Lighting the viewport keeps between frames.
@@ -5073,8 +5129,11 @@ pub struct LightingState {
     sky_base: Option<std::sync::Arc<SkyFaces>>,
     sky_orient: Vec3,
     sky_turned_at: Option<rustudio_core::time::Instant>,
-    /// Studio's studs.dds was looked for (loaded when found).
-    studs_tried: bool,
+    /// Studio's studs.dds was loaded onto the renderer, and the last
+    /// `(studio_vfs::generation(), studio_content::generation())` probed while
+    /// still waiting for background Studio content installation.
+    studs_loaded: bool,
+    studs_tried_gen: Option<(u64, u64)>,
     /// Light grid (lightgrid.rs): where it is (chunks, Studio's camera
     /// follow), the grid last asked for (first voxel, document) and the one
     /// on the GPU, last rebuild, parts or terrain changed since, the
@@ -5088,8 +5147,10 @@ pub struct LightingState {
     lightgrid_dirty: bool,
     /// Only parts moved since (refreshed every LIGHTGRID_MOVES_REFRESH_S).
     lightgrid_moves: bool,
-    /// Hull bounds per (mesh id, CollisionFidelity) at unit size.
-    lightgrid_hull_boxes: std::collections::HashMap<(String, u32), Vec<(Vec3, Vec3)>>,
+    /// Hull bounds per mesh id and CollisionFidelity at unit size, with a
+    /// precomputed content hash so `lg_inputs` avoids hashing every hull box
+    /// and `lg_gather` avoids per-part String / Vec allocations on the main thread.
+    lightgrid_hull_boxes: rustc_hash::FxHashMap<String, Vec<(u32, std::sync::Arc<[(Vec3, Vec3)]>, u64)>>,
     /// Each mesh part's CollisionFidelity as the gather last read it: a
     /// property read by name for every mesh part took most of a gather
     /// (~3 ms of a frame every few hundred ms in a 7k-part lobby).
@@ -5104,7 +5165,7 @@ pub struct LightingState {
     lightgrid_gather_scratch: Vec<usize>,
     lightgrid_lights: Vec<rustudio_render::render::LightRaw>,
     #[allow(clippy::type_complexity)]
-    lightgrid_job: Option<std::sync::mpsc::Receiver<(rustudio_render::lightgrid::GridBuild, Option<rustudio_render::lightgrid_gpu::GridUpload>, f64, Vec<((String, u32), Vec<(Vec3, Vec3)>)>, bool)>>,
+    lightgrid_job: Option<std::sync::mpsc::Receiver<(rustudio_render::lightgrid::GridBuild, Option<rustudio_render::lightgrid_gpu::GridUpload>, f64, Vec<((String, u32), std::sync::Arc<[(Vec3, Vec3)]>, u64)>, bool)>>,
     /// The last full build's state (lightgrid::GridState): the next build
     /// redoes only what changed parts touch.
     lightgrid_state: Option<rustudio_render::lightgrid::GridState>,
@@ -5151,11 +5212,13 @@ impl LightingState {
     /// places while keeping one-time studio asset probes (`studs.dds` and
     /// `indoor512` irradiance) that stay resident on `Renderer`.
     pub(crate) fn reset_for_new_place(&mut self) {
-        let studs_tried = self.studs_tried;
+        let studs_loaded = self.studs_loaded;
+        let studs_tried_gen = self.studs_tried_gen;
         let indoor_tried = self.indoor_tried;
         let indoor_irr = self.indoor_irr;
         *self = Self::default();
-        self.studs_tried = studs_tried;
+        self.studs_loaded = studs_loaded;
+        self.studs_tried_gen = studs_tried_gen;
         self.indoor_tried = indoor_tried;
         self.indoor_irr = indoor_irr;
     }
@@ -5482,7 +5545,15 @@ impl Game {
                     rustudio_core::bench::add("lightgrid_job", ms, 1);
                     // (hulls the job worked out; one still computing on the
                     // physics workers asks for another build later)
-                    st.lightgrid_hull_boxes.extend(learnt);
+                    for ((id, fid), unit, hash) in learnt {
+                        let entry = st.lightgrid_hull_boxes.entry(id).or_default();
+                        if let Some(slot) = entry.iter_mut().find(|(f, _, _)| *f == fid) {
+                            slot.1 = unit;
+                            slot.2 = hash;
+                        } else {
+                            entry.push((fid, unit, hash));
+                        }
+                    }
                     if pending {
                         st.lightgrid_dirty = true;
                     }
@@ -5619,12 +5690,6 @@ impl Game {
             let hull_boxes = &st.lightgrid_hull_boxes;
             let fids = &mut st.lightgrid_fids;
             let fid_key = rustudio_core::ukey!("CollisionFidelity");
-            // Meshes whose hull boxes aren't known yet: (prim index, mesh,
-            // fidelity, size). The worker works them out (a hull is computed
-            // on the spot, which held the frame when the grid moved on to
-            // many new meshes) before it builds, so the grid is the same.
-            let mut unresolved: Vec<(usize, String, u32, Vec3)> = Vec::new();
-            let mut index = 0usize;
             let mut gather = std::mem::take(&mut st.lightgrid_gather_scratch);
             gather.clear();
             self.scene.query_aabb(lo, hi, |idx, _| {
@@ -5632,50 +5697,19 @@ impl Game {
                 true
             });
             gather.sort_unstable();
-            let mut prims = Vec::with_capacity(gather.len());
-            for &idx in &gather {
-                let sp = &self.scene.parts[idx];
-                let Some(p) = sp.light else { continue };
-                let mut boxes = None;
-                if !cfg!(target_arch = "wasm32") && p.kind == rustudio_render::lightgrid::Kind::Mesh {
-                    let fid = *fids.entry(sp.r).or_insert_with(|| {
-                        rustudio_render::scene::enum_u32(self.doc.prop_key(sp.r, fid_key))
-                            .unwrap_or(rustudio_physics::collision::FIDELITY_DEFAULT)
-                    });
-                    if fid != rustudio_physics::collision::FIDELITY_BOX {
-                        if let Some(mesh) = &sp.mesh_asset {
-                            let scale = |unit: &Vec<(Vec3, Vec3)>| {
-                                // Hull points scale per axis by Size, so their
-                                // unit-size bounds do too (Size is positive).
-                                unit.iter().map(|(lo, hi)| (*lo * sp.size, *hi * sp.size)).collect::<Vec<_>>()
-                            };
-                            if let Some(unit) = hull_boxes.get(&(mesh.id.clone(), fid)) {
-                                boxes = Some(scale(unit));
-                            // Don't poison the physics cache with a missing download.
-                            } else if self.meshes.state(&mesh.id).is_some_and(|s| s.is_ok()) {
-                                unresolved.push((index, mesh.id.clone(), fid, sp.size));
-                            }
-                        }
-                    }
-                }
-                index += 1;
-                prims.push((p, boxes));
-            }
-            gather.clear();
-            st.lightgrid_gather_scratch = gather;
-            // Everything the build below reads, bit for bit: the same inputs
-            // give the same grid, so a part change that left them alone (a
-            // recolour, a script touching a lamp) rebuilds nothing. The
-            // local lights are kept up by their own path either way.
-            drop(scope);
-            let scope = rustudio_core::bench::scope("lg_inputs");
+            // Zero-allocation inputs check first: if nothing feeding the grid
+            // changed (common during Play when non-occluding parts churn), we
+            // avoid allocating prims or cloning Arcs altogether.
+            let mut has_unresolved = false;
+            let mut prim_count = 0usize;
             let inputs_sig = {
                 use std::hash::{Hash, Hasher};
-                let mut h1 = std::collections::hash_map::DefaultHasher::new();
+                let mut h1 = rustc_hash::FxHasher::default();
                 let mut h2 = rustc_hash::FxHasher::default();
+                0x9e37_79b9_7f4a_7c15u64.hash(&mut h2);
                 let mut feed = |v: u32| {
                     v.hash(&mut h1);
-                    v.hash(&mut h2);
+                    (v.rotate_left(13) ^ 0x517c_c1b7).hash(&mut h2);
                 };
                 for v in origin {
                     feed(v as u32);
@@ -5684,10 +5718,29 @@ impl Game {
                 for v in sun_key {
                     feed(v as u32);
                 }
-                for (i, (p, boxes)) in prims.iter().enumerate() {
-                    if unresolved.binary_search_by_key(&i, |u| u.0).is_ok() {
-                        // (not known yet: never the same as a build that knew it)
-                        feed(u32::MAX - 1);
+                for &idx in &gather {
+                    let sp = &self.scene.parts[idx];
+                    let Some(p) = sp.light else { continue };
+                    prim_count += 1;
+                    let mut box_tag = u64::MAX;
+                    if !cfg!(target_arch = "wasm32") && p.kind == rustudio_render::lightgrid::Kind::Mesh {
+                        let fid = *fids.entry(sp.r).or_insert_with(|| {
+                            rustudio_render::scene::enum_u32(self.doc.prop_key(sp.r, fid_key))
+                                .unwrap_or(rustudio_physics::collision::FIDELITY_DEFAULT)
+                        });
+                        if fid != rustudio_physics::collision::FIDELITY_BOX {
+                            if let Some(mesh) = &sp.mesh_asset {
+                                if let Some((_, _, h)) = hull_boxes
+                                    .get(mesh.id.as_str())
+                                    .and_then(|list| list.iter().find(|(f, _, _)| *f == fid))
+                                {
+                                    box_tag = *h;
+                                } else if self.meshes.state(&mesh.id).is_some_and(|s| s.is_ok()) {
+                                    has_unresolved = true;
+                                    box_tag = u64::MAX - 1;
+                                }
+                            }
+                        }
                     }
                     feed(p.kind as u32);
                     for v in p.size.to_array() {
@@ -5700,22 +5753,10 @@ impl Game {
                         feed(v.to_bits());
                     }
                     feed(p.transparency.to_bits());
-                    match boxes {
-                        None => feed(u32::MAX),
-                        Some(b) => {
-                            feed(b.len() as u32);
-                            for (lo, hi) in b {
-                                for v in lo.to_array() {
-                                    feed(v.to_bits());
-                                }
-                                for v in hi.to_array() {
-                                    feed(v.to_bits());
-                                }
-                            }
-                        }
-                    }
+                    feed(box_tag as u32);
+                    feed((box_tag >> 32) as u32);
                 }
-                (h1.finish(), h2.finish(), prims.len())
+                (h1.finish(), h2.finish(), prim_count)
             };
             let same_terrain = match (&terrain, &st.lightgrid_inputs) {
                 (None, Some((_, None))) => true,
@@ -5724,7 +5765,9 @@ impl Game {
             };
             drop(scope);
             'build: {
-            if unresolved.is_empty() && same_terrain && st.lightgrid_inputs.as_ref().is_some_and(|(k, _)| *k == inputs_sig) && st.lightgrid_shown == Some(origin) {
+            if !has_unresolved && same_terrain && st.lightgrid_inputs.as_ref().is_some_and(|(k, _)| *k == inputs_sig) && st.lightgrid_shown == Some(origin) {
+                gather.clear();
+                st.lightgrid_gather_scratch = gather;
                 rustudio_core::bench::add("lightgrid_unchanged", 0.0, 1);
                 st.lightgrid_key = Some(key);
                 st.lightgrid_at = Some(rustudio_core::sim_clock::now());
@@ -5732,6 +5775,37 @@ impl Game {
                 st.lightgrid_moves = false;
                 break 'build;
             }
+            // Inputs changed (or new mesh hulls need resolving): hand unit hull
+            // Arcs + sizes to the worker so per-part hull scaling stays off the
+            // main thread.
+            let scope = rustudio_core::bench::scope("lg_inputs");
+            let mut unresolved: Vec<(usize, String, u32, Vec3)> = Vec::new();
+            let mut raw_prims: Vec<(rustudio_render::lightgrid::Prim, Option<std::sync::Arc<[(Vec3, Vec3)]>>, Vec3)> = Vec::with_capacity(prim_count);
+            for &idx in &gather {
+                let sp = &self.scene.parts[idx];
+                let Some(p) = sp.light else { continue };
+                let mut unit_boxes = None;
+                if !cfg!(target_arch = "wasm32") && p.kind == rustudio_render::lightgrid::Kind::Mesh {
+                    let fid = fids.get(&sp.r).copied().unwrap_or(rustudio_physics::collision::FIDELITY_DEFAULT);
+                    if fid != rustudio_physics::collision::FIDELITY_BOX {
+                        if let Some(mesh) = &sp.mesh_asset {
+                            if let Some((_, unit, _)) = hull_boxes
+                                .get(mesh.id.as_str())
+                                .and_then(|list| list.iter().find(|(f, _, _)| *f == fid))
+                            {
+                                unit_boxes = Some(std::sync::Arc::clone(unit));
+                            // Don't poison the physics cache with a missing download.
+                            } else if self.meshes.state(&mesh.id).is_some_and(|s| s.is_ok()) {
+                                unresolved.push((raw_prims.len(), mesh.id.clone(), fid, sp.size));
+                            }
+                        }
+                    }
+                }
+                raw_prims.push((p, unit_boxes, sp.size));
+            }
+            gather.clear();
+            st.lightgrid_gather_scratch = gather;
+            drop(scope);
             st.lightgrid_inputs = Some((inputs_sig, terrain.clone()));
             let local_lights = lights.to_vec();
             // The last build's state, occupancy and local lights go to the
@@ -5754,7 +5828,6 @@ impl Game {
                 rustudio_core::bench::add(if st.lightgrid_shown.is_some_and(|o| o != origin) { "lightgrid_full_moved" } else { "lightgrid_full_first" }, 0.0, 1);
             }
             let (tx, rx) = std::sync::mpsc::channel();
-            let mut prims = prims;
             // (the GPU-ready bytes are written on the job's thread too; on
             // OpenGL, pack CPU bytes instead of touching wgpu::Device off-thread
             // so the worker never contends on wgpu-hal's 1 s WGL context lock)
@@ -5766,20 +5839,40 @@ impl Game {
                 let Some(_gpu) = rustudio_render::render_thread::gpu_work() else { return };
                 let staging = staging;
                 let t0 = rustudio_core::time::Instant::now();
+                let mut prims: Vec<(rustudio_render::lightgrid::Prim, Option<Vec<(Vec3, Vec3)>>)> = raw_prims
+                    .into_iter()
+                    .map(|(p, unit, size)| {
+                        let scaled = unit.map(|u| u.iter().map(|(lo, hi)| (*lo * size, *hi * size)).collect());
+                        (p, scaled)
+                    })
+                    .collect();
                 // The hull boxes the gather didn't know, as it worked them out.
                 let mut pending = false;
-                let mut learnt: Vec<((String, u32), Vec<(Vec3, Vec3)>)> = Vec::new();
+                let mut learnt: Vec<((String, u32), std::sync::Arc<[(Vec3, Vec3)]>, u64)> = Vec::new();
                 for (i, id, fid, size) in unresolved {
                     let unit = match learnt.iter().find(|l| l.0 .0 == id && l.0 .1 == fid) {
-                        Some(l) => Some(l.1.clone()),
+                        Some(l) => Some(std::sync::Arc::clone(&l.1)),
                         None => match rustudio_physics::collision::hulls(&id, fid) {
                             rustudio_physics::collision::Lookup::Ready(hulls) => {
-                                let unit: Vec<(Vec3, Vec3)> = hulls.iter().filter_map(|h| {
+                                use std::hash::{Hash, Hasher};
+                                let unit_vec: Vec<(Vec3, Vec3)> = hulls.iter().filter_map(|h| {
                                     let first = *h.first()?;
                                     Some(h.iter().fold((first, first), |(lo, hi), v| (lo.min(*v), hi.max(*v))))
                                 }).collect();
-                                learnt.push(((id.clone(), fid), unit.clone()));
-                                Some(unit)
+                                let mut h = rustc_hash::FxHasher::default();
+                                unit_vec.len().hash(&mut h);
+                                for (lo, hi) in &unit_vec {
+                                    for v in lo.to_array() {
+                                        v.to_bits().hash(&mut h);
+                                    }
+                                    for v in hi.to_array() {
+                                        v.to_bits().hash(&mut h);
+                                    }
+                                }
+                                let hash = h.finish();
+                                let arc: std::sync::Arc<[(Vec3, Vec3)]> = std::sync::Arc::from(unit_vec);
+                                learnt.push(((id.clone(), fid), std::sync::Arc::clone(&arc), hash));
+                                Some(arc)
                             }
                             rustudio_physics::collision::Lookup::Pending => {
                                 pending = true;
@@ -5990,9 +6083,17 @@ impl Game {
     /// fallback when plastic/*.dds are absent). Without any atlas, surfaces
     /// draw smooth.
     fn sync_studs(&mut self) {
-        if std::mem::replace(&mut self.lighting.studs_tried, true) {
+        if self.lighting.studs_loaded {
             return;
         }
+        let gen = (
+            rustudio_core::studio_vfs::generation(),
+            rustudio_core::studio_content::generation(),
+        );
+        if self.lighting.studs_tried_gen == Some(gen) {
+            return;
+        }
+        self.lighting.studs_tried_gen = Some(gen);
         let decode_opt = |rel: &str| {
             rustudio_core::assets::read_studio_file(rel).and_then(|bytes| {
                 rustudio_core::texture::decode_dds_mips(&bytes)
@@ -6039,6 +6140,7 @@ impl Game {
         }
         if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
             renderer.set_studs_mips(&rs.device, &rs.queue, &packed);
+            self.lighting.studs_loaded = true;
         }
     }
 
@@ -7445,19 +7547,20 @@ impl Game {
             }
             let (wire_lines, wire_texts) = rustudio_engine::runtime::domains::world::misc::wire_geometry(&self.doc);
             let lines: Vec<LineVertex> = wire_lines.into_iter().map(|(pos, color)| LineVertex { pos, color }).collect();
-            let ppp = capped_render_ppp(
-                ctx.pixels_per_point(),
-                ctx.native_pixels_per_point().unwrap_or_else(|| ctx.pixels_per_point()),
-                mobile_render_dpr_cap(),
-            );
             let scale = rustudio_core::rustudio_settings::performance_value("resolution")
                 .parse::<f32>()
                 .unwrap_or(100.0)
                 / 100.0;
             let res_scale = if hi_q { scale } else { (scale * 0.75).clamp(0.5, 0.75) };
+            let ppp = effective_render_ppp(
+                ctx.pixels_per_point(),
+                ctx.native_pixels_per_point().unwrap_or_else(|| ctx.pixels_per_point()),
+                mobile_render_dpr_cap(),
+                res_scale,
+            );
             let size = [
-                (rect.width() * ppp * res_scale).round().max(1.0) as u32,
-                (rect.height() * ppp * res_scale).round().max(1.0) as u32,
+                (rect.width() * ppp).round().max(1.0) as u32,
+                (rect.height() * ppp).round().max(1.0) as u32,
             ];
             let (globals, postfx, lights, shadows, sun_cascades) = self.frame_lighting_opts(rect, hi_q, quality);
             let clouds = quality
@@ -7564,14 +7667,21 @@ impl Game {
         let native_touch = self.native_touch_mode();
         let vm_active = rustudio_engine::mouse_lock::virtual_mouse_active();
         let vm_holding_lmb = vm_active && ctx.input(|i| i.pointer.primary_down());
-        let native_safe = {
+        let device = self.device.clone();
+        let native_safe = if device.is_none() {
             let s = self.active_native_safe_insets(rect);
             (s[0] > 0.5 || s[1] > 0.5 || s[2] > 0.5 || s[3] > 0.5).then_some(s)
-        };
-        let gui_rect = if native_safe.is_some() {
-            self.native_safe_rect(rect)
         } else {
-            rect
+            None
+        };
+        let (gui_rect, gui_painter) = match (&device, native_safe) {
+            (Some(v), _) => {
+                let mut p = painter.clone();
+                p.set_clip_rect(v.screen_rect_dev());
+                (v.safe_rect_dev(), p)
+            }
+            (None, Some(_)) => (self.native_safe_rect(rect), painter.clone()),
+            (None, None) => (rect, painter.clone()),
         };
         let client_id = self
             .play
@@ -7692,18 +7802,29 @@ impl Game {
                 win.gui.world_batches.clear();
                 win.gui.begin_vram_frame();
                 win.gui.pointer_override = lock_center_held.then(|| rect.center());
-                win.gui.device = native_safe
-                    .map(|_| rustudio_engine::gui::DeviceFrame { screen: rect, scale: 1.0 });
-                win.gui.pointer_map = None;
+                win.gui.device = match (&device, native_safe) {
+                    (Some(v), _) => Some(rustudio_engine::gui::DeviceFrame {
+                        screen: v.screen_rect_dev(),
+                        scale: v.k,
+                    }),
+                    (None, Some(_)) => Some(rustudio_engine::gui::DeviceFrame {
+                        screen: rect,
+                        scale: 1.0,
+                    }),
+                    (None, None) => None,
+                };
+                win.gui.pointer_map = device.as_ref().map(|v| v.pointer_transform());
                 win.gui.touch_id = emu_touch_id;
                 win.gui.hide_core_gui = !*show_core_gui;
                 win.gui.topbar_chat = Some(win.chat_on);
                 win.gui.topbar_inset = win.topbar_inset;
                 if !no_gui {
+                    let layer = painter.layer_id();
+                    let shapes_from = ctx.graphics_mut(|g| g.entry(layer).next_idx());
                     win.gui.sync_roots(&mut win.doc);
                     win.gui.draw(
                         &ctx,
-                        &painter,
+                        &gui_painter,
                         rustudio_engine::gui::DrawIn {
                             render_state: render_state.as_ref(),
                             doc: &win.doc,
@@ -7716,6 +7837,10 @@ impl Game {
                             roots: rustudio_engine::gui::Roots::View,
                         },
                     );
+                    if let Some(v) = &device {
+                        let to = ctx.graphics_mut(|g| g.entry(layer).next_idx());
+                        ctx.graphics_mut(|g| g.entry(layer).transform_range(shapes_from, to, v.gui_transform()));
+                    }
                     win.gui.has_unrendered_vfs()
                 } else {
                     false
@@ -7749,17 +7874,19 @@ impl Game {
                     r.render_viewport_frames(rs, &reqs);
                     win.gui.set_vf_textures(|vf| r.vf_texture(vf));
                     if !win.gui.has_unrendered_vfs() {
+                        let layer = painter.layer_id();
                         ctx.graphics_mut(|g| {
-                            let list = g.entry(painter.layer_id());
+                            let list = g.entry(layer);
                             let end = list.next_idx();
                             for i in client_shapes_before_gui.0..end.0 {
                                 list.reset_shape(egui::layers::ShapeIdx(i));
                             }
                         });
+                        let shapes_from = ctx.graphics_mut(|g| g.entry(layer).next_idx());
                         win.gui.world_batches.clear();
                         win.gui.draw(
                             &ctx,
-                            &painter,
+                            &gui_painter,
                             rustudio_engine::gui::DrawIn {
                                 render_state: Some(rs),
                                 doc: &win.doc,
@@ -7772,6 +7899,10 @@ impl Game {
                                 roots: rustudio_engine::gui::Roots::View,
                             },
                         );
+                        if let Some(v) = &device {
+                            let to = ctx.graphics_mut(|g| g.entry(layer).next_idx());
+                            ctx.graphics_mut(|g| g.entry(layer).transform_range(shapes_from, to, v.gui_transform()));
+                        }
                     }
                 }
             }
@@ -7793,7 +7924,7 @@ impl Game {
             let show_core_gui = *show_core_gui;
             let mut took = false;
             if let Some(win) = play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
-                if std::env::var_os("RUSTUDIO_NO_GUI").is_none() {
+                if !no_gui {
                     let (image, at) = if lock_center_held {
                         (
                             rustudio_engine::mouse_lock::locked_icon(win.mouse_icon, win.cursor_image.as_deref()),
@@ -8190,13 +8321,19 @@ impl Game {
         slot_moves.extend(touch_hotbar_moves);
         let mut pointer = rustudio_engine::mouse_lock::game_pointer(lock_center_held, rect, resp.hover_pos()).map(|p| {
             let ray = self.cam.ray(rect, p);
+            let (xy, view) = if let Some(v) = &device {
+                let dp = v.to_device(p);
+                ([dp.x - v.safe.left, dp.y - v.safe.top], v.safe_size())
+            } else {
+                ([p.x - rect.left(), p.y - rect.top()], [rect.width(), rect.height()])
+            };
             crate::play::game::Pointer {
                 origin: ray.origin,
                 dir: ray.dir,
                 hit: None,
                 click: None,
-                xy: [p.x - rect.left(), p.y - rect.top()],
-                view: [rect.width(), rect.height()],
+                xy,
+                view,
                 side: rustudio_engine::runtime::Side::Client,
             }
         });
@@ -8214,7 +8351,11 @@ impl Game {
                         || (studio && resp.hover_pos().is_some_and(|p| w.gui.sinks_pointer_at(p)))
                 });
         if focused && touch_mode {
-            let screen = Rect::from_min_size(Pos2::new(0.0, -mech::GUI_TOP_INSET), rect.size());
+            let screen = if let Some(v) = &device {
+                Rect::from_min_size(Pos2::new(0.0, -mech::GUI_TOP_INSET), Vec2::from(v.safe_size()))
+            } else {
+                Rect::from_min_size(Pos2::new(0.0, -mech::GUI_TOP_INSET), rect.size())
+            };
             let centre = screen.center();
             if use_multi_touch {
                 if !self.touch.fingers().is_empty() {
@@ -8346,7 +8487,14 @@ impl Game {
                 let pos = ctx
                     .input(|i| i.pointer.latest_pos())
                     .filter(|p| rect.contains(*p) || !self.touch.fingers().is_empty())
-                    .map(|p| egui::pos2(p.x - gui_rect.left(), p.y - gui_rect.top() - mech::GUI_TOP_INSET));
+                    .map(|p| {
+                        if let Some(v) = &device {
+                            let dp = v.to_device(p);
+                            egui::pos2(dp.x - v.safe.left, dp.y - v.safe.top - mech::GUI_TOP_INSET)
+                        } else {
+                            egui::pos2(p.x - gui_rect.left(), p.y - gui_rect.top() - mech::GUI_TOP_INSET)
+                        }
+                    });
                 let (pressed, released) =
                     ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released()));
                 let touches = !menu && !studio;
@@ -9241,6 +9389,14 @@ mod decal_tests {
         assert_eq!(combine_render_dpr_cap(Some(1.75), Some(1.25)), Some(1.25));
         assert_eq!(combine_render_dpr_cap(Some(1.75), Some(1.0)), Some(1.0));
         assert_eq!(combine_render_dpr_cap(Some(1.25), Some(1.5)), Some(1.25));
+
+        // 3D resolution setting must not compound with mobile DPR cap into quarter-res pixels:
+        // on a 2.55x phone under thermal DPR cap 1.25 (0.49x) with 50% resolution, effective
+        // scale stays 0.49x rather than 0.49 * 0.50 = 0.245x.
+        let eff = effective_render_ppp(2.55, 2.55, Some(1.25), 0.50);
+        assert!((eff - 1.25).abs() < 1e-4, "expected 1.25, got {eff}");
+        // Desktop (no DPR cap) still honors resolution scale directly.
+        assert!((effective_render_ppp(2.0, 2.0, None, 0.50) - 1.0).abs() < 1e-6);
     }
 
     #[test]
