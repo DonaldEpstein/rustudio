@@ -892,7 +892,12 @@ pub fn busy() -> bool {
     store().inflight.load(Ordering::Acquire) > 0
 }
 
-/// Changes whenever a pack finished loading or failed.
+/// Wake draw caches waiting for a failed GPU layer allocation to become retryable.
+pub(crate) fn retry_deferred_layers() {
+    store().generation.fetch_add(1, Ordering::Release);
+}
+
+/// Changes whenever a pack finished loading, failed, or can be retried.
 pub fn generation() -> u64 {
     store().generation.load(Ordering::Acquire)
 }
