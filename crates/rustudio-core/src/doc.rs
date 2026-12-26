@@ -751,6 +751,11 @@ pub fn is_creatable_class(class: &str) -> bool {
     }
 }
 
+/// Whether `class` is present in Roblox's reflection database.
+pub fn is_known_class(class: &str) -> bool {
+    db().classes.contains_key(class)
+}
+
 /// Reflection database sanitized for `rbx_binary` serialization.
 ///
 /// Upstream `rbx_reflection_database 3.0.1+roblox-741` has at least one broken
@@ -1928,7 +1933,8 @@ pub fn is_singleton(class: &str) -> bool {
 /// serializable geometry classes such as `UnionOperation`, `NegateOperation`,
 /// `IntersectOperation`, and `MeshPart` are preserved.
 pub fn is_model_deserializable(class: &str) -> bool {
-    !is_singleton(class)
+    is_known_class(class)
+        && !is_singleton(class)
         && !matches!(
             class,
             "DataModel"
@@ -8019,6 +8025,27 @@ mod studio_defaults_tests {
             assert_eq!(child(pkg.referent(), "Dependency").class.as_str(), "ModuleScript");
             assert_eq!(dom.get_by_ref(folder).unwrap().class.as_str(), "Packages");
         }
+    }
+
+    #[test]
+    fn unknown_classes_are_preserved_in_decode_but_rejected_at_paste() {
+        let xml = br#"<roblox version="4">
+            <Item class="newclasslel" referent="RBX0">
+                <Properties><string name="Name">UnknownParent</string></Properties>
+                <Item class="Part" referent="RBX1">
+                    <Properties><string name="Name">KnownChild</string></Properties>
+                </Item>
+            </Item>
+        </roblox>"#;
+
+        let decoded = Document::decode(xml).expect("forward-compatible XML must open safely");
+        assert!(decoded.descendants().any(|inst| inst.class == "newclasslel"));
+        assert!(decoded.descendants().any(|inst| inst.class == "Part"));
+
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let inserted = doc.try_paste(xml, ws, "Insert").expect("unknown paste must not fail decoding");
+        assert!(inserted.is_empty());
     }
 
     #[test]
