@@ -2903,6 +2903,77 @@ mod cull_tests {
         }
     }
 
+    /// UVs past a Decal's image hold its edge at low and full quality, however
+    /// far they run per pixel, and never pick up the opposite edge.
+    #[test]
+    fn decal_past_its_image_holds_the_edge() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else { return };
+        let cam = crate::camera::Camera { pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, fov_deg: 90.0, ..Default::default() };
+        let sz = 128usize;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(sz as f32, sz as f32));
+        let doc = rustudio_core::doc::Document::new_place();
+        let irr = [Vec3::splat(0.5); 6];
+        let fl = crate::lighting::globals(&doc, &cam, rect, 0, false, &irr, &irr);
+        // Red on the left half, blue on the right.
+        let n = 256u32;
+        let rgba: Vec<u8> = (0..n * n).flat_map(|i| if i % n < n / 2 { [255, 0, 0, 255] } else { [0, 0, 255, 255] }).collect();
+        let tex = r.add_texture(&rs.device, &rs.queue, n, n, &rgba);
+        let quad = [(-0.5f32, -0.5f32), (0.5, -0.5), (0.5, 0.5), (-0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)];
+        for (name, v_scale) in [("past in u", 1.0f32), ("past in u and v", 8.0)] {
+            let mesh = r.add_mesh(
+                &rs.device,
+                &quad.map(|(x, y)| Vec3::new(x, y, 0.5)),
+                &[Vec3::Z; 6],
+                &quad.map(|(x, y)| glam::Vec2::new(5.5 + 8.0 * x, (0.5 - y) * v_scale)),
+            );
+            // (a solid host, so the low profile draws the decal with shade_decal_low)
+            let host = part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -8.0), Vec3::new(8.0, 8.0, 0.2));
+            let decal = PartDraw {
+                custom_mesh: Some(mesh),
+                texture: Some(tex),
+                tex_mode: TexMode::Decal,
+                color: [1.0; 3],
+                alpha: 1.0,
+                material: 0.0,
+                material_id: 256,
+                cast_shadow: false,
+                ..host
+            };
+            let item = Ref::new();
+            r.set_item(item, vec![host, decal]);
+            for quality in [Some(crate::quality::Profile::at(1)), None] {
+                let frame = Frame {
+                    globals: fl.globals,
+                    postfx: Default::default(),
+                    quality,
+                    cull_view_proj: cam.view_proj(rect),
+                    fov_y: cam.fov_deg.to_radians(),
+                    lights: &[],
+                    shadows: false,
+                    immediate_shadows: true,
+                    sun_cascades: crate::sun_shadow::cascades(cam.pos, cam.forward(), [1.0, 1.0], fl.sun, 0.2),
+                    lines: &[],
+                    sky: false,
+                    water: Default::default(),
+                    clouds: None,
+                    probe: None,
+                    wireframe: false,
+                    adorn: &[],
+                };
+                r.render_with_effects(&rs, [sz as u32, sz as u32], &frame, None);
+                r.finish_frame(&rs);
+                let img = r.read_frame(&rs).unwrap().2;
+                for x in [40usize, 52, 64, 76, 88] {
+                    let i = (64 * sz + x) * 4;
+                    let (red, blue) = (img[i], img[i + 2]);
+                    assert!(blue > 100 && red < blue / 4, "{name}, quality={quality:?}, x={x}: rgb={:?}", &img[i..i + 3]);
+                }
+            }
+            r.set_item(item, vec![]);
+        }
+    }
+
     #[test]
     fn depth_tested_adornments_respect_transparent_decals_and_glass() {
         use crate::adorn::{AdornDraw, AdornShading, AdornShape};

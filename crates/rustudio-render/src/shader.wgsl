@@ -1714,6 +1714,21 @@ fn fs_depth_prepass() -> @location(0) vec4<f32> {
     return vec4<f32>(0.0);
 }
 
+// A part's image (mesh texture, ColorMap, clothing, Decal or Texture) at `uv`.
+// An untiled Decal (`clamped`) holds the image's edge past 0..1 (Studio).
+// Along an axis that is past it, the edge is read without that axis's gradient
+// and half a texel in at the mip used: `tex_sampler` repeats, and would filter
+// in the opposite edge.
+fn part_texel(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, clamped: bool) -> vec4<f32> {
+    let dims = vec2<f32>(textureDimensions(tex));
+    let past = select(vec2<bool>(false), abs(uv - vec2<f32>(0.5)) > vec2<f32>(0.5), clamped);
+    let gx = select(dx, vec2<f32>(0.0), past);
+    let gy = select(dy, vec2<f32>(0.0), past);
+    let mip_px = exp2(ceil(log2(max(max(length(gx * dims), length(gy * dims)), 1.0))));
+    let edge = min(select(vec2<f32>(0.5), vec2<f32>(0.5 * mip_px), past) / dims, vec2<f32>(0.5));
+    return textureSampleGrad(tex, tex_sampler, select(uv, clamp(uv, edge, vec2<f32>(1.0) - edge), clamped), gx, gy);
+}
+
 // Scene depth coverage for decals on any host (opaque texels), and for
 // opaque parts with SurfaceAppearance AlphaMode=Transparency (Studio's
 // DefaultSurfaceAppearanceDitheredDepthFS: writes depth for covered texels
@@ -1726,12 +1741,8 @@ fn fs_decal_depth(in: PartOut) -> @location(0) vec4<f32> {
     let udx = dpdx(in_uv);
     let udy = dpdy(in_uv);
     let mode = u32(pd.extra.w + 0.5);
-    let decal_clamp = pd.decal_clamp;
-    let dims = textureDimensions(tex);
-    let edge_px = 0.5 / vec2<f32>(dims);
-    let base_uv = select(in_uv, pixelated_uv(in_uv, udx, udy, dims), pd.pixelated);
-    let suv = select(base_uv, clamp(base_uv, edge_px, vec2<f32>(1.0) - edge_px), decal_clamp);
-    let ta = textureSampleGrad(tex, tex_sampler, suv, udx, udy).a;
+    let base_uv = select(in_uv, pixelated_uv(in_uv, udx, udy, textureDimensions(tex)), pd.pixelated);
+    let ta = part_texel(base_uv, udx, udy, pd.decal_clamp).a;
     if (mode == 2u) {
         if (ta * pd.color.a < 1.0) { discard; }
     } else if (mode == 4u && pd.color.a >= 0.999) {
@@ -2066,9 +2077,7 @@ fn shade_decal_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
     if (g.perf.y > 0.5) { return see_out(vec3<f32>(0.02, 0.03, 0.02), 1.0, 1.0); }
     let pd = unpack_part(in);
     // (as part_shade: an untiled Decal clamps at the image's edges)
-    let edge_px = 0.5 / vec2<f32>(textureDimensions(tex));
-    let suv = select(pd.uv, clamp(pd.uv, edge_px, vec2<f32>(1.0) - edge_px), pd.decal_clamp);
-    let t_s = textureSample(tex, tex_sampler, suv);
+    let t_s = part_texel(pd.uv, dpdx(pd.uv), dpdy(pd.uv), pd.decal_clamp);
     let t_raw = select(1.055 * pow(max(t_s.rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055), 12.92 * t_s.rgb, t_s.rgb <= vec3<f32>(0.0031308));
     let base = t_raw * t_raw * pd.color.rgb * sq(pd.vtint.rgb);
     let alpha = pd.color.a * t_s.a;
@@ -2187,7 +2196,8 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     // sRGB here (shared with GUI pipelines), so the sample is re-encoded to
     // its byte value, then squared. The part colour is squared already.
     // An untiled Decal clamps at the image's edges (a skinned mesh's
-    // projection reaches past them: skin.rs decal_base); tiled Textures repeat.
+    // projection and a SpecialMesh's own UVs reach past them: skin.rs
+    // decal_base, scene.rs file_mesh_child); Textures repeat.
     let mode = select(0u, u32(pd.extra.w + 0.5), SPEC_TEXTURED);
     let cdims = textureDimensions(tex);
     let has_cmap = cdims.x > 1u || cdims.y > 1u;
@@ -2198,10 +2208,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     var t_raw = vec3<f32>(1.0);
     var t = vec4<f32>(1.0);
     if (mode != 0u) {
-        let decal_clamp = SPEC_TEXTURED && pd.decal_clamp;
-        let edge_px = 0.5 / vec2<f32>(cdims);
-        let suv = select(sa_uv, clamp(sa_uv, edge_px, vec2<f32>(1.0) - edge_px), decal_clamp);
-        let t_s = textureSampleGrad(tex, tex_sampler, suv, udx, udy);
+        let t_s = part_texel(sa_uv, udx, udy, SPEC_TEXTURED && pd.decal_clamp);
         t_raw = select(1.055 * pow(max(t_s.rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055), 12.92 * t_s.rgb, t_s.rgb <= vec3<f32>(0.0031308));
         t = vec4<f32>(t_raw * t_raw, t_s.a);
     }

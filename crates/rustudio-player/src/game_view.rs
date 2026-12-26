@@ -200,6 +200,26 @@ fn mesh_texture_uvt(tiling: Option<[f32; 4]>, w: f32, h: f32) -> [f32; 4] {
     }
 }
 
+/// The same for a Decal or Texture drawn through a SpecialMesh's own UVs
+/// (DecalDesc::mesh_uvs), as Studio does: past 0..1 a Decal holds the image's
+/// edge and a Texture repeats. A FileMesh's Texture ignores StudsPerTile and
+/// OffsetStuds; a Head's (`head`: the scale its mesh is drawn at) repeats
+/// scale / StudsPerTile times, shifted by OffsetStuds / StudsPerTile.
+fn mesh_uv_uvt(tiling: Option<[f32; 4]>, head: Option<Vec3>) -> [f32; 4] {
+    let Some([su, sv, ou, ov]) = tiling else {
+        return rustudio_render::render::PartDraw::NO_UVT;
+    };
+    // (one whole tile over: the shader takes an unshifted 1:1 image for a
+    // Decal and clamps it)
+    match head {
+        Some(scale) => {
+            let (su, sv) = (su.max(0.01), sv.max(0.01));
+            [scale.x / su, scale.y / sv, 1.0 + (ou / su).rem_euclid(1.0), (ov / sv).rem_euclid(1.0)]
+        }
+        None => [1.0, 1.0, 1.0, 0.0],
+    }
+}
+
 /// A SurfaceAppearance's composite, made on an asset worker
 /// (TextureCache::composite) for reduced/tight adapters without separate PBR
 /// texture bindings: its colour map `base`; NormalMap xy, RoughnessMap and
@@ -2619,7 +2639,8 @@ impl Game {
                     _ => (2, -1.0),
                 };
                 // Project onto the actual front-facing mesh triangles rather than
-                // drawing a closed slab in front of the head. Built-in wedges
+                // drawing a closed slab in front of the mesh (a decal that goes
+                // through the mesh's own UVs is drawn first, below). Built-in wedges
                 // too: Studio clips a wedge's Front / Top Texture to its slope
                 // and a Right / Left one to the triangle (Pirate Island's bow).
                 let shape = (sp.mesh_asset.is_none() && d.custom_mesh.is_none())
@@ -2648,13 +2669,29 @@ impl Game {
                     && self.doc.dom.get_by_ref(sp.r).is_some_and(|i| {
                         i.children().iter().any(|c| self.doc.class_of(*c).is_some_and(|k| k == "FaceControls"))
                     });
-                if face_head {
+                // A SpecialMesh's mesh file too, with any Face and Textures as
+                // well (scene.rs file_mesh_child). The mesh itself is drawn
+                // again, so the decal keeps its vertices, normals and culling;
+                // until it loads there is nothing to put the decal on. UVs that
+                // are all one point count too: Studio fills such a mesh with
+                // that point of the image, whatever the Face.
+                let on_mesh = dec.mesh_uvs && sp.mesh_asset.is_some();
+                if on_mesh && d.custom_mesh.is_none() {
+                    continue;
+                }
+                if face_head || on_mesh {
+                    // (SmoothPlastic's highlight, as on a plain face below: an estimate)
+                    let smooth = on_mesh && d.material == 2.0;
                     extra.push(PartDraw {
                         texture: Some(t.index),
                         tex_mode: TexMode::Decal, color: dec.color,
                         alpha: ((1.0 - dec.transparency) * ltm_keep).clamp(0.0, 1.0),
-                        material: 0.0, material_id: 256, mat_layer: -1,
-                        surfaces: 0, cast_shadow: false, surface_tint: None, tex_pixelated: false, uvt: PartDraw::NO_UVT,
+                        material: if smooth { 2.0 } else { 0.0 },
+                        material_id: if smooth { d.material_id } else { 256 },
+                        mat_layer: -1,
+                        surfaces: 0, cast_shadow: false, surface_tint: None, tex_pixelated: false,
+                        // (fit_to_part: MeshType Head, whose Textures take their tiling)
+                        uvt: mesh_uv_uvt(dec.tiling, sp.mesh_asset.as_ref().filter(|a| a.fit_to_part).map(|_| sp.decal_size / ext)),
                         emissive: [0.0; 3], reflectance: 0.0,
                         ..d
                     });
@@ -9084,6 +9121,24 @@ fn debounce_viewport_resize(
 #[cfg(test)]
 mod decal_tests {
     use super::*;
+
+    /// Through a SpecialMesh's own UVs a Decal shows its image once and a
+    /// Texture repeats it. Only on a Head do the tiling's numbers count: a
+    /// Head whose mesh is drawn at 0.8 (Size 2, 1, 1) shows a Texture with
+    /// StudsPerTile 0.8 at the size of a Decal in Studio.
+    #[test]
+    fn mesh_uv_tiling_counts_only_on_a_head() {
+        let head = |x: f32, y: f32| Some(Vec3::new(x, y, x));
+        assert_eq!(mesh_uv_uvt(None, None), PartDraw::NO_UVT);
+        assert_eq!(mesh_uv_uvt(None, head(0.8, 0.8)), PartDraw::NO_UVT);
+        // (a whole tile over, the shader repeats it; unshifted, it clamps)
+        for tiling in [[1.0, 1.0, 0.0, 0.0], [4.0, 0.5, 0.25, 2.0]] {
+            assert_eq!(mesh_uv_uvt(Some(tiling), None), [1.0, 1.0, 1.0, 0.0]);
+        }
+        assert_eq!(mesh_uv_uvt(Some([0.8, 0.8, 0.0, 0.0]), head(0.8, 0.8)), [1.0, 1.0, 1.0, 0.0]);
+        assert_eq!(mesh_uv_uvt(Some([1.0, 1.0, 0.25, 0.0]), head(0.8, 1.6)), [0.8, 1.6, 1.25, 0.0]);
+        assert_eq!(mesh_uv_uvt(Some([2.0, 2.0, 0.5, -0.5]), head(0.8, 0.8)), [0.4, 0.4, 1.25, 0.75]);
+    }
 
     /// A face's Decal / Texture quad is that face of the part's unit box,
     /// corner for corner (so drawn with the part's transform it has the
