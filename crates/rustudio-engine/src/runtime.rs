@@ -796,6 +796,10 @@ side {
     /// Unparented instances the collector (`Runtime::collect`) looks at:
     /// freed with their subtree once no Lua value of any of them is left.
     pub orphans: HashSet<Ref>,
+    /// Instances that left the DataModel, and what was taken out of them
+    /// since. The document's readers may not have caught up with those moves
+    /// yet, so moves out of these are still marked (`set_parent_opts`).
+    pub departed: rustc_hash::FxHashSet<Ref>,
     /// Instances freed so far (`collect`), for RUSTUDIO_MEMSTATS.
     pub freed: u64,
     /// Scripts parented (or enabled) where Roblox runs them, started at the next dispatch.
@@ -2655,6 +2659,7 @@ impl World {
             input: Default::default(),
             started: HashSet::new(),
             orphans: HashSet::new(),
+            departed: Default::default(),
             freed: 0,
             to_start: Vec::new(),
             queued_sources: HashMap::new(),
@@ -7226,8 +7231,20 @@ fn set_parent_opts(
                 w.record(RepOp::ParentTo(r, new_parent, inside));
             }
         }
+        // Out of a tree that left the DataModel itself: a reader that hasn't
+        // caught up looks for what left under that tree's root, and this is
+        // no longer there (a part would stay drawn).
+        let from_departed = !old_walk.in_dm
+            && !w.departed.is_empty()
+            && old_walk.as_slice().iter().any(|a| w.departed.contains(a));
+        if new_walk.in_dm {
+            w.departed.remove(&r);
+        } else if old_walk.in_dm || from_departed {
+            w.departed.insert(r);
+        }
         if !old_walk.in_dm
             && !new_walk.in_dm
+            && !from_departed
             && !old_walk.plugin
             && !new_walk.plugin
             && !matches!(class_str, "Camera" | "Plugin")
@@ -11474,6 +11491,7 @@ pub(crate) fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
         if old.is_some() {
             w.dm().dom.transfer_within(r, Ref::none());
             w.orphans.insert(r);
+            w.departed.insert(r);
             w.dm().mark_tree(r);
             w.structure_changed = true;
         }
@@ -18288,6 +18306,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 w.abs_holders.remove(x);
                 w.started.remove(x);
                 w.orphans.remove(x);
+                w.departed.remove(x);
                 w.stub_written.remove(x);
                 w.input.sound_pos.remove(x);
                 if let Some(edges) = w.prop_ref_edges.remove(x) {
@@ -21054,6 +21073,7 @@ impl Runtime {
         world.dm().dom.detach_matching_children(workspace, |r| departing.contains(&r));
         for &r in parts {
             world.orphans.insert(r);
+            world.departed.insert(r);
             world.note_rep_rank(r, workspace);
             world.record(RepOp::Parent(r));
             world.dm().mark_tree(r);
@@ -23401,6 +23421,53 @@ mod tests {
         rt.dispatch();
         let hits: (bool, bool) = rt.lua.load("return hits.stale == true, hits.fresh == true").eval().unwrap();
         assert_eq!(hits, (false, true));
+    }
+
+    /// A part taken out of a model that has just left the DataModel is marked
+    /// for the document's readers: they look under the model, no longer find
+    /// the part there, and would go on drawing it. Destroy takes a model apart
+    /// like this when something in it listens to AncestryChanged. What was
+    /// never in the DataModel stays unmarked.
+    #[test]
+    fn parts_taken_out_of_a_departed_model_are_marked() {
+        use rustudio_core::doc::{Mark, Marks, Reader};
+        for (how, listens) in [
+            ("model.Parent = nil; part.Parent = nil", false),
+            ("model.Parent = nil; part.Parent = other", false),
+            ("model.Parent = nil; arm.Parent = nil; part.Parent = nil", false),
+            ("model:Destroy()", false),
+            ("model:Destroy()", true),
+        ] {
+            let mut d = Document::new_place();
+            let ws = d.workspace().unwrap();
+            d.dom.get_by_ref_mut(ws).unwrap().properties.insert(
+                rbx_dom_weak::ustr("SignalBehavior"),
+                Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)),
+            );
+            let rt = Runtime::new().unwrap();
+            rt.enter(World::new(d, RunMode::Run));
+            rt.bind_globals().unwrap();
+            rt.lua.globals().set("listens", listens).unwrap();
+            rt.lua.load(r#"
+                model, other = Instance.new("Model"), Instance.new("Model")
+                arm = Instance.new("Part", model)
+                part = Instance.new("Part", arm)
+                loose = Instance.new("Part", other)
+                model.Parent = workspace
+                if listens then part.AncestryChanged:Connect(function() end) end
+            "#).exec().unwrap();
+            let read = || rt.world_mut().unwrap().dm().marks_for(Reader::Scene);
+            read();
+            rt.lua.load(format!("{how}; loose.Parent = nil")).exec().unwrap();
+            let Marks::Some(marks) = read() else { panic!("{how}: the reader starts over") };
+            let marked = |name: &str| {
+                let r = opt_inst(&rt.lua.globals().get::<Value>(name).unwrap()).unwrap();
+                marks.iter().any(|m| matches!(m, Mark::Tree(t) if *t == r))
+            };
+            assert!(marked("model"), "{how}, listens {listens}: model");
+            assert!(marked("part"), "{how}, listens {listens}: part");
+            assert!(!marked("loose"), "{how}, listens {listens}: loose was never in the DataModel");
+        }
     }
 
     /// `:Once` fire cutoffs are kept only for signals with a :Once
