@@ -751,9 +751,10 @@ pub fn is_creatable_class(class: &str) -> bool {
     }
 }
 
-/// Whether `class` is present in Roblox's reflection database.
+/// Whether `class` is present in Roblox's reflection database or API dump.
 pub fn is_known_class(class: &str) -> bool {
     db().classes.contains_key(class)
+        || crate::api::get().is_some_and(|a| a.classes.contains_key(class))
 }
 
 /// Reflection database sanitized for `rbx_binary` serialization.
@@ -8046,6 +8047,20 @@ mod studio_defaults_tests {
         let ws = doc.workspace().unwrap();
         let inserted = doc.try_paste(xml, ws, "Insert").expect("unknown paste must not fail decoding");
         assert!(inserted.is_empty());
+
+        // Classes newer than rbx_reflection_database but present in the API dump
+        // must still paste intact.
+        let newer_xml = br#"<roblox version="4">
+            <Item class="NavigationModifier" referent="RBX0">
+                <Properties><string name="Name">Blocker</string></Properties>
+                <Item class="Part" referent="RBX1">
+                    <Properties><string name="Name">KnownChild</string></Properties>
+                </Item>
+            </Item>
+        </roblox>"#;
+        let inserted = doc.try_paste(newer_xml, ws, "Insert").expect("API-dump class must paste");
+        assert_eq!(inserted.len(), 1);
+        assert_eq!(doc.dom.get_by_ref(inserted[0]).unwrap().class, "NavigationModifier");
     }
 
     #[test]
