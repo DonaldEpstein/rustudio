@@ -2257,18 +2257,25 @@ impl Game {
     /// buoyancy and drag; false in Running / Freefall / Jumping / GettingUp;
     /// Studio probe T17: a limb a script made collide stays so until the next
     /// state change; the HumanoidRootPart is never reset), on both copies.
+    /// The torso collides again in every state but Jumping (measured in
+    /// Studio, where Jumping turns it off for its one step; left as it is
+    /// here). The Head keeps its own, like the HumanoidRootPart.
     fn hum_state_collide(&mut self, model: Ref, state: State) {
-        let want = state == State::Swimming;
-        let limbs: Vec<Ref> = self
+        let limbs: Vec<(Ref, bool)> = self
             .doc
             .dom
             .descendants_of(model)
             .filter(|i| doc::is_a(&i.class, "BasePart"))
-            .filter(|i| !matches!(i.name.as_str(), "HumanoidRootPart" | "Head" | "Torso" | "UpperTorso" | "LowerTorso"))
-            .filter(|i| rustudio_core::body::is_body_part_name(&i.name))
-            .map(|i| i.referent())
+            .filter_map(|i| {
+                let want = match rustudio_core::body::humanoid_can_collide(&i.name)? {
+                    true if state == State::Jumping => return None,
+                    true => true,
+                    false => state == State::Swimming,
+                };
+                Some((i.referent(), want))
+            })
             .collect();
-        for r in limbs {
+        for (r, want) in limbs {
             let cur = !matches!(self.doc.prop(r, "CanCollide"), Some(Variant::Bool(false)));
             if cur != want {
                 if let Some(inst) = self.doc.dom.get_by_ref_mut(r) {
@@ -4345,6 +4352,50 @@ mod script_moves_player_character_tests {
         );
         // The server still has it solid.
         assert_eq!(game.run_luau(Side::Server, "assert(workspace.Door.CanCollide)"), None);
+    }
+
+    /// Studio: a torso a script turned CanCollide off for stays off while the
+    /// character stands, and collides again as its Humanoid changes state. The
+    /// Head stays off.
+    #[test]
+    fn a_state_change_makes_the_torso_collide_again() {
+        let (mut game, ctx) = playing();
+        tick(&mut game, &ctx, 60);
+        let check = |game: &mut Game, on: bool| {
+            for side in [Side::Server, Side::Client] {
+                assert_eq!(
+                    game.run_luau(side, &format!(r#"
+                        local ch = game:GetService("Players"):GetPlayers()[1].Character
+                        local torso = ch:FindFirstChild("UpperTorso") or ch.Torso
+                        assert(torso.CanCollide == {on}, "torso " .. tostring(torso.CanCollide))
+                        assert(not ch.Head.CanCollide, "head collides")
+                    "#)),
+                    None,
+                    "{side:?}, expected {on}"
+                );
+            }
+        };
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local ch = game:GetService("Players"):GetPlayers()[1].Character
+                for _, name in { "Torso", "UpperTorso", "LowerTorso", "Head" } do
+                    local part = ch:FindFirstChild(name)
+                    if part then part.CanCollide = false end
+                end
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 30);
+        check(&mut game, false);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local hum = game:GetService("Players").LocalPlayer.Character.Humanoid
+                hum:ChangeState(Enum.HumanoidStateType.Jumping)
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 90);
+        check(&mut game, true);
     }
 
     #[test]
