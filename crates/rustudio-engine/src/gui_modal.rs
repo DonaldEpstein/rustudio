@@ -41,7 +41,7 @@ fn rect(layout: &GuiLayoutMap, r: Ref) -> Option<([f32; 2], [f32; 2])> {
 fn clip(a: ([f32; 2], [f32; 2]), b: ([f32; 2], [f32; 2])) -> Option<([f32; 2], [f32; 2])> {
     let lo = [a.0[0].max(b.0[0]), a.0[1].max(b.0[1])];
     let hi = [a.1[0].min(b.1[0]), a.1[1].min(b.1[1])];
-    (0..2).all(|i| hi[i] > b.0[i] && lo[i] < b.1[i]).then_some((lo, hi))
+    (0..2).all(|i| hi[i] >= lo[i] && hi[i] > b.0[i] && lo[i] < b.1[i]).then_some((lo, hi))
 }
 
 /// Whether a button has no size. The walk doesn't lay out what's inside a
@@ -51,6 +51,7 @@ fn no_size(d: &Document, layout: &GuiLayoutMap, button: Ref) -> bool {
         Some(b) => b.size == [0.0, 0.0],
         None => match d.prop(button, "Size") {
             Some(Variant::UDim2(s)) => [s.x, s.y].iter().all(|u| u.scale == 0.0 && u.offset == 0),
+            None => true,
             _ => false,
         },
     }
@@ -67,7 +68,7 @@ fn shown(d: &Document, layout: &GuiLayoutMap, lc: Ref, button: Ref) -> bool {
     while p != lc {
         let Some(inst) = d.dom.get_by_ref(p) else { return false };
         if doc::is_a(&inst.class, "ScrollingFrame") {
-            return true;
+            return ancestors_visible;
         }
         if doc::is_a(&inst.class, "GuiObject") {
             ancestors_visible &= flag(d, p, "Visible", true);
