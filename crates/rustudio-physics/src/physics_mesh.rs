@@ -6,28 +6,8 @@
 //! box. The blob also says which CollisionFidelity the part has (the place
 //! file has no CollisionFidelity property for these classes).
 //!
-//! Layout, version 8 (Studio: encoder Studio, decoder
-//! Studio, Edgebreaker compressor Studio):
-//!
-//! - `"CSGPHS"`, u32 version (8), u8 geometry type at byte 10 (1 Hull,
-//!   2 Default decomposition, 3 PreciseConvexDecomposition; ≤ 7 accepted),
-//!   one more byte, then a zstd frame. `"CSGPHS" 0 0 0 0 "BLOCK"` is a Box
-//!   part: no pieces.
-//! - Decompressed: u32 hull count, vertex count, triangle count, most vertices
-//!   in one hull, most triangles in one hull, extra-block bytes, CLERS bit
-//!   count, CLERS bytes, vertex bytes; f32×6 bounds; the extra block; the
-//!   CLERS words; the vertices (f32×3, hull after hull, in the part's
-//!   InitialSize space centred on its CFrame: Size / InitialSize scales them).
-//! - CLERS: Rossignac's Edgebreaker codes per hull, C `0`, S `100`, R `101`,
-//!   L `110`, E `111`, written most significant bit first into u32 words (the
-//!   last, partial word right-aligned); the first triangle has no symbol. A
-//!   hull's symbols end when its E's close every S (depth from 1 to 0); its
-//!   vertex count is its C count + 3 (the code only splits the vertex list
-//!   into hulls here: each piece is convex, so its faces are its hull's).
-//! - Extra block (pieces Edgebreaker can't take, e.g. flat double-sided
-//!   quads): u32 n, n u32 index offsets, the indices; u32 m, m u32 float
-//!   offsets, the floats. Each range pairs an index list with
-//!   a vertex list: an explicit triangle mesh.
+//! csgphs.rs has the layouts. Corners are in the part's InitialSize space
+//! centred on its CFrame: Size / InitialSize scales them.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -43,6 +23,33 @@ pub const FIDELITY_DEFAULT: u32 = 0;
 pub const FIDELITY_HULL: u32 = 1;
 pub const FIDELITY_BOX: u32 = 2;
 pub const FIDELITY_PRECISE: u32 = 3;
+pub const FIDELITY_TUNABLE: u32 = 4;
+
+/// A MeshPart's or union's mass data at density 1 and InitialSize.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MassProps {
+    pub volume: f32,
+    /// Centre of mass.
+    pub cofm: Vec3,
+    /// The inertia about it: xx, yy, zz.
+    pub inertia_diags: Vec3,
+    /// xy, xz, yz.
+    pub inertia_off_diags: Vec3,
+}
+
+impl MassProps {
+    /// What Studio uses for hulls without a volume.
+    const FALLBACK: Self = Self { volume: 1.0, cofm: Vec3::ZERO, inertia_diags: Vec3::ONE, inertia_off_diags: Vec3::ZERO };
+
+    /// Studio ignores the four values unless all are numbers and there is a volume.
+    pub fn is_valid(&self) -> bool {
+        self.volume.is_finite()
+            && self.volume > 0.0
+            && self.cofm.is_finite()
+            && self.inertia_diags.is_finite()
+            && self.inertia_off_diags.is_finite()
+    }
+}
 
 /// One convex piece: its corners and its faces as outward planes (n·p ≤ d),
 /// in the part's InitialSize space.
@@ -257,8 +264,11 @@ impl PieceBvh {
 pub struct Pieces {
     /// Enum.CollisionFidelity the blob was made for.
     pub fidelity: u32,
+    /// The data's own mass, for a part without `Unscaled*` properties (None:
+    /// version 8, which leaves it to the part).
+    pub mass: Option<MassProps>,
     pub hulls: Vec<Hull>,
-    /// Explicit triangles (the extra block + 3-vertex/coplanar hulls).
+    /// Explicit triangles (flat extra hulls + 3-vertex/coplanar hulls).
     pub tris: Vec<[Vec3; 3]>,
     pub hull_bvh: PieceBvh,
     pub tri_bvh: PieceBvh,
@@ -334,67 +344,21 @@ impl Geometry {
     }
 }
 
-fn u32_at(b: &[u8], o: usize) -> Result<u32, String> {
-    b.get(o..o + 4)
-        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-        .ok_or_else(|| "truncated".to_string())
-}
-
-fn f32_at(b: &[u8], o: usize) -> Result<f32, String> {
-    u32_at(b, o).map(f32::from_bits)
-}
-
-/// Per-hull vertex counts from the CLERS stream.
-fn hull_sizes(words: &[u8], nbits: usize, hulls: usize) -> Result<Vec<usize>, String> {
-    let nwords = nbits.div_ceil(32);
-    let bit = |i: usize| -> Result<u8, String> {
-        let w = i / 32;
-        let word = u32_at(words, w * 4)?;
-        let k = if w + 1 < nwords || nbits % 32 == 0 { 32 } else { nbits % 32 };
-        Ok(((word >> (k - 1 - i % 32)) & 1) as u8)
-    };
-    let mut i = 0usize;
-    let mut out = Vec::with_capacity(hulls);
-    while out.len() < hulls {
-        let mut depth = 1i32;
-        let mut c = 0usize;
-        while depth > 0 {
-            if i >= nbits {
-                return Err("CLERS stream ends inside a hull".into());
-            }
-            if bit(i)? == 0 {
-                c += 1;
-                i += 1;
-                continue;
-            }
-            if i + 3 > nbits {
-                return Err("CLERS stream ends inside a symbol".into());
-            }
-            match (bit(i + 1)?, bit(i + 2)?) {
-                (0, 0) => depth += 1, // S
-                (1, 1) => depth -= 1, // E
-                _ => {}               // R, L
-            }
-            i += 3;
-        }
-        out.push(c + 3);
-    }
-    if i != nbits {
-        return Err(format!("CLERS stream has {} bits left over", nbits - i));
-    }
-    Ok(out)
-}
-
-/// The outward face planes of a convex point set (parry's hull).
-fn hull_of(points: Vec<Vec3>) -> Option<Hull> {
+/// The outward face planes of a convex point set (parry's hull), or the
+/// points back when they have none.
+fn hull_of(points: Vec<Vec3>) -> Result<Hull, Vec<Vec3>> {
+    /// Planes compared with each new one, so that a file with a huge hull
+    /// can't stall the load. Below it nothing changes.
+    const COMPARED: usize = 4096;
     if points.len() < 4 {
-        return None;
+        return Err(points);
     }
     let pts: Vec<_> = points.iter().map(|p| rapier3d::prelude::Vector::new(p.x, p.y, p.z)).collect();
-    let (verts, faces) = rapier3d::parry::transformation::convex_hull(&pts);
-    if faces.is_empty() {
-        return None;
-    }
+    let Ok(Ok((verts, faces))) =
+        rustudio_core::crash::recoverable(|| rapier3d::parry::transformation::try_convex_hull(&pts))
+    else {
+        return Err(points);
+    };
     let v: Vec<Vec3> = verts.iter().map(|p| Vec3::new(p.x, p.y, p.z)).collect();
     let centre = v.iter().copied().sum::<Vec3>() / v.len() as f32;
     let mut planes: Vec<(Vec3, f32)> = Vec::with_capacity(faces.len());
@@ -410,16 +374,20 @@ fn hull_of(points: Vec<Vec3>) -> Option<Hull> {
         }
         let d = n.dot(a);
         // Coplanar triangles give the same plane once.
-        if !planes.iter().any(|(m, e)| m.dot(n) > 1.0 - 1e-5 && (e - d).abs() < 1e-5) {
+        if !planes.iter().rev().take(COMPARED).any(|(m, e)| m.dot(n) > 1.0 - 1e-5 && (e - d).abs() < 1e-5) {
             planes.push((n, d));
         }
     }
+    if planes.is_empty() {
+        return Err(points);
+    }
     let lo = points.iter().copied().fold(Vec3::splat(f32::MAX), Vec3::min);
     let hi = points.iter().copied().fold(Vec3::splat(f32::MIN), Vec3::max);
-    let flat = planes
-        .iter()
-        .any(|(n, d)| planes.iter().any(|(m, e)| n.dot(*m) < -1.0 + 1e-5 && (d + e).abs() < 1e-4));
-    Some(Hull { points, planes, lo, hi, flat })
+    let flat = planes.len() <= COMPARED
+        && planes
+            .iter()
+            .any(|(n, d)| planes.iter().any(|(m, e)| n.dot(*m) < -1.0 + 1e-5 && (d + e).abs() < 1e-4));
+    Ok(Hull { points, planes, lo, hi, flat })
 }
 
 /// Projects a coplanar 4+ vertex hull onto its plane, orders its vertices
@@ -456,59 +424,48 @@ fn push_coplanar_fan(pts: &[Vec3], out: &mut Vec<[Vec3; 3]>) {
     }
 }
 
-/// Decodes a PhysicalConfigData blob (None: not a CSGPHS v8 blob this reads).
+/// Decodes `CSGPHS` data of any version Studio reads (csgphs.rs).
 pub fn decode(blob: &[u8]) -> Result<Geometry, String> {
-    if blob.len() < 6 || &blob[..6] != b"CSGPHS" {
-        return Err("not a CSGPHS blob".into());
-    }
-    if blob.get(10..15) == Some(b"BLOCK") {
+    let Some(data) = crate::csgphs::read(blob)? else {
         return Ok(Geometry::Block);
-    }
-    let version = u32_at(blob, 6)?;
-    if version != 8 || blob.len() < 12 {
-        return Err(format!("CSGPHS version {version} not read"));
-    }
-    let fidelity = match blob[10] {
-        1 => FIDELITY_HULL,
-        2 => FIDELITY_DEFAULT,
-        3 => FIDELITY_PRECISE,
-        t => return Err(format!("geometry type {t}")),
     };
-    let raw = zstd::stream::decode_all(&blob[12..]).map_err(|e| e.to_string())?;
-    let h: Vec<usize> = (0..9).map(|i| u32_at(&raw, i * 4).map(|v| v as usize)).collect::<Result<_, _>>()?;
-    let (nhull, nvert, ntri, extra, nbits, clers_bytes, vert_bytes) = (h[0], h[1], h[2], h[5], h[6], h[7], h[8]);
-    let extra_at = 36 + 24;
-    let clers_at = extra_at + extra;
-    let vert_at = clers_at + clers_bytes;
-    if vert_at + vert_bytes != raw.len() || vert_bytes != nvert * 12 {
-        return Err("CSGPHS sections don't add up".into());
-    }
-    let sizes = hull_sizes(&raw[clers_at..vert_at], nbits, nhull)?;
-    if sizes.iter().sum::<usize>() != nvert || sizes.iter().map(|v| 2 * v - 4).sum::<usize>() != ntri {
-        return Err("CSGPHS hull sizes don't match the header".into());
-    }
-    let vert = |i: usize| -> Result<Vec3, String> {
-        let o = vert_at + i * 12;
-        Ok(Vec3::new(f32_at(&raw, o)?, f32_at(&raw, o + 4)?, f32_at(&raw, o + 8)?))
-    };
-    let mut hulls = Vec::with_capacity(nhull);
-    let mut tris = if extra > 0 { extra_tris(&raw[extra_at..clers_at])? } else { Vec::new() };
-    let mut at = 0usize;
-    for n in sizes {
-        let pts: Vec<Vec3> = (at..at + n).map(vert).collect::<Result<_, _>>()?;
-        at += n;
-        if pts.len() == 3 {
+    // Studio takes the stored values when they are valid, else the hulls' own.
+    let mass = (data.version < 8).then(|| {
+        data.mass.filter(MassProps::is_valid).unwrap_or_else(|| {
+            let corners = |h: &crate::csgphs::RawHull| h.faces.as_flattened().iter().map(|&i| h.points[i as usize]).collect::<Vec<_>>();
+            let tris: Vec<Vec3> = data.hulls.iter().flat_map(corners).collect();
+            integrate_closed_mesh_mass_props(&tris, &[]).map_or(MassProps::FALLBACK, |(volume, cofm, inertia_diags, inertia_off_diags)| {
+                MassProps { volume, cofm, inertia_diags, inertia_off_diags }
+            })
+        })
+    });
+    let fidelity = data.fidelity;
+    let mut hulls = Vec::with_capacity(data.hulls.len());
+    let mut tris = Vec::new();
+    for crate::csgphs::RawHull { points, faces } in data.hulls {
+        let points = match hull_of(points) {
+            Ok(hull) if !hull.flat || faces.is_empty() => {
+                hulls.push(hull);
+                continue;
+            }
+            Ok(flat) => flat.points,
+            Err(points) => points,
+        };
+        if !faces.is_empty() {
+            tris.extend(faces.iter().map(|f| f.map(|i| points[i as usize])));
+        } else if points.len() == 3 {
             // Studio encodes thin single-triangle pieces (e.g. terrain sheets in
             // PreciseConvexDecomposition) as 3-vertex Edgebreaker hulls (0 C's,
             // 2 double-sided faces). Keep them in `tris` so rays, sweeps,
             // overlaps, and anchored physics colliders all see them.
-            tris.push([pts[0], pts[1], pts[2]]);
-        } else if let Some(hull) = hull_of(pts.clone()) {
-            hulls.push(hull);
-        } else if pts.len() >= 4 {
+            tris.push([points[0], points[1], points[2]]);
+        } else {
             // Coplanar 4+ vertex hull that 3D convex_hull couldn't triangulate.
-            push_coplanar_fan(&pts, &mut tris);
+            push_coplanar_fan(&points, &mut tris);
         }
+    }
+    if hulls.is_empty() && tris.is_empty() {
+        return Err("no hulls".into());
     }
     let hull_bounds: Vec<(Vec3, Vec3)> = hulls.iter().map(|h| (h.lo, h.hi)).collect();
     let tri_bounds: Vec<(Vec3, Vec3)> = tris
@@ -517,45 +474,16 @@ pub fn decode(blob: &[u8]) -> Result<Geometry, String> {
         .collect();
     let hull_bvh = PieceBvh::build(&hull_bounds);
     let tri_bvh = PieceBvh::build(&tri_bounds);
-    Ok(Geometry::Pieces(Arc::new(Pieces { fidelity, hulls, tris, hull_bvh, tri_bvh })))
-}
-
-/// The extra block's explicit triangle meshes.
-fn extra_tris(b: &[u8]) -> Result<Vec<[Vec3; 3]>, String> {
-    let mut o = 0usize;
-    let ranges = |o: &mut usize| -> Result<Vec<usize>, String> {
-        let n = u32_at(b, *o)? as usize;
-        *o += 4;
-        let offs: Vec<usize> = (0..n).map(|i| u32_at(b, *o + i * 4).map(|v| v as usize)).collect::<Result<_, _>>()?;
-        *o += n * 4;
-        Ok(offs)
-    };
-    let idx_offs = ranges(&mut o)?;
-    let idx_at = o;
-    o += idx_offs.last().copied().unwrap_or(0) * 4;
-    let flt_offs = ranges(&mut o)?;
-    let flt_at = o;
-    let mut out = Vec::new();
-    for k in 0..idx_offs.len().saturating_sub(1) {
-        let (i0, i1) = (idx_offs[k], idx_offs[k + 1]);
-        let f0 = *flt_offs.get(k).ok_or("extra block ranges differ")?;
-        let v = |i: usize| -> Result<Vec3, String> {
-            let p = flt_at + (f0 + i * 3) * 4;
-            Ok(Vec3::new(f32_at(b, p)?, f32_at(b, p + 4)?, f32_at(b, p + 8)?))
-        };
-        for t in (i0..i1).step_by(3) {
-            let ix = [t, t + 1, t + 2].map(|j| u32_at(b, idx_at + j * 4).map(|v| v as usize));
-            let [a, bb, c] = ix;
-            out.push([v(a?)?, v(bb?)?, v(c?)?]);
-        }
-    }
-    Ok(out)
+    Ok(Geometry::Pieces(Arc::new(Pieces { fidelity, mass, hulls, tris, hull_bvh, tri_bvh })))
 }
 
 #[derive(Default)]
 struct Registry {
-    /// Blob hash → its geometry and registry id (0 for Box / unreadable).
-    by_blob: HashMap<Vec<u8>, (Option<Geometry>, u32)>,
+    /// Blob hash (or CSGK key) → its geometry and registry id (0 for Box).
+    by_blob: HashMap<Vec<u8>, (Geometry, u32)>,
+    /// (Document, part) → the same for a part that has PhysicsData, which has
+    /// no hash of its own, and the `physics_data_revision` it was found at.
+    by_part: HashMap<(u64, Ref), (u64, (Geometry, u32))>,
     /// Id − 1 → pieces.
     pieces: Vec<Arc<Pieces>>,
     /// (id, Size / InitialSize bits, Size bits) → the sweep shapes.
@@ -569,28 +497,71 @@ fn registry() -> &'static Mutex<Registry> {
     C.get_or_init(Default::default)
 }
 
-/// A part's collision geometry from its PhysicalConfigData (decoded once per
-/// distinct blob) and its registry id for `pieces` / `shapes` (0: none), or
-/// None when it has no blob this reads.
-pub fn of_part_id(d: &Document, r: Ref) -> Option<(Geometry, u32)> {
-    let Some(Variant::SharedString(s)) = d.prop(r, "PhysicalConfigData") else {
-        return None;
-    };
-    let key = s.hash().as_bytes().to_vec();
-    let mut reg = registry().lock().ok()?;
-    if let Some((g, id)) = reg.by_blob.get(&key) {
-        return g.clone().map(|g| (g, *id));
-    }
-    let g = decode(s.data()).ok();
-    let id = match &g {
-        Some(Geometry::Pieces(p)) => {
-            reg.pieces.push(p.clone());
-            reg.pieces.len() as u32
+impl Registry {
+    /// The geometry of `data`, read once per `key`.
+    fn read(&mut self, key: &[u8], data: &[u8], name: &str) -> (Geometry, u32) {
+        if let Some(found) = self.by_blob.get(key) {
+            return found.clone();
         }
-        _ => 0,
+        let g = decode(data).unwrap_or_else(|e| {
+            let text = format!("Invalid mesh collision data - reverting to box collisions: {name} ({e})");
+            rustudio_core::studio_content::post(false, text);
+            Geometry::Block
+        });
+        let id = match &g {
+            Geometry::Pieces(p) => {
+                self.pieces.push(p.clone());
+                self.pieces.len() as u32
+            }
+            Geometry::Block => 0,
+        };
+        self.by_blob.insert(key.to_vec(), (g.clone(), id));
+        (g, id)
+    }
+}
+
+/// A part's collision geometry from its stored data (decoded once per
+/// distinct blob) and its registry id for `pieces` / `shapes` (0: none), or
+/// None when it has no data (or is no MeshPart or union). As in Studio the
+/// data is PhysicalConfigData, else an older file's PhysicsData, which can be
+/// a key into CSGDictionaryService; a part whose data can't be read collides
+/// as its box. Cheap enough to ask per ray or step.
+pub fn of_part_id(d: &Document, r: Ref) -> Option<(Geometry, u32)> {
+    let inst = d.dom.get_by_ref(r)?;
+    if let Some(Variant::SharedString(s)) = inst.properties.get(&rustudio_core::ukey!("PhysicalConfigData")) {
+        if !s.data().is_empty() {
+            return Some(registry().lock().ok()?.read(s.hash().as_bytes(), s.data(), &inst.name));
+        }
+    }
+    let data: &[u8] = match inst.properties.get(&rustudio_core::ukey!("PhysicsData")) {
+        Some(Variant::BinaryString(b)) => b.as_ref(),
+        _ => &[],
     };
-    reg.by_blob.insert(key, (g.clone(), id));
-    g.map(|g| (g, id))
+    if data.is_empty() {
+        // Not stored: the class default, a box. Stored empty: no data.
+        return match d.prop(r, "PhysicalConfigData")? {
+            Variant::SharedString(s) if !s.data().is_empty() => Some((Geometry::Block, 0)),
+            _ => None,
+        };
+    }
+    let mut reg = registry().lock().ok()?;
+    if let Some((revision, found)) = reg.by_part.get(&(d.id, r)) {
+        if *revision == d.physics_data_revision {
+            return Some(found.clone());
+        }
+    }
+    let found = if data.starts_with(b"CSGK") {
+        match rustudio_core::mesh::csg_dictionary_blob(d, data) {
+            Some(stored) => reg.read(data, &stored, &inst.name),
+            // A client can still get it.
+            None => (Geometry::Block, 0),
+        }
+    } else {
+        let s = rbx_dom_weak::types::SharedString::new(data.to_vec());
+        reg.read(s.hash().as_bytes(), data, &inst.name)
+    };
+    reg.by_part.insert((d.id, r), (d.physics_data_revision, found.clone()));
+    Some(found)
 }
 
 pub fn of_part(d: &Document, r: Ref) -> Option<Geometry> {
@@ -663,6 +634,7 @@ pub fn clear_all_caches() {
         reg.shapes.clear();
         reg.overlap_hulls.clear();
         reg.by_blob.clear();
+        reg.by_part.clear();
         reg.pieces.clear();
     }
 }
@@ -1064,6 +1036,8 @@ fn edgebreaker_encode(hull: &CanonicalHull) -> (Vec<Vec3>, Vec<u8>) {
             }
         }
     }
+    // Studio unpacks a triangle's corners as the new one, then the two of the
+    // edge it came over, and goes on over the edge opposite the second.
     let next = |c: usize| (c / 3) * 3 + (c + 1) % 3;
     let prev = |c: usize| (c / 3) * 3 + (c + 2) % 3;
 
@@ -1081,7 +1055,7 @@ fn edgebreaker_encode(hull: &CanonicalHull) -> (Vec<Vec3>, Vec<u8>) {
             ordered.push(hull.verts[v]);
         }
 
-        let mut stack: Vec<usize> = vec![opp[0]];
+        let mut stack: Vec<usize> = vec![opp[1]];
         while let Some(mut c) = stack.pop() {
             loop {
                 let t = c / 3;
@@ -1090,8 +1064,8 @@ fn edgebreaker_encode(hull: &CanonicalHull) -> (Vec<Vec3>, Vec<u8>) {
                 }
                 tri_vis[t] = true;
                 let v = cv[c];
-                let r = opp[prev(c)];
-                let l = opp[next(c)];
+                let r = opp[next(c)];
+                let l = opp[prev(c)];
                 if !vert_vis[v] {
                     // C = 0
                     vert_vis[v] = true;
@@ -1212,7 +1186,8 @@ pub fn encode_hulls(fidelity: u32, hulls: &[Vec<Vec3>]) -> Result<Vec<u8>, Strin
         raw.extend_from_slice(&p.z.to_bits().to_le_bytes());
     }
 
-    let compressed = zstd::stream::encode_all(&raw[..], 3)
+    // (In one go: Studio needs the size, which a streamed frame leaves out.)
+    let compressed = zstd::bulk::compress(&raw, 3)
         .map_err(|e| format!("CSGPHS zstd encode failed: {e}"))?;
     let mut blob = Vec::with_capacity(12 + compressed.len());
     blob.extend_from_slice(b"CSGPHS");
@@ -1651,23 +1626,6 @@ pub(crate) mod tests {
     fn block_blob_is_box_fidelity() {
         let g = decode(b"CSGPHS\0\0\0\0BLOCK").unwrap();
         assert_eq!(g.fidelity(), FIDELITY_BOX);
-    }
-
-    #[test]
-    fn clers_splits_hulls() {
-        // Two cubes back to back: "C C E C C C E E R R S" is 23 bits each…
-        // here two copies of the 23-bit cube stream in one 46-bit stream.
-        let one: u32 = 0x0014_5bb7;
-        let bits: Vec<u8> = (0..23).rev().map(|i| ((one >> i) & 1) as u8).collect();
-        let all: Vec<u8> = bits.iter().chain(bits.iter()).copied().collect();
-        let mut words = vec![0u32; 2];
-        for (i, b) in all.iter().enumerate() {
-            let w = i / 32;
-            let k = if w == 0 { 32 } else { 46 - 32 };
-            words[w] |= (*b as u32) << (k - 1 - i % 32);
-        }
-        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        assert_eq!(hull_sizes(&bytes, 46, 2).unwrap(), vec![8, 8]);
     }
 
     fn cube_positions(size: Vec3) -> Vec<Vec3> {
