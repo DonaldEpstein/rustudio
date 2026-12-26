@@ -394,8 +394,10 @@ impl HumDyn {
         // Dead too: Roblox queues any state for the state machine, whose
         // next step enters it, and entering Dead is where the owner resets
         // the character [verified: matches Roblox]. A game's reset button
-        // calls ChangeState(Dead).
-        let forced = forced_req.filter(|n| !states_off.contains(n)).and_then(|n| State::from_name(&n));
+        // calls ChangeState(Dead). One turned off with SetStateEnabled too:
+        // that only keeps the Humanoid from entering it by itself (measured in
+        // Studio Play 2026-12-25, every state).
+        let forced = forced_req.and_then(|n| State::from_name(&n));
         let change = match forced {
             Some(State::Dead) => Some((self.hum.state, State::Dead)),
             Some(st) => {
@@ -1528,7 +1530,7 @@ impl Game {
         // AvatarAbilities sees fresh SensedPart, HitFrame, HitNormal, SensedMaterial.
         self.update_controller_sensors(model, root, root_xf, rot, &shape, head_y, &own);
         if !eval_sm {
-            let forced = forced_req.filter(|n| !states_off.contains(n)).and_then(|n| State::from_name(&n));
+            let forced = forced_req.and_then(|n| State::from_name(&n));
             let s = self.play.as_mut().expect("playing");
             let ch = s.character.as_mut().expect("character");
             let mut hd = std::mem::take(&mut ch.dynamic);
