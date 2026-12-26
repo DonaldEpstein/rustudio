@@ -2573,7 +2573,7 @@ mod tests {
             assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
             return;
         }
-        rs::init(false);
+        rs::init(true);
         let mut bindings = crate::shortcuts::ShortcutBindings::default();
         let has_assistant = |bindings: &mut crate::shortcuts::ShortcutBindings| {
             bindings.non_global_bindings().iter().any(|(_, id)| *id == "panel_assistant")
@@ -2583,7 +2583,7 @@ mod tests {
         rs::set_bool(key, true);
         rs::flush();
         rs::set_bool(key, false);
-        rs::init(false);
+        rs::init(true);
         assert!(rs::hide_ai_features());
         assert!(!has_assistant(&mut bindings));
         let palette = crate::addons::palette::build_palette_items(&mut bindings, &[], &[]);
