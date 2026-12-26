@@ -13004,6 +13004,106 @@ mod client_start_order_tests {
         rest[..rest.rfind(']').unwrap()].to_string()
     }
 
+    /// Scripts get mouse movement over an Active SurfaceGui as not processed,
+    /// though it still takes clicks. Each case runs with the mouse free and
+    /// locked to the center of the screen. Measured in Studio 0.751 with the
+    /// mouse free.
+    #[test]
+    fn a_surface_gui_leaves_mouse_movement_to_the_game() {
+        const SETUP: &str = r#"
+            local UIS, RS = game:GetService("UserInputService"), game:GetService("RunService")
+            local player, camera = game.Players.LocalPlayer, workspace.CurrentCamera
+            RS:BindToRenderStep("Look", Enum.RenderPriority.Last.Value, function()
+                camera.CameraType = Enum.CameraType.Scriptable
+                camera.CFrame = CFrame.new(0, 60, 0)
+                UIS.MouseBehavior = _G.locked and Enum.MouseBehavior.LockCenter or Enum.MouseBehavior.Default
+            end)
+            UIS.InputChanged:Connect(function(input, processed)
+                if input.UserInputType == Enum.UserInputType.MouseMovement then _G.move = processed end
+            end)
+            _G.show = function(props)
+                if _G.shown then _G.shown:Destroy() end
+                if _G.gui then _G.gui:Destroy() end
+                local part = Instance.new("Part")
+                part.Anchored, part.Size, part.Position = true, Vector3.new(16, 12, 1), Vector3.new(0, 60, -20)
+                local gui = Instance.new(props.screen and "ScreenGui" or "SurfaceGui")
+                if not props.screen then gui.Face, gui.Adornee = Enum.NormalId.Back, part end
+                local object = Instance.new(props.class or "ImageLabel")
+                object.Active, object.Size, object.Parent = true, UDim2.fromScale(1, 1), gui
+                object.MouseEnter:Connect(function() _G.entered = true end)
+                if object:IsA("GuiButton") then object.Activated:Connect(function() _G.clicked = true end) end
+                part.Parent = workspace
+                gui.Parent = (props.screen or props.playerGui) and player.PlayerGui or part
+                _G.shown, _G.gui, _G.locked = part, gui, props.locked == true
+                _G.move, _G.entered, _G.clicked = "none", false, false
+            end
+        "#;
+        // (what is shown, whether it takes mouse movement, whether it's a button)
+        let cases = [
+            ("class = 'Frame', screen = true", true, false),
+            ("class = 'ImageLabel'", false, false),
+            ("class = 'TextButton'", false, true),
+            ("class = 'ImageLabel', playerGui = true", false, false),
+            ("class = 'TextButton', playerGui = true", false, true),
+        ];
+        // (a menu another test opens would hide these GUIs from the mouse)
+        let _channel = rustudio_engine::gui::share_channel(2);
+        let mut game = Game::new(None);
+        let view = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        game.viewport_rect = view;
+        game.show_core_gui = false;
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let frame = |game: &mut Game, events: Vec<egui::Event>| {
+            let raw = egui::RawInput { screen_rect: Some(view), focused: true, events, ..Default::default() };
+            ctx.run_ui(raw, |ui| {
+                let resp = ui.allocate_rect(view, egui::Sense::click_and_drag());
+                game.update_game_mouse(ui.ctx(), &resp, ui.input(|i| i.pointer.delta()), &[]);
+                let took = game.draw_view_gui(&ctx, &ui.painter_at(view), view, &resp, true);
+                game.finish_view_gui(&ctx, view, 1.0 / 60.0);
+                game.game_viewport(ui, view, &resp, took);
+            })
+            .textures_delta
+            .clear();
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        };
+        for _ in 0..10 {
+            frame(&mut game, vec![]);
+        }
+        assert_eq!(game.run_luau(Side::Client, SETUP), None);
+        let mut wrong = Vec::new();
+        for locked in [false, true] {
+            for (props, takes_moves, button) in cases {
+                let name = format!("{{ {props}, locked = {locked} }}");
+                assert_eq!(game.run_luau(Side::Client, &format!("_G.show({name})")), None, "{name}");
+                for i in 0..8 {
+                    let at = view.center() + egui::vec2(i as f32, 0.0);
+                    frame(&mut game, vec![egui::Event::PointerMoved(at), egui::Event::MouseMoved(egui::Vec2::X)]);
+                }
+                assert_eq!(game.game_grab.is_some(), locked, "{name}: mouse locked");
+                let moved = client_string(&mut game, "_G.out = `entered {_G.entered}, move processed {_G.move}`");
+                if moved != format!("entered true, move processed {takes_moves}") {
+                    wrong.push(format!("{name}: {moved}"));
+                }
+                for pressed in [true, false] {
+                    let press = egui::Event::PointerButton {
+                        pos: view.center() + egui::vec2(7.0, 0.0),
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    };
+                    frame(&mut game, vec![press]);
+                }
+                frame(&mut game, vec![]);
+                let clicked = client_string(&mut game, "_G.out = tostring(_G.clicked)");
+                if clicked != button.to_string() {
+                    wrong.push(format!("{name}: clicked {clicked}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// A chunk run between frames (the command bar, a harness) fires its own
     /// writes' Changed once: the next frame doesn't take them for editor
     /// edits (REE value_changed_order, style_extras "no link anywhere").

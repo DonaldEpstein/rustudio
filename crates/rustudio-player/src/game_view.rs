@@ -1196,7 +1196,7 @@ impl Game {
             }));
         let hover_pos = resp.hover_pos();
         let wheel_sunk = menu || (!studio && hover_pos.is_some_and(|p| self.gui.sinks_wheel_at(p)));
-        let move_sunk = menu || self.gui.pointer_over_sink();
+        let move_sunk = menu || self.gui.sinks_mouse_move();
         let already_captured_mouse = self.pre_captured_mouse_frame == self.frame_no;
         if let Some(s) = self.play.as_mut().filter(|_| allow_mouse) {
             if !menu && !already_captured_mouse {
@@ -1322,14 +1322,14 @@ impl Game {
                     win.pending_mouse_delta += glam::Vec2::new(d.x * scale, d.y * scale);
                     if d != Vec2::ZERO {
                         win.pending_mouse_moved = true;
-                        win.pending_mouse_move_processed |= win.gui.pointer_over_sink();
+                        win.pending_mouse_move_processed |= win.gui.sinks_mouse_move();
                     }
                     win.pre_captured_mouse_frame = frame_no;
                 } else if has_rect && pointer_delta != egui::Vec2::ZERO {
                     let latest = ctx.input(|i| i.pointer.latest_pos());
                     if let Some(p) = latest.filter(|p| rect.contains(*p) && point_uncovered(*p)) {
                         win.pending_mouse_moved = true;
-                        win.pending_mouse_move_processed |= win.gui.sinks_pointer_at(p);
+                        win.pending_mouse_move_processed |= win.gui.sinks_mouse_move_at(p);
                     }
                 }
                 if has_rect || grabbed {
@@ -1462,7 +1462,7 @@ impl Game {
                     s.mouse_delta += glam::Vec2::new(d.x * scale, d.y * scale);
                     if d != Vec2::ZERO {
                         s.mouse_moved = true;
-                        s.mouse_move_processed |= self.gui.pointer_over_sink();
+                        s.mouse_move_processed |= self.gui.sinks_mouse_move();
                     }
                 }
                 self.pre_captured_mouse_frame = frame_no;
@@ -7246,7 +7246,7 @@ impl Game {
                 let moved = resp.hovered() && pointer_delta != Vec2::ZERO;
                 let hover_pos = resp.hover_pos();
                 let wheel_sunk = !studio && hover_pos.is_some_and(|p| win.gui.sinks_wheel_at(p));
-                let move_sunk = win.gui.pointer_over_sink();
+                let move_sunk = win.gui.sinks_mouse_move();
                 let scale = rustudio_core::rustudio_settings::play_mouse_sensitivity();
                 if !already_captured_mouse {
                     win.pending_mouse_delta += glam::Vec2::new(d.x * scale, d.y * scale);

@@ -3690,6 +3690,7 @@ impl Gui {
                         drag: h.drag,
                         painted: h.painted,
                         core: root.core,
+                        surface: matches!(target, Target::Surface { .. }),
                     });
                 }
             }
@@ -4055,6 +4056,12 @@ impl Gui {
         self.last_over_sink
     }
 
+    /// Whether the GUI under the pointer also takes mouse movement. A SurfaceGui
+    /// doesn't, even when it's Active (measured in Studio 0.751).
+    pub fn sinks_mouse_move(&self) -> bool {
+        self.last_over_sink && !self.last_sink_on_surface
+    }
+
     /// The last frame's mouse wheel was consumed by a GUI object.
     pub fn wheel_sunk(&self) -> bool {
         self.last_wheel_sunk
@@ -4076,6 +4083,13 @@ impl Gui {
         let p = self.pointer_map.map_or(p, |m| m * p);
         self.hit_iter_at_rev(p)
             .any(|h| (h.sink || h.button || h.textbox) && point_in_hit(h, p))
+    }
+
+    /// `sinks_mouse_move` for screen point `p`.
+    pub fn sinks_mouse_move_at(&self, p: Pos2) -> bool {
+        let p = self.pointer_map.map_or(p, |m| m * p);
+        self.hit_iter_at_rev(p)
+            .any(|h| !h.surface && (h.sink || h.button || h.textbox) && point_in_hit(h, p))
     }
 
     /// A drag from elsewhere (Explorer instances) let go at `p` over this
@@ -4678,6 +4692,7 @@ impl Gui {
                 }
             }
         }
+        self.last_sink_on_surface = false;
         self.last_over_sink = any_sink
             || !self.touch_pressed.is_empty()
             || !self.touch_scroll.is_empty()
@@ -4979,6 +4994,8 @@ impl Gui {
                     .flatten()
             });
         self.last_over_sink = top_sink.is_some() || has_scroll || self.pointer_touch_scroll.is_some();
+        self.last_sink_on_surface = self.pointer_touch_scroll.is_none()
+            && !under.iter().any(|h| !h.surface && (h.sink || h.scrolling));
         self.last_wheel_sunk = false;
         // GUI coordinates: from the view's top-left, below the top bar inset (as InputObject.Position).
         let inset = self.input_inset.unwrap_or(mech::GUI_TOP_INSET);
@@ -10059,6 +10076,7 @@ mod image_waiter_tests {
                 drag: false,
                 painted: true,
                 core: false,
+                surface: false,
             },
             Hit {
                 r: slot,
@@ -10077,6 +10095,7 @@ mod image_waiter_tests {
                 drag: true,
                 painted: true,
                 core: false,
+                surface: false,
             },
         ];
 
@@ -10520,6 +10539,7 @@ mod image_waiter_tests {
             drag: false,
             painted: true,
             core: false,
+            surface: false,
         });
         gui.hits.push(Hit {
             r: thumb_frame,
@@ -10538,6 +10558,7 @@ mod image_waiter_tests {
             drag: false,
             painted: true,
             core: false,
+            surface: false,
         });
         let ctx = egui::Context::default();
         let res = gui.input_touches(&ctx, rect, &[(1, 0, Pos2::new(150.0, 150.0))]);
@@ -10599,7 +10620,22 @@ mod image_waiter_tests {
             drag: false,
             painted: true,
             core: false,
+            surface: false,
         }
+    }
+
+    /// A button on a SurfaceGui takes a click but not mouse movement; one on a
+    /// ScreenGui in front of it takes both.
+    #[test]
+    fn a_surface_gui_hit_takes_clicks_but_not_mouse_movement() {
+        let (min, max) = (Pos2::new(0.0, 0.0), Pos2::new(100.0, 100.0));
+        let at = Pos2::new(50.0, 50.0);
+        let mut gui = Gui::default();
+        gui.hits.push(Hit { surface: true, ..make_button_hit(Ref::new(), min, max) });
+        assert!(gui.sinks_pointer_at(at));
+        assert!(!gui.sinks_mouse_move_at(at));
+        gui.hits.push(make_button_hit(Ref::new(), min, max));
+        assert!(gui.sinks_mouse_move_at(at));
     }
 
     #[test]
@@ -11158,6 +11194,7 @@ mod image_waiter_tests {
             page_layout: None,
             painted: true,
             core: false,
+            surface: false,
         });
 
         let ctx = egui::Context::default();
@@ -11268,6 +11305,7 @@ mod image_waiter_tests {
             page_layout: None,
             painted: true,
             core: false,
+            surface: false,
         });
         gui.hits.push(Hit {
             r: child_btn,
@@ -11286,6 +11324,7 @@ mod image_waiter_tests {
             page_layout: None,
             painted: true,
             core: false,
+            surface: false,
         });
 
         let ctx = egui::Context::default();
@@ -11419,6 +11458,7 @@ mod image_waiter_tests {
             page_layout: None,
             painted: true,
             core: false,
+            surface: false,
         });
         // Non-sinking `Active = false` button sitting above ScrollingFrame (like IAS DynamicThumbstickUIModifier).
         gui.hits.push(Hit {
@@ -11438,6 +11478,7 @@ mod image_waiter_tests {
             page_layout: None,
             painted: true,
             core: false,
+            surface: false,
         });
 
         let ctx = egui::Context::default();
