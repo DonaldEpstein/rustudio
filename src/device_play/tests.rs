@@ -2,6 +2,10 @@ use super::*;
 use crate::app::{Harness, RustudioApp};
 use rbx_dom_weak::InstanceBuilder;
 
+/// Serializes tests that drive `DevicePlay`, which installs/clears the
+/// process-global `assets::DEVICE_LOCAL_FETCH` hook.
+static DEVICE_FETCH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn until(mut f: impl FnMut() -> bool) {
     let start = Instant::now();
     let limit = if std::env::var_os("RUSTUDIO_TEST_DEVICE_PLACE").is_some() {
@@ -23,6 +27,7 @@ fn phone_test_is_last_in_test_menu() {
 
 #[test]
 fn approval_and_replays_use_latest_edit() {
+    let _lock = DEVICE_FETCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let ctx = egui::Context::default();
     let editor = || RustudioApp::new_in(&ctx, None, None, None, Harness::test_empty(), false);
     let mut host = editor();
@@ -240,6 +245,7 @@ fn verifies_media_and_reuses_only_matching_content() {
 
 #[test]
 fn peer_hello_sets_identity_and_place_title_syncs() {
+    let _lock = DEVICE_FETCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let ctx = egui::Context::default();
     let editor = || RustudioApp::new_in(&ctx, None, None, None, Harness::test_empty(), false);
     let mut host = editor();
@@ -299,6 +305,7 @@ fn peer_hello_sets_identity_and_place_title_syncs() {
 
 #[test]
 fn cancel_during_sync_preserves_pairing() {
+    let _lock = DEVICE_FETCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let ctx = egui::Context::default();
     let editor = || RustudioApp::new_in(&ctx, None, None, None, Harness::test_empty(), false);
     let mut host = editor();
@@ -458,6 +465,7 @@ fn paired_tolerates_late_sync_messages_and_strips_bidi() {
 
 #[test]
 fn local_content_streams_on_demand_and_enforces_confinement() {
+    let _lock = DEVICE_FETCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use rustudio_core::assets::{self, Fetch};
 
     let root = tempfile::tempdir().unwrap();

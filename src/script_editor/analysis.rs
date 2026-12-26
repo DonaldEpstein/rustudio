@@ -2939,6 +2939,6 @@ end
         let spd_pos = src.find("speed").unwrap();
         assert!(res.hover_at(spd_pos).unwrap().title.starts_with("export local speed:"));
         let fn_pos = src.find("greet").unwrap();
-        assert_eq!(res.hover_at(fn_pos).unwrap().title, "export function greet(name)");
+        assert_eq!(res.hover_at(fn_pos).unwrap().title, "export function greet(name: string)");
     }
 }

@@ -473,9 +473,9 @@ mod tests {
             button(Tab::Explorer, false, 24.0),
             button(Tab::Properties, true, 24.0),
         ];
-        assert_eq!(positions(&open, SIDE_GAP), [(0, 0.0), (1, 36.0)]);
-        assert_eq!(positions(&closed, SIDE_GAP), [(0, 0.0), (1, 36.0)]);
-        assert_eq!(positions(&explorer_closed, SIDE_GAP), [(0, 0.0), (1, 36.0)]);
+        assert_eq!(positions(&open, SIDE_GAP), [(0, 0.0), (1, 34.0)]);
+        assert_eq!(positions(&closed, SIDE_GAP), [(0, 0.0), (1, 34.0)]);
+        assert_eq!(positions(&explorer_closed, SIDE_GAP), [(0, 0.0), (1, 34.0)]);
         let bottom = [
             button(Tab::Output, false, 70.0),
             button(Tab::AssetManager, true, 64.0),
@@ -572,7 +572,7 @@ mod tests {
                 let outer = ui.max_rect();
                 let inner = app.reserve_dock_strips(outer);
                 assert!(inner.right() < outer.right());
-                assert_eq!(inner.bottom(), outer.bottom() - 20.0);
+                assert_eq!(inner.bottom(), outer.bottom() - FOOT);
                 assert_eq!(outer.top(), inner.top());
             });
         });
