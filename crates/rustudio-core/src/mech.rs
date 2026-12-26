@@ -1,5 +1,29 @@
 //! Tuning constants and default limits used across the editor and engine.
 
+// Keep wgpu 30's initial MemoryUsage block sizes on 32-bit Android Vulkan.
+// Host-visible blocks are half this size and mapped in their entirety.
+pub const ANDROID32_VULKAN_BLOCK_BYTES: u64 = 8 * 1024 * 1024;
+
+// Native type checking uses the editor's existing idle interval as its budget.
+pub const SCRIPT_ANALYSIS_MS: u64 = 220;
+pub const SCRIPT_ANALYSIS_STACK: usize = 16 * 1024 * 1024;
+
+// Studio AvatarCompatibilityPreviewer encoded limit and native polling defaults.
+pub const AVATAR_SETUP_INLINE_BYTES: usize = 25_000_000;
+pub const AVATAR_SETUP_POLL_DELAY_S: u64 = 120;
+pub const AVATAR_SETUP_POLL_INTERVAL_S: u64 = 20;
+pub const AVATAR_SETUP_TIMEOUT_S: u64 = 600;
+
+// Rustudio estimates for the editable local avatar generator. Fractions
+// of mesh span, except for template-space coordinates and cage clearance.
+pub const UGC_CAGE_CLEARANCE: f32 = 0.015;
+pub const UGC_FACE_LANDMARKS: [f32; 5] = [0.18, 0.08, -0.20, 0.22, 0.10];
+pub const UGC_FACE_FALLOFF: f32 = 0.105;
+pub const UGC_EXPRESSION_TRAVEL: f32 = 0.075;
+
+// Studio 0.751 UGCValidation TriangleCountBounded, body parts only.
+pub const UGC_BODY_TRIANGLE_TOLERANCE_PERCENT: usize = 10;
+
 // Player ping refresh in the transport statistics path, Studio 0.750.
 pub const PLAYER_PING_INTERVAL_S: f64 = 0.5;
 

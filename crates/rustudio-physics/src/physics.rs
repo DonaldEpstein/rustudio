@@ -8896,9 +8896,24 @@ impl Physics {
             return 0.0;
         }
         let dir = delta / len;
+        let ignore_model = {
+            let mut cur = doc.dom.get_by_ref(ignore_part).map(|i| i.parent()).unwrap_or_else(Ref::none);
+            let mut found = None;
+            for _ in 0..8 {
+                let Some(inst) = doc.dom.get_by_ref(cur) else { break };
+                if inst.class == "Model" {
+                    found = Some(cur);
+                    break;
+                }
+                cur = inst.parent();
+            }
+            found
+        };
         let by_collider = &self.by_collider;
         let keep = |h: rp::ColliderHandle, _: &rp::Collider| {
-            by_collider.get(&h).is_none_or(|&r| r != ignore_part)
+            by_collider.get(&h).is_none_or(|&r| {
+                r != ignore_part && ignore_model.is_none_or(|m| !doc.is_ancestor(m, r))
+            })
         };
         let qp = self.world.query_pipeline_with_filter(
             rp::QueryFilter::default().exclude_sensors().predicate(&keep),

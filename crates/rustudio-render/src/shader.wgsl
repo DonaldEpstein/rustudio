@@ -2986,9 +2986,13 @@ fn vs_terrain_water(v: TerrainWaterIn) -> WaterOut {
 // Every water depth test compares clip W. With infinite reverse Z this
 // is NEAR / depth, including for off-axis reflection rays. Avoid two
 // inverse projections and a forward projection per ray-march step.
-fn water_scene_depth(px: vec2<f32>, max_px: vec2<i32>) -> f32 {
+fn water_scene_raw_depth(px: vec2<f32>, max_px: vec2<i32>) -> f32 {
     let c = clamp(vec2<i32>(px), vec2<i32>(0), max_px);
-    return wp.view.w / max(textureLoad(scene_depth, c, 0), 1e-7);
+    return textureLoad(scene_depth, c, 0);
+}
+
+fn water_scene_depth(px: vec2<f32>, max_px: vec2<i32>) -> f32 {
+    return wp.view.w / max(water_scene_raw_depth(px, max_px), 1e-7);
 }
 
 fn water_scene_encoded(px: vec2<f32>, max_px: vec2<i32>) -> vec3<f32> {
@@ -3048,6 +3052,7 @@ fn water_reflection(rel: vec3<f32>, ray: vec3<f32>, env: vec3<f32>, view_d: f32,
     var prev_depth = 0.0;
     for (var i = 0u; i < 8u; i++) {
         let probe = origin + direction * travel;
+        if (probe.w <= 1e-4) { return env; }
         let px_i = clamp(vec2<i32>(probe.xy * (1.0 / probe.w) * px_scale + px_bias), vec2<i32>(0), max_px);
         if (any(px_i != prev_c)) {
             prev_c = px_i;
@@ -3058,6 +3063,7 @@ fn water_reflection(rel: vec3<f32>, ray: vec3<f32>, env: vec3<f32>, view_d: f32,
         travel += step;
     }
     let probe = origin + direction * travel;
+    if (probe.w <= 1e-4) { return env; }
     // SmoothWaterFSUnified tests the clamped G-buffer coordinate after
     // the half-texel offset. A bottom-edge ray can still reflect the last
     // row of geometry even if its unbounded UV is off screen.
@@ -3086,12 +3092,6 @@ fn water_reflection(rel: vec3<f32>, ray: vec3<f32>, env: vec3<f32>, view_d: f32,
 fn fs_water(in: WaterOut) -> @location(0) vec4<f32> {
     let px = in.clip.xy;
     let max_px = vec2<i32>(wp.view.xy) - vec2<i32>(1);
-    let view_d = 1.0 / in.clip.w;
-    // Test the opaque scene snapshot before writing the water depth.
-    let scene_d0 = water_scene_depth(px, max_px);
-    if (scene_d0 < view_d - 0.05) {
-        discard;
-    }
     let uv0 = in.p2.xy;
     let uv1 = in.p3.xy;
     let uv2 = in.p4.xy;
@@ -3101,6 +3101,15 @@ fn fs_water(in: WaterOut) -> @location(0) vec4<f32> {
     let d1y = dpdy(uv1);
     let d2x = dpdx(uv2);
     let d2y = dpdy(uv2);
+    let view_d = 1.0 / in.clip.w;
+    // Test the opaque scene snapshot in exact reverse-Z before writing the
+    // water depth, matching `CompareFunction::Greater` without a stud bias
+    // that lets buried water bleed through terrain/parts at grazing angles.
+    let scene_z0 = water_scene_raw_depth(px, max_px);
+    if (scene_z0 >= in.clip.z) {
+        discard;
+    }
+    let scene_d0 = wp.view.w / max(scene_z0, 1e-7);
     let in_world = in.rel + g.cam_pos.xyz;
     let water_d = length(in.rel);
     // Native captured water uses cull-none and shades every interface.
@@ -3183,7 +3192,7 @@ fn fs_water(in: WaterOut) -> @location(0) vec4<f32> {
     let scene_d1 = min(water_scene_depth(px1, max_px), 500.0);
     let k1 = clamp(scene_d1 - view_d, 0.0, 1.0);
     // Studio's GBufferDepth holds view depth to 500 studs (× 500).
-    let depth = mix(min(scene_d0, 500.0), scene_d1, k1) - view_d;
+    let depth = max(mix(min(scene_d0, 500.0), scene_d1, k1) - view_d, 0.0);
     // How much water colour covers it: by the depth of water looked
     // through, and all of it far away (view depth × 0.004 − 1).
     let cover = clamp(clamp(depth * wp.frames.z + wp.frames.w, 0.0, 1.0)

@@ -252,6 +252,9 @@ pub(super) struct HumFrameOut {
     pub limbs_off: bool,
     /// This batch advances a local movement or jump request.
     pub active_input: bool,
+    /// Highest guest `CharacterControl.control_seq` applied before this step's
+    /// physics solve (acknowledged in `hum_post` once the solve finishes).
+    pub control_seq: u64,
     /// Intermediate swept root positions from a ClientOwned character for
     /// anti-tunneling touch queries in `hum_post`.
     pub remote_sub_positions: Vec<Vec3>,
@@ -273,6 +276,7 @@ impl Default for HumFrameOut {
             floor_notifications: Vec::new(),
             limbs_off: false,
             active_input: false,
+            control_seq: 0,
             remote_sub_positions: Vec::new(),
             remote_limb_poses: Vec::new(),
         }
@@ -298,6 +302,7 @@ impl HumFrameOut {
         }
         self.limbs_off |= earlier.limbs_off;
         self.active_input |= earlier.active_input;
+        self.control_seq = self.control_seq.max(earlier.control_seq);
     }
 }
 
@@ -562,17 +567,25 @@ impl Game {
     /// planar LinearVelocity) got every value one frame late: each speed showed on two
     /// frames and friction stopped the player at half rate (T26_presim_pmove: below 20
     /// u/s 0.55 s after release where Studio takes 0.27).
-    pub(super) fn hum_client_writes(&mut self, model: Ref) {
+    /// Returns the highest peer `CharacterControl.control_seq` active on this
+    /// frame (0 for non-peer/server-authority clients).
+    pub(super) fn hum_client_writes(&mut self, model: Ref) -> u64 {
         // (Server Authority: the server is authoritative; the client's
         // velocity writes and movers on its copy are not simulated.
         // Estimate.)
         if self.server_authority() {
-            return;
+            return 0;
         }
         let s = self.play.as_mut().expect("playing");
         if s.physics.is_humanoid_remote_owned(model) {
-            return;
+            return 0;
         }
+        let applied_seq = s
+            .client
+            .as_ref()
+            .and_then(|c| c.world.as_ref())
+            .and_then(|w| w.play_peer.as_deref())
+            .map_or(0, |p| p.latest_control_seq);
         let char_server_owned = s.character_server_owned(&self.doc);
         let model_c = s.map.s2c.get(&model).copied();
         let reqs: Vec<(Ref, Vec3)> = match s.client.as_mut().and_then(|c| c.world.as_mut()) {
@@ -723,6 +736,7 @@ impl Game {
                 }
             }
         }
+        applied_seq
     }
 
     /// RotationType CameraRelative (shift lock, first person): the root
@@ -1320,7 +1334,7 @@ impl Game {
         }
         // What the client's PreAnimation / RenderStepped wrote (again after PreSimulation:
         // `hum_client_writes`).
-        self.hum_client_writes(model);
+        out.control_seq = out.control_seq.max(self.hum_client_writes(model));
         // The client's Humanoid values (it owns the character).
         let speed = self.owned_humanoid_f32(humanoid, "WalkSpeed", mech::WALK_SPEED);
         let use_power = matches!(self.owned_humanoid_prop(humanoid, "UseJumpPower"), Some(Variant::Bool(true)));
@@ -2896,6 +2910,16 @@ impl Game {
         ch.body.pos = root_xf.pos - Vec3::Y * ch.root_lift;
         ch.yaw = rustudio_physics::humanoid::yaw_of_look(-root_xf.rot.z_axis);
         ch.velocity = s.physics.humanoid_com_velocity(model).unwrap_or(v);
+        if out.control_seq > 0 {
+            if let Some(peer) = s
+                .client
+                .as_mut()
+                .and_then(|c| c.world.as_mut())
+                .and_then(|w| w.play_peer.as_deref_mut())
+            {
+                peer.solved_control_seq = peer.solved_control_seq.max(out.control_seq);
+            }
+        }
         ch.body.grounded = ch.dynamic.had_floor;
         let state = ch.state;
         let terrain_floor = |physics: &rustudio_physics::physics::Physics, root_pos: Vec3, shape: &rustudio_physics::physics::HumShape| -> u32 {
