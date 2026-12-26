@@ -9,7 +9,7 @@ use rustudio_render::{render::{Frame, LineVertex, PartDraw, vf::Request}, scene}
 
 use crate::game::Game;
 
-fn terrain_grass_enabled(detail: u8, decoration: bool, length: f32) -> bool {
+fn terrain_grass_enabled(detail: usize, decoration: bool, length: f32) -> bool {
     detail != 2 && decoration && length.is_finite() && length > 0.0
 }
 
