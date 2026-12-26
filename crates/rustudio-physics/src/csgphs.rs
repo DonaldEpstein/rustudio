@@ -113,6 +113,9 @@ fn points(floats: &[u8]) -> Result<Vec<Vec3>, String> {
 }
 
 fn faces(indices: &[u8], points: usize) -> Result<Vec<[u32; 3]>, String> {
+    if indices.len() % 12 != 0 {
+        return Err("a triangle is not three corners".into());
+    }
     let faces: Vec<[u32; 3]> = indices.chunks_exact(12).map(|b| [0, 1, 2].map(|i| u32_at(b, i))).collect();
     if faces.iter().flatten().all(|&i| (i as usize) < points) {
         Ok(faces)
@@ -203,7 +206,7 @@ fn read_packed_set(r: &mut Rest, hulls: &mut Vec<RawHull>) -> Result<(), String>
     let (corners, indices, planes, bounds, ends) = (array(4)?, array(4)?, array(4)?, array(4)?, array(12)?);
     r.expect(4, "count size")?;
     let count = ends.len() / 12;
-    if r.u32()? as usize > count || bounds.len() / 24 != count || count > CSGPHS_MAX_VERTS {
+    if r.u32()? as usize > count || bounds.len() != count * 24 || count > CSGPHS_MAX_VERTS {
         return Err("the hull counts are wrong".into());
     }
     let lens = [corners, indices, planes].map(|a| a.len() / 4);
@@ -220,7 +223,7 @@ fn read_packed_set(r: &mut Rest, hulls: &mut Vec<RawHull>) -> Result<(), String>
         hulls.push(RawHull { points, faces });
         at = end;
     }
-    if at == lens { Ok(()) } else { Err("the hulls don't use all the data".into()) }
+    if at == lens && r.0.is_empty() { Ok(()) } else { Err("the hulls don't use all the data".into()) }
 }
 
 /// The zstd frame of version 8, up to Studio's size limit.
@@ -231,7 +234,10 @@ fn unpack(frame: &[u8]) -> Result<Vec<u8>, String> {
     if size > CSGPHS_MAX_BYTES as u64 {
         return Err(format!("too large: {size} bytes"));
     }
-    let mut raw = Vec::with_capacity(size as usize);
+    let cap = (size as usize)
+        .min(frame.len().saturating_mul(16).max(4096))
+        .min(1 << 20);
+    let mut raw = Vec::with_capacity(cap);
     let mut decoder = zstd::stream::read::Decoder::with_buffer(frame).map_err(|e| e.to_string())?;
     decoder.window_log_max(CSGPHS_MAX_BYTES.ilog2()).map_err(|e| e.to_string())?;
     decoder.take(CSGPHS_MAX_BYTES as u64 + 1).read_to_end(&mut raw).map_err(|e| e.to_string())?;

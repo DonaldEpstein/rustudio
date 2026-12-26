@@ -399,6 +399,9 @@ impl MeshProof {
         else {
             return None;
         };
+        if s.data().is_empty() {
+            return None;
+        }
         let size = part_size(d, r)?;
         let mass = studio_part_mass(d, r)?;
         let massless = matches!(

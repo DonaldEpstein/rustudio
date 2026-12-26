@@ -552,7 +552,10 @@ pub fn of_part_id(d: &Document, r: Ref) -> Option<(Geometry, u32)> {
     }
     let found = if data.starts_with(b"CSGK") {
         match rustudio_core::mesh::csg_dictionary_blob(d, data) {
-            Some(stored) => reg.read(data, &stored, &inst.name),
+            Some(stored) => {
+                let s = rbx_dom_weak::types::SharedString::new(stored);
+                reg.read(s.hash().as_bytes(), s.data(), &inst.name)
+            }
             // A client can still get it.
             None => (Geometry::Block, 0),
         }
