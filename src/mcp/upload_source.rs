@@ -291,9 +291,17 @@ mod tests {
     #[test]
     fn local_hosts_are_refused_by_name_by_address_and_after_a_redirect() {
         let public = agent(is_public, true);
-        for url in ["https://127.0.0.1:9/a.png", "https://localhost:9/a.png", "https://[::1]:9/a.png", "https://2130706433:9/a.png"] {
+        for url in ["https://127.0.0.1:9/a.png", "https://localhost:9/a.png", "https://[::1]:9/a.png"] {
             let e = download(&public, url).unwrap_err();
             assert!(e.contains("private or local address"), "{url}: {e}");
+        }
+        // Decimal IPv4 (`2130706433` == 127.0.0.1) resolves to loopback on Unix
+        // `getaddrinfo`, where `Checked` must refuse it; on Windows, Winsock
+        // refuses to resolve it at all, so `download` still fails before connect.
+        let decimal_url = "https://2130706433:9/a.png";
+        let e = download(&public, decimal_url).unwrap_err();
+        if std::net::ToSocketAddrs::to_socket_addrs(&("2130706433", 9)).is_ok() {
+            assert!(e.contains("private or local address"), "{decimal_url}: {e}");
         }
         assert!(download(&public, "http://example.com/a.png").is_err(), "https only");
 
