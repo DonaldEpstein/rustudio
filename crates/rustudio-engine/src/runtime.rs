@@ -7238,7 +7238,11 @@ fn set_parent_opts(
             && !w.departed.is_empty()
             && old_walk.as_slice().iter().any(|a| w.departed.contains(a));
         if new_walk.in_dm {
-            w.departed.remove(&r);
+            if !w.departed.is_empty() {
+                for &d in desc_slice {
+                    w.departed.remove(&d);
+                }
+            }
         } else if old_walk.in_dm || from_departed {
             w.departed.insert(r);
         }
