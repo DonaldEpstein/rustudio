@@ -7967,7 +7967,7 @@ mod studio_defaults_tests {
     }
 
     #[test]
-    fn unknown_classes_are_preserved_in_decode_but_rejected_at_paste() {
+    fn unknown_classes_round_trip_but_are_rejected_at_paste() {
         let xml = br#"<roblox version="4">
             <Item class="newclasslel" referent="RBX0">
                 <Properties><string name="Name">UnknownParent</string></Properties>
@@ -7980,6 +7980,13 @@ mod studio_defaults_tests {
         let decoded = Document::decode(xml).expect("forward-compatible XML must open safely");
         assert!(decoded.descendants().any(|inst| inst.class == "newclasslel"));
         assert!(decoded.descendants().any(|inst| inst.class == "Part"));
+
+        let roots: Vec<Ref> = decoded.root().children().to_vec();
+        let mut saved = Vec::new();
+        xml_to_writer(&decoded, &roots, &mut saved).expect("unknown classes must save safely");
+        let reopened = Document::decode(&saved).expect("saved forward-compatible XML must reopen safely");
+        assert!(reopened.descendants().any(|inst| inst.class == "newclasslel"));
+        assert!(reopened.descendants().any(|inst| inst.class == "Part"));
 
         let mut doc = Document::new_place();
         let ws = doc.workspace().unwrap();
