@@ -6942,6 +6942,51 @@ mod parallel_solo_parity_tests {
         );
     }
 
+    /// A state turned off with SetStateEnabled (here Jumping) isn't entered by
+    /// the Humanoid itself, only by ChangeState, for a character its client
+    /// simulates and for one the server does.
+    #[test]
+    fn parallel_solo_change_state_enters_a_disabled_state() {
+        for side in [Side::Client, Side::Server] {
+            let mut pair = LocalSoloPair::new(|_| {});
+            pair.wait_character();
+            let kb = PlayKeyboard::unfocused();
+            if side == Side::Server {
+                let own = "game.Players:GetPlayers()[1].Character.HumanoidRootPart:SetNetworkOwner(nil)";
+                assert_eq!(pair.host.run_luau(Side::Server, own), None);
+            }
+            let mut run = |code: &str, steps: usize| {
+                let game = if side == Side::Server { &mut pair.host } else { &mut pair.guest_game };
+                let code = format!(
+                    "local h = game:GetService('Players'):GetPlayers()[1].Character.Humanoid
+                    local y = h.RootPart.Position.Y
+                    {code}"
+                );
+                assert_eq!(game.run_luau(side, &code), None, "{side:?}");
+                for _ in 0..steps {
+                    pair.step(&kb);
+                }
+            };
+            run("", 30);
+            run(r#"
+                _G.y, _G.top, _G.states = y, y, {}
+                h.StateChanged:Connect(function(_, new) table.insert(_G.states, new.Name) end)
+                game:GetService("RunService").Heartbeat:Connect(function() _G.top = math.max(_G.top, h.RootPart.Position.Y) end)
+                h:SetStateEnabled(Enum.HumanoidStateType.Jumping, false)
+                h.Jump = true
+            "#, 30);
+            run(r#"
+                assert(_G.top - _G.y < 0.5, "Jump rose " .. _G.top - _G.y)
+                h:ChangeState(Enum.HumanoidStateType.Jumping)
+            "#, 60);
+            run(r#"
+                local states = table.concat(_G.states, " ")
+                assert(states:find("Jumping Freefall"), "states: " .. states)
+                assert(_G.top - _G.y > 4.5, "ChangeState rose " .. _G.top - _G.y)
+            "#, 0);
+        }
+    }
+
     /// Regression test: repeated guest read-modify-write property assignments
     /// (`hrp.AssemblyLinearVelocity = Vector3.new(0, hrp.AssemblyLinearVelocity.Y, -100)`)
     /// executed faster than host updates arrive must assign modified axes idempotently

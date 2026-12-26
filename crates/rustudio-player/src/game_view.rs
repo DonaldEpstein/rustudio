@@ -9,6 +9,10 @@ use rustudio_render::{render::{Frame, LineVertex, PartDraw, vf::Request}, scene}
 
 use crate::game::Game;
 
+fn terrain_grass_enabled(detail: usize, decoration: bool, length: f32) -> bool {
+    detail != 2 && decoration && length.is_finite() && length > 0.0
+}
+
 // Glass has a dedicated render kind, but GlassTransparentFS still needs
 // its built-in colour alpha, normal and roughness maps. ForceField shares
 // kind 3 until instance upload and must keep its separate pulse texture.
@@ -197,6 +201,26 @@ fn mesh_texture_uvt(tiling: Option<[f32; 4]>, w: f32, h: f32) -> [f32; 4] {
             [w / su, h / sv, ((ou - w * 0.5) / su).rem_euclid(1.0), ((ov - h * 0.5) / sv).rem_euclid(1.0)]
         }
         None => rustudio_render::render::PartDraw::NO_UVT,
+    }
+}
+
+/// The same for a Decal or Texture drawn through a SpecialMesh's own UVs
+/// (DecalDesc::mesh_uvs), as Studio does: past 0..1 a Decal holds the image's
+/// edge and a Texture repeats. A FileMesh's Texture ignores StudsPerTile and
+/// OffsetStuds; a Head's (`head`: the scale its mesh is drawn at) repeats
+/// scale / StudsPerTile times, shifted by OffsetStuds / StudsPerTile.
+fn mesh_uv_uvt(tiling: Option<[f32; 4]>, head: Option<Vec3>) -> [f32; 4] {
+    let Some([su, sv, ou, ov]) = tiling else {
+        return rustudio_render::render::PartDraw::NO_UVT;
+    };
+    // (one whole tile over: the shader takes an unshifted 1:1 image for a
+    // Decal and clamps it)
+    match head {
+        Some(scale) => {
+            let (su, sv) = (su.max(0.01), sv.max(0.01));
+            [scale.x / su, scale.y / sv, 1.0 + (ou / su).rem_euclid(1.0), (ov / sv).rem_euclid(1.0)]
+        }
+        None => [1.0, 1.0, 1.0, 0.0],
     }
 }
 
@@ -1172,7 +1196,7 @@ impl Game {
             }));
         let hover_pos = resp.hover_pos();
         let wheel_sunk = menu || (!studio && hover_pos.is_some_and(|p| self.gui.sinks_wheel_at(p)));
-        let move_sunk = menu || self.gui.pointer_over_sink();
+        let move_sunk = menu || self.gui.sinks_mouse_move();
         let already_captured_mouse = self.pre_captured_mouse_frame == self.frame_no;
         if let Some(s) = self.play.as_mut().filter(|_| allow_mouse) {
             if !menu && !already_captured_mouse {
@@ -1298,14 +1322,14 @@ impl Game {
                     win.pending_mouse_delta += glam::Vec2::new(d.x * scale, d.y * scale);
                     if d != Vec2::ZERO {
                         win.pending_mouse_moved = true;
-                        win.pending_mouse_move_processed |= win.gui.pointer_over_sink();
+                        win.pending_mouse_move_processed |= win.gui.sinks_mouse_move();
                     }
                     win.pre_captured_mouse_frame = frame_no;
                 } else if has_rect && pointer_delta != egui::Vec2::ZERO {
                     let latest = ctx.input(|i| i.pointer.latest_pos());
                     if let Some(p) = latest.filter(|p| rect.contains(*p) && point_uncovered(*p)) {
                         win.pending_mouse_moved = true;
-                        win.pending_mouse_move_processed |= win.gui.sinks_pointer_at(p);
+                        win.pending_mouse_move_processed |= win.gui.sinks_mouse_move_at(p);
                     }
                 }
                 if has_rect || grabbed {
@@ -1438,7 +1462,7 @@ impl Game {
                     s.mouse_delta += glam::Vec2::new(d.x * scale, d.y * scale);
                     if d != Vec2::ZERO {
                         s.mouse_moved = true;
-                        s.mouse_move_processed |= self.gui.pointer_over_sink();
+                        s.mouse_move_processed |= self.gui.sinks_mouse_move();
                     }
                 }
                 self.pre_captured_mouse_frame = frame_no;
@@ -2619,7 +2643,8 @@ impl Game {
                     _ => (2, -1.0),
                 };
                 // Project onto the actual front-facing mesh triangles rather than
-                // drawing a closed slab in front of the head. Built-in wedges
+                // drawing a closed slab in front of the mesh (a decal that goes
+                // through the mesh's own UVs is drawn first, below). Built-in wedges
                 // too: Studio clips a wedge's Front / Top Texture to its slope
                 // and a Right / Left one to the triangle (Pirate Island's bow).
                 let shape = (sp.mesh_asset.is_none() && d.custom_mesh.is_none())
@@ -2648,13 +2673,29 @@ impl Game {
                     && self.doc.dom.get_by_ref(sp.r).is_some_and(|i| {
                         i.children().iter().any(|c| self.doc.class_of(*c).is_some_and(|k| k == "FaceControls"))
                     });
-                if face_head {
+                // A SpecialMesh's mesh file too, with any Face and Textures as
+                // well (scene.rs file_mesh_child). The mesh itself is drawn
+                // again, so the decal keeps its vertices, normals and culling;
+                // until it loads there is nothing to put the decal on. UVs that
+                // are all one point count too: Studio fills such a mesh with
+                // that point of the image, whatever the Face.
+                let on_mesh = dec.mesh_uvs && sp.mesh_asset.is_some();
+                if on_mesh && d.custom_mesh.is_none() {
+                    continue;
+                }
+                if face_head || on_mesh {
+                    // (SmoothPlastic's highlight, as on a plain face below: an estimate)
+                    let smooth = on_mesh && d.material == 2.0;
                     extra.push(PartDraw {
                         texture: Some(t.index),
                         tex_mode: TexMode::Decal, color: dec.color,
                         alpha: ((1.0 - dec.transparency) * ltm_keep).clamp(0.0, 1.0),
-                        material: 0.0, material_id: 256, mat_layer: -1,
-                        surfaces: 0, cast_shadow: false, surface_tint: None, tex_pixelated: false, uvt: PartDraw::NO_UVT,
+                        material: if smooth { 2.0 } else { 0.0 },
+                        material_id: if smooth { d.material_id } else { 256 },
+                        mat_layer: -1,
+                        surfaces: 0, cast_shadow: false, surface_tint: None, tex_pixelated: false,
+                        // (fit_to_part: MeshType Head, whose Textures take their tiling)
+                        uvt: mesh_uv_uvt(dec.tiling, sp.mesh_asset.as_ref().filter(|a| a.fit_to_part).map(|_| sp.decal_size / ext)),
                         emissive: [0.0; 3], reflectance: 0.0,
                         ..d
                     });
@@ -3833,7 +3874,7 @@ impl Game {
             |profile| profile.grass(),
         );
         let radius_scale = if detail == 1 { 0.5 } else { 1.0 };
-        let on = detail != 2 && matches!(self.doc.prop(terrain, "Decoration"), Some(Variant::Bool(true)));
+        let decoration = matches!(self.doc.prop(terrain, "Decoration"), Some(Variant::Bool(true)));
         let length = match self.doc.prop(terrain, "GrassLength") {
             Some(Variant::Float32(f)) => f,
             _ => mech::GRASS_LENGTH_DEFAULT,
@@ -3841,6 +3882,7 @@ impl Game {
         // Explicit generation-job diagnostics, matching the native injected
         // job boundary. These do not imply a public Terrain property route.
         let length = env_grass_job_length().unwrap_or(length);
+        let on = terrain_grass_enabled(detail, decoration, length);
         let density = env_grass_job_density();
         let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref())
         else {
@@ -4264,14 +4306,14 @@ impl Game {
             let _l = rustudio_core::bench::scope("lighting");
             self.frame_lighting_opts(rrect, !bg_server, quality)
         };
-        // Studio's scene environment probe (env_probe.rs): the PBR
-        // technologies' 128 px indoor reflection cube. Skipped on wasm32/iOS
+        // Studio's scene environment probe (env_probe.rs): the 128 px indoor
+        // reflection cube. Nothing reads it at EnvironmentSpecularScale 0. Skipped on wasm32/iOS
         // where 6-face probe rendering + CPU raycasts stall frame times.
         let probe = (!bg_server
             && !self.show_wireframe
             && !cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
             && quality.is_none_or(|p| p.detail() >= 2.0)
-            && globals.env_spec[2] > 0.5
+            && globals.sky_grad[1][3] > 0.0
             && !env_no_env_probe())
         .then(|| {
             let _p = rustudio_core::bench::scope("env_probe");
@@ -6085,6 +6127,8 @@ impl Game {
         if let Some(profile) = quality {
             fl.globals.perf[0] = profile.detail();
             fl.globals.perf[3] = 1.0;
+            let reach = profile.reflection_reach(rustudio_render::lighting::prioritize_lighting_quality(&self.doc));
+            fl.globals.env_spec[0] = 1.0 / reach.max(1e-3);
             fl.postfx.post_fx_tier = profile.post_fx_tier();
             if !profile.depth_of_field() {
                 fl.globals.dof = [0.0; 4];
@@ -7204,7 +7248,7 @@ impl Game {
                 let moved = resp.hovered() && pointer_delta != Vec2::ZERO;
                 let hover_pos = resp.hover_pos();
                 let wheel_sunk = !studio && hover_pos.is_some_and(|p| win.gui.sinks_wheel_at(p));
-                let move_sunk = win.gui.pointer_over_sink();
+                let move_sunk = win.gui.sinks_mouse_move();
                 let scale = rustudio_core::rustudio_settings::play_mouse_sensitivity();
                 if !already_captured_mouse {
                     win.pending_mouse_delta += glam::Vec2::new(d.x * scale, d.y * scale);
@@ -8608,6 +8652,16 @@ fn glass_binds_coverage_maps_in_both_material_tables() {
 }
 
 #[cfg(test)]
+#[test]
+fn terrain_grass_requires_decoration_and_positive_length() {
+    assert!(terrain_grass_enabled(0, true, 0.7));
+    assert!(!terrain_grass_enabled(0, false, 0.7));
+    assert!(!terrain_grass_enabled(0, true, 0.0));
+    assert!(!terrain_grass_enabled(0, true, -0.1));
+    assert!(!terrain_grass_enabled(2, true, 0.7));
+}
+
+#[cfg(test)]
 mod sky_turn_tests {
     use super::*;
     use std::time::Duration;
@@ -9084,6 +9138,24 @@ fn debounce_viewport_resize(
 #[cfg(test)]
 mod decal_tests {
     use super::*;
+
+    /// Through a SpecialMesh's own UVs a Decal shows its image once and a
+    /// Texture repeats it. Only on a Head do the tiling's numbers count: a
+    /// Head whose mesh is drawn at 0.8 (Size 2, 1, 1) shows a Texture with
+    /// StudsPerTile 0.8 at the size of a Decal in Studio.
+    #[test]
+    fn mesh_uv_tiling_counts_only_on_a_head() {
+        let head = |x: f32, y: f32| Some(Vec3::new(x, y, x));
+        assert_eq!(mesh_uv_uvt(None, None), PartDraw::NO_UVT);
+        assert_eq!(mesh_uv_uvt(None, head(0.8, 0.8)), PartDraw::NO_UVT);
+        // (a whole tile over, the shader repeats it; unshifted, it clamps)
+        for tiling in [[1.0, 1.0, 0.0, 0.0], [4.0, 0.5, 0.25, 2.0]] {
+            assert_eq!(mesh_uv_uvt(Some(tiling), None), [1.0, 1.0, 1.0, 0.0]);
+        }
+        assert_eq!(mesh_uv_uvt(Some([0.8, 0.8, 0.0, 0.0]), head(0.8, 0.8)), [1.0, 1.0, 1.0, 0.0]);
+        assert_eq!(mesh_uv_uvt(Some([1.0, 1.0, 0.25, 0.0]), head(0.8, 1.6)), [0.8, 1.6, 1.25, 0.0]);
+        assert_eq!(mesh_uv_uvt(Some([2.0, 2.0, 0.5, -0.5]), head(0.8, 0.8)), [0.4, 0.4, 1.25, 0.75]);
+    }
 
     /// A face's Decal / Texture quad is that face of the part's unit box,
     /// corner for corner (so drawn with the part's transform it has the
