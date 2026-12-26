@@ -59,13 +59,13 @@ impl ThermalStatus {
     /// Converts a raw Apple `ProcessInfo.ThermalState` integer (`0..=3`):
     /// - `0` (`nominal`) -> `None`
     /// - `1` (`fair`) -> `Light` (mild warmth: step off L15 uber-shader, keep full DPR/FPS)
-    /// - `2` (`serious`) -> `Severe` (Apple recommends lowering resolution/effects & capping FPS)
+    /// - `2` (`serious`) -> `Moderate` (reduce quality/DPR, but do not cap FPS at 30)
     /// - `3` (`critical`) -> `Critical` (extreme throttling / imminent thermal limit)
     pub const fn from_ios(raw: i32) -> Option<Self> {
         match raw {
             0 => Some(Self::None),
             1 => Some(Self::Light),
-            2 => Some(Self::Severe),
+            2 => Some(Self::Moderate),
             3 => Some(Self::Critical),
             _ => None,
         }
@@ -509,6 +509,9 @@ pub fn render_dpr_cap() -> Option<f32> {
 /// Optional FPS ceiling requested by the current thermal state.
 #[inline]
 pub fn fps_cap() -> Option<f32> {
+    if !crate::rustudio_settings::thermal_fps_limiting_enabled() {
+        return None;
+    }
     let status = ThermalStatus::from_u8(STATUS.load(Ordering::Acquire));
     pressure().fps_cap_for(status)
 }
@@ -781,7 +784,7 @@ mod tests {
     fn ios_thermal_state_and_low_power_mode_mapping() {
         assert_eq!(ThermalStatus::from_ios(0), Some(ThermalStatus::None));
         assert_eq!(ThermalStatus::from_ios(1), Some(ThermalStatus::Light));
-        assert_eq!(ThermalStatus::from_ios(2), Some(ThermalStatus::Severe));
+        assert_eq!(ThermalStatus::from_ios(2), Some(ThermalStatus::Moderate));
         assert_eq!(ThermalStatus::from_ios(3), Some(ThermalStatus::Critical));
         assert_eq!(ThermalStatus::from_ios(-1), None);
         assert_eq!(ThermalStatus::from_ios(99), None);

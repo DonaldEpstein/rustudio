@@ -321,6 +321,7 @@ pub const OPTS: &[Opt] = &[
     Opt { key: "grass", cat: "Performance", label: "Grass detail", desc: "Preview only. To change grass for players, set Decoration on Workspace.Terrain and publish.", env: "RUSTUDIO_PERF_GRASS", kind: OptKind::Choice(&[("full", "Full"), ("reduced", "Reduced"), ("off", "Off")]) },
     Opt { key: "bloom", cat: "Performance", label: "Glow effects", desc: "Controls the bloom glow around bright surfaces.", env: "RUSTUDIO_PERF_BLOOM", kind: OptKind::Choice(&[("on", "On"), ("off", "Off")]) },
     Opt { key: "fps", cat: "Performance", label: "Editor frame limit", desc: "Limits scheduled editor and playtest redraws. Display refresh matches your monitor; Unlimited runs uncapped with Low latency presentation. Input and window changes can redraw immediately.", env: "RUSTUDIO_PERF_FPS", kind: OptKind::Choice(FPS_PRESETS) },
+    Opt { key: "thermal_fps", cat: "Performance", label: "Thermal FPS limiting", desc: "Lets sustained critical thermal pressure automatically lower the redraw limit to 30 FPS. Off keeps the selected Editor frame limit.", env: "RUSTUDIO_PERF_THERMAL_FPS", kind: OptKind::Choice(&[("on", "On"), ("off", "Off")]) },
     Opt { key: "present", cat: "Performance", label: "Presentation", desc: "Low latency shows each finished frame at the next screen refresh without waiting for one, like Studio, and paces redraws to the frame limit (the screen's refresh rate on Display refresh, or uncapped on Unlimited). Wait for vsync blocks each frame on the refresh. Applies after a restart.", env: "RUSTUDIO_PERF_PRESENT", kind: OptKind::Choice(&[("mailbox", "Low latency"), ("fifo", "Wait for vsync")]) },
     Opt { key: "idle", cat: "Performance", label: "Idle grass animation", desc: "Pauses grass animation redraws while the editor is idle.", env: "RUSTUDIO_PERF_IDLE", kind: OptKind::Choice(&[("animate", "Animate"), ("pause", "Pause when idle")]) },
     Opt { key: "background", cat: "Performance", label: "Hidden window", desc: "Keeps a running playtest and Team Create going while the window is on another workspace or minimized, without drawing (as Studio does behind other windows). Pause freezes them until the window shows again.", env: "RUSTUDIO_PERF_BACKGROUND", kind: OptKind::Choice(&[("run", "Keep running"), ("pause", "Pause")]) },
@@ -2204,6 +2205,22 @@ pub fn fps_limit() -> Option<f32> {
     match fps_limit_mode() {
         FpsLimit::Cap(f) => Some(f),
         FpsLimit::Display | FpsLimit::Unlimited => None,
+    }
+}
+
+/// Whether automatic thermal pressure may cap editor and playtest redraws.
+/// Defaults to enabled; disabling it preserves the selected FPS limit.
+pub fn thermal_fps_limiting_enabled() -> bool {
+    if let Some(env_value) = env("RUSTUDIO_PERF_THERMAL_FPS").as_deref() {
+        return resolve_bool_on_default(Some(env_value), None);
+    }
+    match saved("thermal_fps").as_ref() {
+        Some(Value::String(value)) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off"
+        ),
+        Some(Value::Bool(value)) => *value,
+        _ => true,
     }
 }
 
