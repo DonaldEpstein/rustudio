@@ -2863,6 +2863,10 @@ impl Gui {
             let is_flat_world_surface = perspective && world && !curved_surface;
             let interactive_root = match target {
                 Target::Screen(_) => true,
+                // While playing, a BillboardGui in the Workspace gets no mouse
+                // input, even when it's Active. The same one under PlayerGui
+                // does (measured in Studio 0.751).
+                Target::Billboard(..) if inp.playing && inp.roots == Roots::View && self.world_roots_set.contains(&g) => false,
                 Target::Billboard(..) => {
                     (!inp.playing && !matches!(inp.roots, Roots::CoreGui))
                         || boolp(d, g, "Active", false)

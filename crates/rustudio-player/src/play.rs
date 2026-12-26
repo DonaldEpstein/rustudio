@@ -12593,6 +12593,106 @@ mod client_start_order_tests {
         frame(&mut game, vec![button(false)]);
     }
 
+    /// A BillboardGui in the Workspace gets no mouse input, so scripts still get
+    /// moves and clicks over it as not processed. Each row was measured in
+    /// Studio 0.751.
+    #[test]
+    fn a_billboard_in_the_workspace_leaves_the_mouse_to_the_game() {
+        const SETUP: &str = r#"
+            local UIS, RS = game:GetService("UserInputService"), game:GetService("RunService")
+            local player, camera = game.Players.LocalPlayer, workspace.CurrentCamera
+            local ahead = CFrame.new(0, 60, 0)
+            RS:BindToRenderStep("Look", Enum.RenderPriority.Last.Value, function()
+                camera.CameraType = Enum.CameraType.Scriptable
+                camera.CFrame = ahead
+            end)
+            _G.move, _G.click, _G.entered = "none", "none", false
+            UIS.InputChanged:Connect(function(input, processed)
+                if input.UserInputType == Enum.UserInputType.MouseMovement then _G.move = processed end
+            end)
+            UIS.InputBegan:Connect(function(input, processed)
+                if input.UserInputType == Enum.UserInputType.MouseButton1 then _G.click = processed end
+            end)
+            _G.show = function(props)
+                if _G.shown then _G.shown:Destroy() end
+                _G.move, _G.click, _G.entered = "none", "none", false
+                local model = Instance.new("Model")
+                local function part(size, z)
+                    local p = Instance.new("Part")
+                    p.Anchored, p.Size, p.Position, p.Parent = true, size, Vector3.new(0, 60, z), model
+                    return p
+                end
+                local holder = part(Vector3.one, -20)
+                if props.wall then part(Vector3.new(6, 6, 1), -16) end
+                local gui = Instance.new("BillboardGui")
+                gui.Active, gui.AlwaysOnTop, gui.Size = true, props.top == true, UDim2.fromScale(5, 5)
+                local object = Instance.new(props.class or "ImageLabel")
+                object.Active, object.Size, object.Parent = true, UDim2.fromScale(1, 1), gui
+                object.MouseEnter:Connect(function() _G.entered = true end)
+                model.Parent = workspace
+                gui.Adornee, gui.Parent = holder, props.playerGui and player.PlayerGui or holder
+                holder.Destroying:Connect(function() gui:Destroy() end)
+                _G.shown = model
+            end
+        "#;
+        let cases = [
+            ("an Active ImageLabel", "{}", false),
+            ("behind a wall", "{ wall = true }", false),
+            ("AlwaysOnTop", "{ top = true }", false),
+            ("a TextButton", "{ class = 'TextButton' }", false),
+            ("under PlayerGui", "{ playerGui = true }", true),
+        ];
+        // A menu opened by another test would hide these GUIs from the mouse.
+        let _channel = rustudio_engine::gui::share_channel(2);
+        let mut game = Game::new(None);
+        let view = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        game.viewport_rect = view;
+        game.show_core_gui = false;
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let frame = |game: &mut Game, events: Vec<egui::Event>| {
+            let raw = egui::RawInput { screen_rect: Some(view), focused: true, events, ..Default::default() };
+            ctx.run_ui(raw, |ui| {
+                let resp = ui.allocate_rect(view, egui::Sense::click_and_drag());
+                game.update_game_mouse(ui.ctx(), &resp, ui.input(|i| i.pointer.delta()), &[]);
+                let took = game.draw_view_gui(&ctx, &ui.painter_at(view), view, &resp, true);
+                game.finish_view_gui(&ctx, view, 1.0 / 60.0);
+                game.game_viewport(ui, view, &resp, took);
+            })
+            .textures_delta
+            .clear();
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        };
+        for _ in 0..10 {
+            frame(&mut game, vec![]);
+        }
+        assert_eq!(game.run_luau(Side::Client, SETUP), None);
+        let mut wrong = Vec::new();
+        for (name, props, takes) in cases {
+            assert_eq!(game.run_luau(Side::Client, &format!("_G.show({props})")), None, "{name}");
+            for i in 0..8 {
+                let at = view.center() + egui::vec2(i as f32, 0.0);
+                frame(&mut game, vec![egui::Event::PointerMoved(at)]);
+            }
+            for pressed in [true, false] {
+                let press = egui::Event::PointerButton {
+                    pos: view.center() + egui::vec2(7.0, 0.0),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                frame(&mut game, vec![press]);
+            }
+            frame(&mut game, vec![]);
+            let seen = client_string(&mut game, "_G.out = `entered {_G.entered}, move {_G.move}, click {_G.click}`");
+            let entered = seen.starts_with("entered true");
+            if entered != takes || (!takes && seen != "entered false, move false, click false") {
+                wrong.push(format!("{name}: {seen}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// A Play started with a device already chosen: the first client script
     /// sees its flags (the PlayerModule reads PreferredInput once as it starts).
     #[test]
