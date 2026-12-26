@@ -1265,7 +1265,7 @@ pub fn left_workspace(lua: &Lua, old: Ref, new_parent: Ref, moved: &[Ref]) -> ml
             let limbs: Vec<(Ref, bool)> = moved
                 .iter()
                 .filter_map(|&h| d.dom.get_by_ref(h).filter(|i| i.class == "Humanoid"))
-                .filter_map(|h| d.dom.get_by_ref(h.parent()))
+                .filter_map(|h| d.dom.get_by_ref(h.parent()).filter(|m| m.class != "Workspace"))
                 .flat_map(|model| model.children())
                 .filter_map(|&c| {
                     let part = d.dom.get_by_ref(c).filter(|i| rustudio_core::doc::is_a(&i.class, "BasePart"))?;

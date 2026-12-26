@@ -2264,7 +2264,10 @@ impl Game {
         let limbs: Vec<(Ref, bool)> = self
             .doc
             .dom
-            .descendants_of(model)
+            .get_by_ref(model)
+            .into_iter()
+            .flat_map(|m| m.children())
+            .filter_map(|&c| self.doc.dom.get_by_ref(c))
             .filter(|i| doc::is_a(&i.class, "BasePart"))
             .filter_map(|i| {
                 let want = match rustudio_core::body::humanoid_can_collide(&i.name)? {
