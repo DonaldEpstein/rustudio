@@ -376,9 +376,10 @@ fn build_part_hit(doc: &Document, sp: &ScenePart, ray: &Ray, t: f32, normal: Vec
     let local_n = (sp.xf.rot.transpose() * normal).normalize_or_zero();
     let hit_face = normal_id_of(local_n);
     for d in &sp.decals {
-        if (d.mesh_uvs || d.face == hit_face) && !d.id.is_empty() && d.transparency < 0.999 {
+        let whole_mesh = d.mesh_uvs && sp.mesh_asset.is_some();
+        if (whole_mesh || d.face == hit_face) && !d.id.is_empty() && d.transparency < 0.999 {
             let kind = if d.tiling.is_some() { "Texture" } else { "Decal" };
-            let on = if d.mesh_uvs { "whole mesh".to_string() } else { format!("face {hit_face}") };
+            let on = if whole_mesh { "whole mesh".to_string() } else { format!("face {hit_face}") };
             assets.push(format!("{kind} ({on}): {}", d.id));
         }
     }

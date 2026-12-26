@@ -2695,11 +2695,14 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         var sun_spec = vec3<f32>(0.0);
         var fs = vec3<f32>(0.0);
         // Faces turned away from the sun skip it. With v = -l, h would be NaN.
-        if (ndl > 0.0) {
-            let h = normalize(v + l);
+        let vl = v + l;
+        let vl2 = dot(vl, vl);
+        if (ndl > 0.0 && vl2 > 1e-8) {
+            let h = vl * inverseSqrt(vl2);
             let nh = max(dot(n, h), 0.001);
             let lh = min(dot(l, h), 1.0);
-            let e = pow(1.0 - lh, 5.0);
+            let f1 = 1.0 - lh;
+            let e = f1 * f1 * f1 * f1 * f1;
             fs = vec3<f32>(e) + f0 * (1.0 - e);
             let a = pow(rough, 4.0);
             let d = (nh * a - nh) * nh + 1.0;
