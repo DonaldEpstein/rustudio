@@ -18,12 +18,7 @@ pub(crate) struct FrameMargins {
 }
 
 impl FrameMargins {
-    pub const ZERO: Self = Self {
-        left: 0,
-        right: 0,
-        top: 0,
-        bottom: 0,
-    };
+    pub const ZERO: Self = Self { left: 0, right: 0, top: 0, bottom: 0 };
 }
 
 /// Strip native titlebar and window-edge border styles from undecorated windows.
@@ -87,12 +82,7 @@ pub(crate) fn undecorated_dwm_shadow_margins(
         return None;
     }
     if !decorated && undecorated_shadow && !fullscreen {
-        Some(FrameMargins {
-            left: 0,
-            right: 0,
-            top: 0,
-            bottom: 1,
-        })
+        Some(FrameMargins { left: 0, right: 0, top: 0, bottom: 1 })
     } else {
         Some(FrameMargins::ZERO)
     }
@@ -183,18 +173,8 @@ mod tests {
 
     #[test]
     fn restored_undecorated_client_rect_has_zero_inset_and_no_bottom_overflow() {
-        let proposed = FrameRect {
-            left: 100,
-            top: 80,
-            right: 1380,
-            bottom: 880,
-        };
-        let work_area = FrameRect {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1040,
-        };
+        let proposed = FrameRect { left: 100, top: 80, right: 1380, bottom: 880 };
+        let work_area = FrameRect { left: 0, top: 0, right: 1920, bottom: 1040 };
 
         let client = calc_undecorated_client_rect(proposed, false, false, Some(work_area));
 
@@ -205,18 +185,8 @@ mod tests {
 
     #[test]
     fn maximized_undecorated_clamps_border_overhang_to_work_area() {
-        let proposed = FrameRect {
-            left: -8,
-            top: -8,
-            right: 1928,
-            bottom: 1048,
-        };
-        let work_area = FrameRect {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1040,
-        };
+        let proposed = FrameRect { left: -8, top: -8, right: 1928, bottom: 1048 };
+        let work_area = FrameRect { left: 0, top: 0, right: 1920, bottom: 1040 };
 
         let client = calc_undecorated_client_rect(proposed, true, false, Some(work_area));
 
@@ -225,18 +195,8 @@ mod tests {
 
     #[test]
     fn fullscreen_ignores_maximized_work_area_clamping() {
-        let monitor = FrameRect {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1080,
-        };
-        let work_area = FrameRect {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1040,
-        };
+        let monitor = FrameRect { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let work_area = FrameRect { left: 0, top: 0, right: 1920, bottom: 1040 };
 
         let client = calc_undecorated_client_rect(monitor, true, true, Some(work_area));
 
@@ -245,18 +205,8 @@ mod tests {
 
     #[test]
     fn fullscreen_bounds_do_not_retain_work_area() {
-        let monitor = FrameRect {
-            left: -1920,
-            top: 0,
-            right: 0,
-            bottom: 1080,
-        };
-        let taskbar_area = FrameRect {
-            left: -1920,
-            top: 0,
-            right: 0,
-            bottom: 1040,
-        };
+        let monitor = FrameRect { left: -1920, top: 0, right: 0, bottom: 1080 };
+        let taskbar_area = FrameRect { left: -1920, top: 0, right: 0, bottom: 1040 };
 
         let client = calc_undecorated_client_rect(monitor, true, true, Some(taskbar_area));
 
@@ -267,12 +217,7 @@ mod tests {
     fn dwm_shadow_margins_use_bottom_only_and_reset_for_decorated_or_fullscreen() {
         assert_eq!(
             undecorated_dwm_shadow_margins(false, true, false, false, false),
-            Some(FrameMargins {
-                left: 0,
-                right: 0,
-                top: 0,
-                bottom: 1
-            })
+            Some(FrameMargins { left: 0, right: 0, top: 0, bottom: 1 })
         );
         assert_eq!(
             undecorated_dwm_shadow_margins(true, false, false, false, false),
@@ -286,37 +231,16 @@ mod tests {
             undecorated_dwm_shadow_margins(false, false, false, false, false),
             Some(FrameMargins::ZERO)
         );
-        assert_eq!(
-            undecorated_dwm_shadow_margins(false, true, true, false, false),
-            None
-        );
-        assert_eq!(
-            undecorated_dwm_shadow_margins(false, true, false, true, false),
-            None
-        );
+        assert_eq!(undecorated_dwm_shadow_margins(false, true, true, false, false), None);
+        assert_eq!(undecorated_dwm_shadow_margins(false, true, false, true, false), None);
     }
 
     #[test]
     fn corner_round_override_tracks_undecorated_shadow_state() {
-        assert_eq!(
-            undecorated_corner_round_override(false, true, false, false),
-            Some(true)
-        );
-        assert_eq!(
-            undecorated_corner_round_override(true, false, false, false),
-            Some(false)
-        );
-        assert_eq!(
-            undecorated_corner_round_override(false, true, false, true),
-            Some(false)
-        );
-        assert_eq!(
-            undecorated_corner_round_override(false, false, false, false),
-            Some(false)
-        );
-        assert_eq!(
-            undecorated_corner_round_override(false, true, true, false),
-            None
-        );
+        assert_eq!(undecorated_corner_round_override(false, true, false, false), Some(true));
+        assert_eq!(undecorated_corner_round_override(true, false, false, false), Some(false));
+        assert_eq!(undecorated_corner_round_override(false, true, false, true), Some(false));
+        assert_eq!(undecorated_corner_round_override(false, false, false, false), Some(false));
+        assert_eq!(undecorated_corner_round_override(false, true, true, false), None);
     }
 }
