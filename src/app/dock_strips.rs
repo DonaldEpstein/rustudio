@@ -50,9 +50,9 @@ fn glyph(tab: Tab) -> &'static str {
     }
 }
 
-const RAIL: f32 = 28.0;
-const FOOT: f32 = 20.0;
-const SIDE_GAP: f32 = 12.0;
+const RAIL: f32 = 22.0;
+const FOOT: f32 = 18.0;
+const SIDE_GAP: f32 = 10.0;
 
 struct Button {
     tab: Tab,
