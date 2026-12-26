@@ -8505,18 +8505,6 @@ impl Game {
             k
         };
         let mut keys: HashSet<String> = if typing { HashSet::new() } else { raw_keys.clone() };
-        // Ensure `input_flip` transitions to `Key` BEFORE `fire_device_changes`
-        // and `__rs_input_event` run in the same frame; otherwise on Android/iOS
-        // touch devices `LastInputTypeChanged(Keyboard)` fires while
-        // `KeyboardEnabled` is still `false` and Roblox's ControlModule never
-        // activates keyboard movement.
-        if !raw_keys.is_empty() && !textbox && !self.controller_on {
-            let can_flip = self.device.as_ref().is_some_and(|v| !v.device.flags().keyboard)
-                || self.native_touch_mode();
-            if can_flip {
-                self.input_flip = crate::game::InputFlip::Key;
-            }
-        }
         // (name, gameProcessedEvent)
         let (mut began, mut ended): (Vec<(String, bool)>, Vec<(String, bool)>) = {
             let s = self.play.as_mut().expect("playing");
@@ -8582,6 +8570,20 @@ impl Game {
             s.keys_prev = raw_keys;
             (b, e)
         };
+        // Ensure `input_flip` transitions to `Key` BEFORE `fire_device_changes`
+        // and `__rs_input_event` run in the same frame; otherwise on Android/iOS
+        // touch devices `LastInputTypeChanged(Keyboard)` fires while
+        // `KeyboardEnabled` is still `false` and Roblox's ControlModule never
+        // activates keyboard movement. Only flip on newly pressed keys (`began`),
+        // not keys already held from before (e.g. closing the virtual controller
+        // while a mapped key is still down, or holding LeftAlt during a pinch).
+        if !began.is_empty() && !textbox && !self.controller_on {
+            let can_flip = self.device.as_ref().is_some_and(|v| !v.device.flags().keyboard)
+                || self.native_touch_mode();
+            if can_flip {
+                self.input_flip = crate::game::InputFlip::Key;
+            }
+        }
         // The virtual controller turns its keys into gamepad input; the
         // keyboard hears none of them (nor any other key) while it's on.
         let controller = self.controller_on;
