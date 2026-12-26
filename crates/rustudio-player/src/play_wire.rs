@@ -5,7 +5,7 @@ use super::*;
 use rbx_dom_weak::{Ustr, WeakDom};
 use rustudio_core::doc::{Mark, Marks, Reader};
 use rustudio_core::{terrain::Voxels, terrain_store};
-use rustudio_engine::runtime::{RemoteMsg, Xfer};
+use rustudio_engine::runtime::{domains::players_chat::Outgoing as ChatLine, RemoteMsg, Xfer};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
@@ -225,6 +225,8 @@ pub(in crate::play) enum GuestAction {
         activated: bool,
     },
     Chat(String),
+    /// A line or command for the server's chat (TextChannel:SendAsync).
+    TextChat(ChatLine),
     Idled(f64),
     ResetCharacter,
     GuiButton {
@@ -297,6 +299,9 @@ pub(super) struct Update {
     /// `Player:Kick`'s message, when the server kicked this guest.
     #[serde(default)]
     pub kicked: Option<String>,
+    /// Chat lines delivered to this guest's player, with their senders' UserIds.
+    #[serde(default)]
+    pub chat: Vec<(i64, ChatLine)>,
 }
 
 impl Update {
@@ -323,6 +328,7 @@ impl Update {
             char_grant: None,
             char_impulses: Vec::new(),
             kicked: None,
+            chat: Vec::new(),
         }
     }
 
@@ -342,6 +348,7 @@ impl Update {
             && self.char_grant.is_none()
             && self.char_impulses.is_empty()
             && self.kicked.is_none()
+            && self.chat.is_empty()
     }
 }
 

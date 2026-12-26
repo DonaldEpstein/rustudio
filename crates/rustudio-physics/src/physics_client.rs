@@ -349,7 +349,7 @@ impl ClientBroadphase {
 }
 
 /// Collision and mass proof for a delegated `MeshPart` (either stored `BLOCK`
-/// box fidelity or stored `CSGPHS` v8 convex pieces). Both peers verify this
+/// box fidelity or stored `CSGPHS` convex pieces). Both peers verify this
 /// against their live solver collider and mass before sharing motion.
 #[derive(Clone, Debug, PartialEq)]
 enum MeshShapeProof {
@@ -399,6 +399,9 @@ impl MeshProof {
         else {
             return None;
         };
+        if s.data().is_empty() {
+            return None;
+        }
         let size = part_size(d, r)?;
         let mass = studio_part_mass(d, r)?;
         let massless = matches!(
@@ -411,8 +414,8 @@ impl MeshProof {
             _ => return None,
         };
         if s.data() == BOX_BLOB {
-            // The reflection default for an absent PhysicalConfigData is also
-            // BLOCK. Only an actual stored record certifies the collider.
+            // A part without PhysicalConfigData is a box too. Only an actual
+            // stored record certifies the collider.
             if explicit_fidelity.is_some_and(|f| f != FIDELITY_BOX) {
                 return None;
             }
@@ -423,7 +426,7 @@ impl MeshProof {
                 shape: MeshShapeProof::Box,
             });
         }
-        // Stored CSGPHS v8 convex pieces: physics.rs only constructs the stored
+        // Stored CSGPHS convex pieces: physics.rs only constructs the stored
         // convex collider when MeshId is non-empty and fidelity != Box.
         if !has_mesh_id(d, r) {
             return None;
@@ -788,7 +791,7 @@ impl ClientSim {
                 || self.local_unanchored.contains(r)
                 || self.delegated.contains(r)
                 || exclude.contains(r)
-                || p.hums.of_part.contains_key(r)
+                || p.in_humanoid(*r)
             {
                 continue;
             }
@@ -799,7 +802,7 @@ impl ClientSim {
             }
         }
         self.near.retain(|r, seen| {
-            if self.local_unanchored.contains(r) || self.delegated.contains(r) || exclude.contains(r) || p.hums.of_part.contains_key(r) {
+            if self.local_unanchored.contains(r) || self.delegated.contains(r) || exclude.contains(r) || p.in_humanoid(*r) {
                 return false;
             }
             if frame.saturating_sub(*seen) <= NEAR_KEEP {
@@ -887,7 +890,7 @@ impl ClientSim {
             let anchored_marks = p.anchored_marks.replace(Vec::new()).unwrap_or_default();
             for r in anchored_marks {
                 let Some(&s) = c2s.get(&r) else { continue };
-                if self.delegated.contains(&r) || p.hums.of_part.contains_key(&r) || !cd.exists(r) || !sd.exists(s) {
+                if self.delegated.contains(&r) || p.in_humanoid(r) || !cd.exists(r) || !sd.exists(s) {
                     continue;
                 }
                 let c_anch = is_anchored(cd, r);
@@ -909,7 +912,7 @@ impl ClientSim {
         }
         let fresh = p.fresh.replace(Vec::new()).unwrap_or_default();
         for r in fresh {
-            if p.hums.of_part.contains_key(&r) || self.delegated.contains(&r) {
+            if p.in_humanoid(r) || self.delegated.contains(&r) {
                 continue;
             }
             let Some(pb) = p.parts.get(&r) else { continue };

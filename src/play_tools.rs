@@ -845,7 +845,9 @@ mod tests {
             t.ed().set_edit_tool(Tool::Rotate);
             // (a fixed step ends the session at once)
             t.ed().game.fixed_dt = None;
-            t.server("game:BindToClose(function() task.wait(0.2) end)");
+            // (it closes when the test says so: a wait in seconds can end
+            // before the clicks below on a busy machine)
+            t.server("game:BindToClose(function() repeat task.wait() until workspace:GetAttribute('MayClose') end)");
             t.ed().tool = Tool::Move;
             t.click(Some(0), VIEW.center());
             assert!(!t.doc(Some(0)).selection.is_empty());
@@ -869,10 +871,13 @@ mod tests {
             t.act("lock");
             t.click(Some(0), VIEW.center());
 
-            assert!((0..200).any(|_| {
+            t.server("workspace:SetAttribute('MayClose', true)");
+            // (well before Roblox's 30 s deadline, which would close it too)
+            let asked = rustudio_core::time::Instant::now();
+            while t.app.ed.game.is_playing() {
+                assert!(asked.elapsed().as_secs() < 20, "{way}: the session ends");
                 t.tick(1);
-                !t.app.ed.game.is_playing()
-            }));
+            }
             let ed = t.ed();
             assert_eq!(ed.tool, Tool::Rotate, "{way}: Edit's tool");
             assert!(ed.client_tools.is_empty() && ed.edit_tools.is_none() && ed.in_client.is_none(), "{way}");

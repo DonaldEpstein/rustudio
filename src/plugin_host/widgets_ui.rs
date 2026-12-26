@@ -642,13 +642,14 @@ impl PluginUi {
     }
 
     /// Feeds rendered ViewportFrame textures back to edit plugin widgets and CoreGui.
-    pub fn set_vf_textures(&mut self, tex: impl Fn(Ref) -> Option<(egui::TextureId, [u32; 2])>) {
-        self.core.set_vf_textures(&tex);
+    pub fn set_vf_textures(&mut self, tex: impl Fn(Ref) -> Option<(egui::TextureId, [u32; 2])>) -> bool {
+        let mut changed = self.core.set_vf_textures(&tex);
         for s in &mut self.slots {
             if s.at == Where::Edit && s.enabled && s.open {
-                s.gui.set_vf_textures(&tex);
+                changed |= s.gui.set_vf_textures(&tex);
             }
         }
+        changed
     }
 
     /// The input queue of the VM a widget of `at` lives in.
@@ -1301,6 +1302,33 @@ impl Editor {
             if was_open && !open {
                 self.plugins.native_mut().request_widget_close(nid);
             }
+        }
+    }
+
+    /// A widget tab can cover the 3D view. In that layout a new ViewportFrame
+    /// stayed blank until switching to the place tab and back. Use this pass
+    /// only when the main viewport didn't already render the previews.
+    pub(crate) fn render_widget_previews(&mut self, ctx: &egui::Context) {
+        if self.hud.viewport_drawn || self.game.play.is_some() {
+            return;
+        }
+        let mut requests = HashMap::new();
+        for slot in &self.plugin_ui.slots {
+            if slot.at == Where::Edit && slot.enabled && slot.open && slot.drawn == self.plugin_ui.frame {
+                requests.extend(slot.gui.vf_requests(&self.game.doc));
+            }
+        }
+        if requests.is_empty() && !self.game.has_widget_vf_state() {
+            return;
+        }
+        self.game.render_widget_viewport_frames(&requests);
+        let changed = self
+            .game
+            .renderer
+            .as_ref()
+            .is_some_and(|r| self.plugin_ui.set_vf_textures(|vf| r.vf_texture(vf)));
+        if changed {
+            ctx.request_repaint();
         }
     }
 
@@ -3179,6 +3207,55 @@ mod tests {
             out.extend(h.take_log().into_iter().map(|(_, t)| t.split("  —").next().unwrap_or("").to_string()));
         }
         out
+    }
+
+    #[test]
+    fn widget_viewport_frame_syncs_without_the_place_tab() {
+        use rbx_dom_weak::types::{UDim, UDim2, Vector3};
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = Document::new_place();
+        let doc = &mut ed.game.doc;
+        let widget = doc.insert(doc.dom.root_ref(), InstanceBuilder::new("DockWidgetPluginGui"));
+        let size = UDim2::new(UDim::new(0.0, 140), UDim::new(0.0, 152));
+        let vf = doc.insert(widget, InstanceBuilder::new("ViewportFrame").with_property("Size", size));
+        let part = doc.insert(vf, InstanceBuilder::new("Part").with_property("Size", Vector3::new(2.0, 2.0, 2.0)));
+        let mut gui = plugin_gui();
+        gui.sync_widget(doc, &rustudio_core::doc::Marks::All);
+        let index = ed.plugin_ui.slots.len();
+        ed.plugin_ui.slots.push(Slot {
+            key: "preview".into(), at: Where::Edit, r: widget, native_id: None, plugin: None,
+            state: "Left".into(), gui, open: true, want: true, enabled: true, asked: None,
+            drawn: 0, rect: None, focused: false, fix_left: 0, win: None, last_fix_rect: None,
+            hover_stale: false, synced_visible: true,
+        });
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(320.0, 240.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| ed.plugin_widget_ui(ui, index as u32));
+        out.textures_delta.clear();
+        assert!(ed.plugin_ui.slots[index].gui.viewport_frames().contains(&vf));
+        ed.hud.viewport_drawn = true;
+        ed.render_widget_previews(&ctx);
+        assert!(ed.game.vf_scene.get(part).is_none(), "the normal viewport owns this pass");
+        ed.hud.viewport_drawn = false;
+        ed.plugin_ui.frame += 1;
+        ed.render_widget_previews(&ctx);
+        assert!(ed.game.vf_scene.get(part).is_none(), "skip a widget hidden behind another tab");
+        let frame = ed.plugin_ui.frame;
+        ed.plugin_ui.slots[index].drawn = frame;
+        ed.render_widget_previews(&ctx);
+        assert_eq!(ed.game.vf_scene.get(part).unwrap().layer, Some(vf));
+        assert!(ed.game.scene.get(part).is_none());
+        // Hiding the widget while the place tab stays hidden clears vf_scene.
+        ed.plugin_ui.frame += 1;
+        ed.render_widget_previews(&ctx);
+        assert!(ed.game.vf_scene.get(part).is_none(), "hiding the last preview clears vf_scene");
     }
 
     #[test]

@@ -267,6 +267,34 @@ impl Default for ClientCharSim {
     }
 }
 
+/// The angular velocities scripts wrote to the character's own parts: each
+/// loose limb takes its own, a whole character's go to its one body.
+fn apply_own_spins(p: &mut rustudio_physics::physics::Physics, cd_id: u64, model: Ref, own: &HashSet<Ref>) {
+    use rustudio_physics::physics::live;
+    let sets = live::take_spin_sets_of(cd_id, |r| own.contains(&r));
+    let adds = live::take_spins_of(cd_id, |r| own.contains(&r));
+    if p.is_humanoid_articulated(model) {
+        for (r, w) in sets {
+            p.set_spin(r, w, false);
+        }
+        for (r, dw) in adds {
+            p.set_spin(r, dw, true);
+        }
+        return;
+    }
+    if let Some((_, av)) = sets.last() {
+        if av.is_finite() {
+            p.set_humanoid_velocity(model, None, Some(*av));
+        }
+    }
+    for (_, dw) in adds {
+        if dw.is_finite() {
+            let cur = p.humanoid_root(model).map_or(Vec3::ZERO, |(_, _, w)| w);
+            p.set_humanoid_velocity(model, None, Some(cur + dw));
+        }
+    }
+}
+
 impl ClientCharSim {
     pub(super) fn is_client_owned(&self) -> bool {
         self.mode == wire::CharOwnerMode::ClientOwned && self.epoch > 0
@@ -574,10 +602,15 @@ impl ClientCharSim {
         let mut teleported_pos: Option<Vec3> = None;
         {
             let p = s.client_sim.physics_mut().expect("client world initialized");
+            // Loose limbs are bodies of their own until the joints are back.
+            let loose = p.is_humanoid_articulated(model);
+            if loose {
+                p.join_loose_humanoid(model, &parts);
+            }
             let late: Vec<Ref> = parts
                 .iter()
                 .map(|(r, _)| *r)
-                .filter(|r| !p.skip.contains(r))
+                .filter(|r| !loose && !p.skip.contains(r))
                 .collect();
             let any_late = !late.is_empty();
             if any_late {
@@ -585,7 +618,7 @@ impl ClientCharSim {
                 self.carried.extend(late.iter().copied());
                 p.refresh(late);
             }
-            if rig_rebuilt || any_late || self.parts_seen != seen {
+            if !loose && (rig_rebuilt || any_late || self.parts_seen != seen) {
                 self.parts_seen = seen;
                 if let Some(rig) = self.rig.as_mut() {
                     if !rig_rebuilt {
@@ -633,7 +666,20 @@ impl ClientCharSim {
                 }
             }
 
-            if !p.has_humanoid(model) {
+            if loose {
+                if let Some((snap_xf, snap_v, snap_w, snap_st)) = self.pending_snap.take() {
+                    p.teleport_humanoid(model, &snap_xf);
+                    p.set_humanoid_velocity(model, Some(snap_v), Some(snap_w));
+                    self.last_root = Some(snap_xf);
+                    self.state = snap_st;
+                    self.dynamic.hum.state = snap_st;
+                    teleported_pos = Some(snap_xf.pos);
+                } else if let Some(cur_xf) = xform_of(cd, root) {
+                    if self.script_moved_root(&cur_xf) {
+                        teleported_pos = Some(cur_xf.pos);
+                    }
+                }
+            } else if !p.has_humanoid(model) {
                 p.add_humanoid(cd, model, root, &parts);
                 if let Some((snap_xf, snap_v, snap_w, snap_st)) = self.pending_snap.take() {
                     p.teleport_humanoid(model, &snap_xf);
@@ -659,10 +705,7 @@ impl ClientCharSim {
                     self.dynamic.hum.state = snap_st;
                     teleported_pos = Some(snap_xf.pos);
                 } else if let Some(cur_xf) = xform_of(cd, root) {
-                    if self.last_root.is_some_and(|last| {
-                        (cur_xf.pos - last.pos).length() > 1e-4
-                            || !(cur_xf.rot - last.rot).abs_diff_eq(Mat3::ZERO, 1e-4)
-                    }) {
+                    if self.script_moved_root(&cur_xf) {
                         p.teleport_humanoid(model, &cur_xf);
                         self.last_root = Some(cur_xf);
                         teleported_pos = Some(cur_xf.pos);
@@ -727,10 +770,15 @@ impl ClientCharSim {
             }
             if let Some(w) = s.client.as_mut().and_then(|c| c.world.as_mut()) {
                 let mut last_v = None;
+                let loose = p.is_humanoid_articulated(model);
                 w.velocity_requests.retain(|&(r, v)| {
                     if own.contains(&r) {
                         if v.is_finite() {
-                            last_v = Some(v);
+                            if loose {
+                                p.set_velocity(r, v);
+                            } else {
+                                last_v = Some(v);
+                            }
                         }
                         false
                     } else {
@@ -742,19 +790,7 @@ impl ClientCharSim {
                     p.set_humanoid_velocity(model, Some(v), None);
                 }
             }
-            let spin_sets = rustudio_physics::physics::live::take_spin_sets_of(cd_id, |r| own.contains(&r));
-            if let Some((_, av)) = spin_sets.last() {
-                if av.is_finite() {
-                    p.set_humanoid_velocity(model, None, Some(*av));
-                }
-            }
-            let spin_adds = rustudio_physics::physics::live::take_spins_of(cd_id, |r| own.contains(&r));
-            for (_, dw) in spin_adds {
-                if dw.is_finite() {
-                    let cur = p.humanoid_root(model).map_or(Vec3::ZERO, |(_, _, w)| w);
-                    p.set_humanoid_velocity(model, None, Some(cur + dw));
-                }
-            }
+            apply_own_spins(p, cd_id, model, &own);
             // Clear any recorded guest_writes for our own character parts so they are not re-sent as Bodies.
             if let Some(writes) = s
                 .client
@@ -967,9 +1003,7 @@ impl ClientCharSim {
                 .flatten()
                 .collect();
             p.humanoid_air_friction(model, &air_parts, false);
-            let forced = forced_req
-                .filter(|n| !states_off.contains(n))
-                .and_then(|n| State::from_name(&n));
+            let forced = forced_req.and_then(|n| State::from_name(&n));
             if health <= 0.0 && self.state != State::Dead {
                 Some((self.state, State::Dead))
             } else if let Some(st) = forced.filter(|&st| st != self.state) {
@@ -1038,10 +1072,9 @@ impl ClientCharSim {
         }
 
         // Ragdoll / Physics articulation.
-        let disabled_rig_joint = matches!(state_after, State::Ragdoll | State::PlatformStanding)
+        let disabled_rig_joint = (!eval_sm || matches!(state_after, State::Ragdoll | State::PlatformStanding))
             && hum_glue::has_disabled_rig_joint_in_doc(cd, model, root);
-        let want_art = matches!(state_after, State::Ragdoll | State::Physics)
-            || (state_after == State::PlatformStanding && disabled_rig_joint);
+        let want_art = matches!(state_after, State::Ragdoll | State::Physics) || disabled_rig_joint;
         let is_art = p.is_humanoid_articulated(model);
         if want_art {
             let ragdoll_synth = state_after == State::Ragdoll && !disabled_rig_joint;
@@ -1117,11 +1150,17 @@ impl ClientCharSim {
             // 1. Apply any Stepped / PreSimulation velocity, spin, or CFrame writes.
             let mut other_vel: Vec<(Ref, Vec3)> = Vec::new();
             let mut last_char_v: Option<Vec3> = None;
+            let loose = s.client_sim.physics().is_some_and(|p| p.is_humanoid_articulated(model));
+            let mut limb_vel: Vec<(Ref, Vec3)> = Vec::new();
             if let Some(w) = s.client.as_mut().and_then(|c| c.world.as_mut()) {
                 for (r, v) in std::mem::take(&mut w.velocity_requests) {
                     if own.contains(&r) {
                         if v.is_finite() {
-                            last_char_v = Some(v);
+                            if loose {
+                                limb_vel.push((r, v));
+                            } else {
+                                last_char_v = Some(v);
+                            }
                         }
                     } else if s.client_sim.delegated(r)
                         || s.client_sim.is_local_unanchored_part(r)
@@ -1139,10 +1178,7 @@ impl ClientCharSim {
             {
                 let Some(p) = s.client_sim.physics_mut() else { return false };
                 if let Some(cur_xf) = xform_of(cd, root) {
-                    if self.last_root.is_some_and(|last| {
-                        (cur_xf.pos - last.pos).length() > 1e-4
-                            || !(cur_xf.rot - last.rot).abs_diff_eq(Mat3::ZERO, 1e-4)
-                    }) {
+                    if self.script_moved_root(&cur_xf) {
                         p.teleport_humanoid(model, &cur_xf);
                         self.last_root = Some(cur_xf);
                     }
@@ -1150,19 +1186,10 @@ impl ClientCharSim {
                 if let Some(v) = last_char_v {
                     p.set_humanoid_velocity(model, Some(v), None);
                 }
-                let char_spin_sets = rustudio_physics::physics::live::take_spin_sets_of(cd_id, |r| own.contains(&r));
-                if let Some((_, av)) = char_spin_sets.last() {
-                    if av.is_finite() {
-                        p.set_humanoid_velocity(model, None, Some(*av));
-                    }
+                for (r, v) in limb_vel {
+                    p.set_velocity(r, v);
                 }
-                let char_spin_adds = rustudio_physics::physics::live::take_spins_of(cd_id, |r| own.contains(&r));
-                for (_, dw) in char_spin_adds {
-                    if dw.is_finite() {
-                        let cur = p.humanoid_root(model).map_or(Vec3::ZERO, |(_, _, w)| w);
-                        p.set_humanoid_velocity(model, None, Some(cur + dw));
-                    }
-                }
+                apply_own_spins(p, cd_id, model, &own);
 
                 // 2. Pose limb colliders from Animator's Motor6D.Transform.
                 if !p.is_humanoid_articulated(model) {
@@ -1225,7 +1252,8 @@ impl ClientCharSim {
             };
             let com_vel = p.humanoid_com_velocity(model).unwrap_or(v_root);
             let articulated = p.is_humanoid_articulated(model);
-            self.last_root = Some(root_xf);
+            // (the step wrote loose limbs to `cd` itself)
+            self.last_root = if articulated { xform_of(cd, root) } else { Some(root_xf) };
 
             // Track intermediate sub_positions when moving fast (>1.5 st since last sent pos).
             if let Some(prev_sent) = self.last_sent_pos {
@@ -1402,6 +1430,14 @@ impl ClientCharSim {
         }
     }
 
+    /// Whether the client's DataModel has the root away from where this
+    /// simulation last left it: a script moved it.
+    fn script_moved_root(&self, cur: &Xform) -> bool {
+        self.last_root.is_some_and(|last| {
+            (cur.pos - last.pos).length() > 1e-4 || !(cur.rot - last.rot).abs_diff_eq(Mat3::ZERO, 1e-4)
+        })
+    }
+
     /// Applies `CameraRelative` (shift-lock / first-person) yaw directly to the
     /// client-owned `HumBody` + `cd` + `ClientJoints` after `RenderStepped`.
     pub(super) fn apply_camera_yaw(&mut self, game: &mut Game, cam_yaw: f32) {
@@ -1427,6 +1463,12 @@ impl ClientCharSim {
                 return;
             }
             let Some(p) = s.client_sim.physics_mut() else { return };
+            // A script moved the character since the solve (PostSimulation,
+            // Heartbeat, a render step…): it turns where it was put.
+            if let Some(cur_xf) = xform_of(cd, self.root).filter(|cur| self.script_moved_root(cur)) {
+                p.teleport_humanoid(self.model, &cur_xf);
+                self.last_root = Some(cur_xf);
+            }
             let Some((root_xf, _, _)) = p.humanoid_root_shown(self.model) else { return };
             let facing = -root_xf.rot.z_axis;
             if facing.x.abs() + facing.z.abs() < 1e-4 {

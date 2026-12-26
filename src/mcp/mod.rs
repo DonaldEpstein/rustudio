@@ -29,6 +29,7 @@ mod badges;
 pub mod bridge;
 mod bee;
 mod exec;
+mod import;
 #[cfg(not(target_arch = "wasm32"))]
 mod monetization;
 #[cfg(not(target_arch = "wasm32"))]
@@ -42,6 +43,8 @@ pub mod settings;
 pub mod tools;
 pub mod tree;
 pub mod ui;
+#[cfg(not(target_arch = "wasm32"))]
+mod upload_source;
 #[cfg(target_arch = "wasm32")]
 pub mod web_transport;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -278,6 +281,9 @@ pub(crate) enum Op {
     Input { until: f32 },
     /// A place opening (live: a Team Create join).
     Load { live: bool, frames: u32 },
+    /// A local model, image or sound decoding on a background thread; pasted
+    /// into document `doc_id` when it is done.
+    Import { rx: Receiver<Result<rbx_dom_weak::WeakDom, String>>, parent: rbx_dom_weak::types::Ref, doc_id: u64, name: String },
     /// `failed_before`: the session's sync_failed when the wait began.
     TcWait { quiet: f32, out_from: u64, failed_before: bool },
     /// Asset upload running on a background thread.
@@ -401,6 +407,20 @@ impl Drop for Mcp {
 }
 
 impl Mcp {
+    /// Reads the settings kept in `file`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_settings(&mut self, file: Option<PathBuf>) {
+        self.settings = McpSettings::load(file.as_deref());
+        // A token or session id made now is kept, so a client's address and
+        // token stay valid after a restart.
+        if let Some(f) = &file {
+            if self.settings.identity_unsaved(f) {
+                let _ = self.settings.save(f);
+            }
+        }
+        self.settings_file = file;
+    }
+
     /// Reads the settings (once, at the first frame). `keep`: this run keeps
     /// settings (a person's run, not a test).
     fn init(&mut self, keep: bool) {
@@ -411,14 +431,7 @@ impl Mcp {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let file = if keep || std::env::var_os("RUSTUDIO_MCP_SETTINGS").is_some() { settings::path() } else { None };
-            self.settings = McpSettings::load(file.as_deref());
-            // A token made now is kept, so the snippet stays valid.
-            if let Some(f) = &file {
-                if !f.exists() {
-                    let _ = self.settings.save(f);
-                }
-            }
-            self.settings_file = file;
+            self.load_settings(file);
             self.env_port = std::env::var("RUSTUDIO_MCP").ok().and_then(|v| match v.trim() {
                 "" | "0" => None,
                 "1" => Some(self.settings.port),
@@ -1062,5 +1075,51 @@ mod tests {
             panic!("expected synchronous ui_action");
         };
         assert!(res.is_error);
+    }
+
+    #[test]
+    fn stop_ends_a_play_that_is_still_starting() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, crate::app::Harness::test_empty(), false);
+        let ed = &mut app.ed;
+        ed.game.start_play_threaded_async(rustudio_engine::runtime::RunMode::Run, &mut (), false, None);
+        assert!(ed.game.is_play_starting() && !ed.game.is_playing());
+        let (tx, rx) = std::sync::mpsc::channel();
+        ed.mcp.pending.push(Pending {
+            reply: ReplySink::Channel(tx),
+            act: 0,
+            op: Op::Play { want: true },
+            deadline: Instant::now() + Duration::from_secs(60),
+        });
+        let Step::Done(res) = ed.mcp_call(&ctx, "stop", &json!({})) else { panic!("expected an answer") };
+        assert!(!res.is_error && !res.summary().contains("Not playing"), "{res:?}");
+        assert!(!ed.game.is_play_starting(), "Play would run after stop had answered");
+        assert!(rx.try_recv().unwrap().is_error, "the play call waiting for it is answered");
+        assert!(ed.mcp.pending.is_empty());
+    }
+
+    /// A hidden window with "pause in the background" steps nothing, so the
+    /// close never finishes on its own.
+    #[test]
+    fn stop_ends_play_when_nothing_steps_the_session() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, crate::app::Harness::test_empty(), false);
+        let ed = &mut app.ed;
+        let sss = ed.game.doc.find_child(ed.game.doc.dom.root_ref(), "ServerScriptService").unwrap();
+        ed.game.doc.insert(
+            sss,
+            rbx_dom_weak::InstanceBuilder::new("Script").with_property("Source", "game:BindToClose(function() task.wait(1000) end)".to_string()),
+        );
+        ed.start_play(rustudio_engine::runtime::RunMode::Run);
+        assert!(ed.game.is_playing());
+        for _ in 0..30 {
+            ed.play_tick(&ctx, 1.0 / 60.0);
+        }
+        let Step::Wait(mut op, limit) = ed.mcp_call(&ctx, "stop", &json!({})) else { panic!("BindToClose holds the close") };
+        assert!(limit < Duration::from_secs(60), "clients give up on a call after a minute");
+        assert!(ed.mcp_poll(&mut op, &ctx).is_none());
+        let res = ed.mcp_timeout(&op);
+        assert!(!res.is_error, "{res:?}");
+        assert!(!ed.game.is_playing(), "Play is over");
     }
 }

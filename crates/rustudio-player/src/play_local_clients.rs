@@ -239,6 +239,8 @@ pub(super) enum ClientCmd {
         identity: u8,
         reply: SyncSender<Option<String>>,
     },
+    /// Runs on the client's own game (`Game::on_local_client`).
+    Run(Box<dyn FnOnce(&mut Game) + Send>),
     ResetSnapshot {
         reply: SyncSender<Option<ClientPublishedFrame>>,
     },
@@ -807,6 +809,18 @@ impl LocalClientWorker {
         rx.recv().ok().flatten()
     }
 
+    /// Runs `f` on this client's game and waits for its answer: None when the
+    /// client has not joined yet or is gone.
+    pub(super) fn run<R: Send + 'static>(&self, f: impl FnOnce(&mut Game) -> R + Send + 'static) -> Option<R> {
+        let tx = self.cmd_tx.as_ref()?;
+        let (reply, rx) = mpsc::sync_channel(1);
+        tx.send(ClientCmd::Run(Box::new(move |game| {
+            let _ = reply.send(f(game));
+        })))
+        .ok()?;
+        rx.recv().ok()
+    }
+
     pub(super) fn reset_and_capture(&self) -> Option<ClientPublishedFrame> {
         let tx = self.cmd_tx.as_ref()?;
         let (reply, rx) = mpsc::sync_channel(1);
@@ -1328,6 +1342,12 @@ fn handle_cmd(
                 Some("Client has not joined yet".into())
             };
             let _ = reply.send(res);
+        }
+        // (dropped before the client joins: whoever waits for it is told)
+        ClientCmd::Run(f) => {
+            if pending.is_joined && game.play.is_some() {
+                f(game);
+            }
         }
         ClientCmd::ResetSnapshot { reply } => {
             if let Ok(mut mb) = mailbox.lock() {

@@ -365,6 +365,9 @@ pub const UNDO_MERGE_MS: u64 = 700;
 
 // Harness
 pub const SCREENSHOT_FRAMES: u64 = 120;
+/// A `--headless` screenshot is taken once nothing has been loading for this
+/// many frames: what has loaded can ask for more the frame after (estimate).
+pub const SCREENSHOT_QUIET_FRAMES: u64 = 20;
 
 // Scripts (Luau runtime)
 /// A resume running longer than this errors "Script timeout: exhausted
@@ -372,6 +375,9 @@ pub const SCREENSHOT_FRAMES: u64 = 120;
 /// Studio.ScriptTimeoutLength, ("Lua Debugger");
 /// its GlobalSettings_13.xml holds 10. (Was an estimated 3 s.)
 pub const SCRIPT_TIMEOUT_S: f32 = 10.0;
+/// A WebSocket a script closed reports Closed after this long when the
+/// server has not ended the connection by then (estimate).
+pub const WEBSOCKET_CLOSE_TIMEOUT_S: f32 = 5.0;
 pub const MAX_DISPATCH_ROUNDS: usize = 128; // chained signal fires handled per frame (> MAX_REENTRANCY = 80)
 
 // Physics
@@ -544,6 +550,11 @@ pub const RESHADE_MAX_GROUPS: u64 = 1 << 20; // compute groups of a pass
 pub const PROJECT_DEBOUNCE_MS: u64 = 150; // a project folder's disk changes are applied once the folder has been quiet this long (well inside the 1 s promise)
 pub const SEAT_COOLDOWN_S: f32 = 1.0; // after leaving a seat the humanoid doesn't sit again for this long (estimated; Roblox debounces re-sitting)
 
+// Collision data of MeshParts and unions (rustudio-physics/src/csgphs.rs).
+pub const CSGPHS_MAX_BYTES: usize = 64 << 20; // most it may unpack to (matches Studio)
+pub const CSGPHS_MAX_VERTS: usize = 1 << 18; // corners of all hulls of one part (estimate; the largest seen has 3704)
+pub const CSGPHS_MAX_COORD: f32 = 1_000_000.0; // studs from the part's centre (estimate; past it a float can't place a hull's corners)
+
 pub const CLIMB_REACH: f32 = 0.7; // FindLadder caller Studio, (R6; scaled by head size); measured truss face 1.0 accepted, 1.1 rejected. Query length is twice this.
 pub const CLIMB_REACH_R15: f32 = 1.2; // Studio rig branch, constant; both rigs multiply by the character Model's scale (parent).
 pub const CLIMB_QUERY_TOP: f32 = 1.0; // Studio: the broad query box ends 1 stud above the root ; measured own Studio pid 6184 (truss bottom +0.9 climbs, +1.1 does not)
@@ -590,6 +601,7 @@ pub const DRAW_SYNC_BUDGET_MS: f32 = 4.0; // the viewport resolves changed parts
 pub const DRAW_SYNC_WINDOW: usize = 2048; // parts put off by the draw budget considered each frame: the nearest this many (a linear selection), not a sort of all of them (estimated: about 4 frames' worth at the budget)
 pub const MATERIAL_LAYERS_PER_FRAME: usize = 1; // material packs uploaded into the material texture arrays (14 MB of maps each, and any growth of the arrays) per frame; parts waiting on another try next frame (estimated; measured: a streamed area's packs all uploaded in one frame of 13 s growing + 4.6 s uploading on a busy laptop)
 pub const ANIM_LOAD_BUDGET_MS: f64 = 4.0; // an Animator step loads (parses) new clips until this much is spent; tracks of the rest load next step, Length 0 meanwhile, as Roblox's clips load asynchronously (estimated)
+pub const ANIM_CLIP_CACHE_KEYS: usize = 200_000; // parsed animation clips kept for the process's DataModels hold at most this many keys, the last used first (estimate: about 20 MB; a client's 25 default animations are about half of that)
 pub const ANIM_LOD_DISTANCE: [f32; 2] = [100.0, 200.0]; // animation LOD distances (studs): a rig simulated elsewhere is at LOD proportion 1 at the first, 2 at the second, from its squared distance to the camera [verified: matches Roblox, its AnimationLodDistanceMaxLod0/1 fast flags]
 pub const ANIM_LOD_INVERSE_VISIBILITY: [f32; 2] = [1000.0, 10000.0]; // the same ramp for a rig in view over 1/coverage − 1 of its bounding sphere; the smaller proportion wins [verified: matches Roblox, AnimationLodInverseVisibilityMinLod0/1]
 pub const ANIM_LOD_OUTSIDE_VIEW_DIST2: f32 = 10.0; // a rig out of view farther than this squared distance (studs²) is at proportion 2 [verified: matches Roblox, AnimationLodOutsideFrustumDistanceMaxLod0, compared with the squared distance]
@@ -948,6 +960,8 @@ pub const TOUCH_MARKER_SIZE: f32 = 46.0; // the disc drawn per finger while Left
 pub const DEVICE_MENU_ROW: f32 = 17.5; // a dropdown row (measured: 26 screen px at 1.5x)
 pub const GUI_FONT_EM_PER_TEXT_SIZE: f32 = 1.04; // font em = TextSize × this / (line height per em): a line is TextSize tall; the 1.04 matches TextService widths ("START GAME" in Oswald 14/18/24/32 → 46/58/78/104 px in Studio)
 pub const GUI_LEGACY_TEXT_SCALE: f32 = 1.5; // Font.Legacy (Arimo) is drawn at TextSize x this: a default TextLabel (Legacy 8) in Studio 0.747 draws "row 1" 26 px wide, 8 px tall (checks/plugins/widgets/captures/studio-wleft.png), Arimo at TextSize 12; other sizes not measured
+pub const GUI_TEXT_SHADOW_SIGMA: f32 = 1.5; // UIShadow Mode Text: the Gaussian blur's standard deviation per px of BlurRadius. Fitted to issue #266's picture of Studio (Merriweather Bold Italic, TextSize 50, black): the darkness of the rows below the words is within 0.01 of Studio's at 1 and 2 px, and of the same width but up to 0.05 lighter beside the letters at 4 px. (Shape shadows are 0.5.)
+pub const GUI_TEXT_SHADOW_MAX_SIGMA: f32 = 48.0; // ... and its most, in device px, so that a huge BlurRadius doesn't fill the screen once per glyph (estimated)
 pub const GUI_MESSAGE_FILL: [f32; 4] = [0.5, 0.5, 0.5, 0.5]; // a Message's full-screen box, RGBA (Studio 0.747 Message::renderFullScreen: Adorn::rect2d over the whole view in Color4 (0.5, 0.5, 0.5, 0.5); a black sky reads 64,64,64 under it in the Roblox client)
 pub const GUI_MESSAGE_TEXT_SIZE: f32 = 14.0; // Message / Hint text: Font Legacy at this size, white, centred (Studio 0.747 Message::renderFullScreen / Hint::render2d: setPropsForLegacyAdornDraw2DTextCall(size 14, Legacy, XAlign centre, YAlign centre); a Message adds a black stroke, a Hint none)
 pub const GUI_MIN_FONT_SIZE: f32 = 0.01; // a text size of 0 or NaN (TextSize 0, TextScaled in a 0-tall box) is laid out at this size: Roblox draws nothing, and epaint refuses 0 (estimated; anything this small draws no visible glyph)
@@ -1061,6 +1075,15 @@ pub const ENV_REFLECT_UP_GAIN: f32 = 1.588235; // spec env × mix(SkyGradientBot
 pub const ENV_INDOOR_FACES: &str = "rbxasset://textures/sky/indoor512_"; // + bk/dn/ft/lf/rt/up .tex: the indoor environment (PrefilteredEnvIndoorTexture; its irradiance × EnvironmentDiffuseScale is AmbientCube[6..11])
 // CB0[28].y in the captured HQ SurfaceAppearance and terrain draws.
 pub const ENV_SPEC_FADE: f32 = 1.0 / 1200.0;
+// How far away, in studs, sky reflections fade out at quality levels 1 to 21
+// (0 = no reflections). The first row is without
+// Lighting.PrioritizeLightingQuality and the second is with it. LightingStyle
+// doesn't change it. Measured in Studio 0.751, except the 1200s, which are
+// ENV_SPEC_FADE's distance (checks/parity/sky-reflections.md).
+pub const ENV_SPEC_REACH: [[f32; 21]; 2] = [
+    [0., 0., 0., 0., 0., 0., 0., 0., 15., 31., 57., 98., 158., 238., 350., 499., 688., 916., 1200., 1200., 1200.],
+    [0., 0., 0., 0., 0., 35., 72., 121., 177., 244., 319., 402., 498., 606., 708., 818., 936., 1070., 1200., 1200., 1200.],
+];
 // Screen-space ambient occlusion, as Studio's SSAO passes (
 // SSAODepthDownFS, SSAOFS, SSAOBlurX/YFS, SSAOCompositFS; LinearizeDepthFS;
 // setup). On by default in Studio's edit view (calibration: a white

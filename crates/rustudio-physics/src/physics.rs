@@ -46,6 +46,8 @@ use rustudio_core::mech::PhysicalProperties;
 use rustudio_core::body::{attachment_part, is_rigid_joint, joint_enabled, joint_frames, joint_parts};
 use rustudio_core::terrain;
 
+use crate::physics_mesh::MassProps;
+
 fn rv(v: Vec3) -> rp::Vector {
     rp::Vector::new(v.x, v.y, v.z)
 }
@@ -257,8 +259,9 @@ pub fn studio_part_mass(d: &Document, r: Ref) -> Option<crate::solver::mass::Par
 }
 
 /// Authored mesh/union mass properties (`UnscaledVolume`, `UnscaledCofm`,
-/// `UnscaledVolInertiaDiags`, `UnscaledVolInertiaOffDiags`) scaled from
-/// `InitialSize` to current `Size` by `solver::mass::scale`.
+/// `UnscaledVolInertiaDiags`, `UnscaledVolInertiaOffDiags`, else those of
+/// older collision data, as in Studio) scaled from `InitialSize` to current
+/// `Size` by `solver::mass::scale`.
 fn unscaled_mesh_mass(
     d: &Document,
     r: Ref,
@@ -272,18 +275,26 @@ fn unscaled_mesh_mass(
     if !rho.is_finite() || rho <= 0.0 {
         return None;
     }
-    let vol = match d.prop(r, "UnscaledVolume") {
-        Some(Variant::Float32(v)) => v,
-        Some(Variant::Float64(v)) => v as f32,
-        _ => return None,
+    let own = || {
+        let volume = match d.prop(r, "UnscaledVolume")? {
+            Variant::Float32(v) => v,
+            Variant::Float64(v) => v as f32,
+            _ => return None,
+        };
+        let own = MassProps {
+            volume,
+            cofm: vec3_of(d.prop(r, "UnscaledCofm")).unwrap_or(Vec3::ZERO),
+            inertia_diags: vec3_of(d.prop(r, "UnscaledVolInertiaDiags"))?,
+            inertia_off_diags: vec3_of(d.prop(r, "UnscaledVolInertiaOffDiags")).unwrap_or(Vec3::ZERO),
+        };
+        own.is_valid().then_some(own)
     };
-    if !vol.is_finite() || vol <= 1e-6 {
-        return None;
-    }
-    let cofm = vec3_of(d.prop(r, "UnscaledCofm")).unwrap_or(Vec3::ZERO);
-    let diag = vec3_of(d.prop(r, "UnscaledVolInertiaDiags"))?;
-    let off = vec3_of(d.prop(r, "UnscaledVolInertiaOffDiags")).unwrap_or(Vec3::ZERO);
-    if !cofm.is_finite() || !diag.is_finite() || !off.is_finite() {
+    let stored = || match crate::physics_mesh::of_part(d, r)? {
+        crate::physics_mesh::Geometry::Pieces(p) => p.mass,
+        crate::physics_mesh::Geometry::Block => None,
+    };
+    let MassProps { volume: vol, cofm, inertia_diags: diag, inertia_off_diags: off } = own().or_else(stored)?;
+    if vol <= 1e-6 {
         return None;
     }
     let initial = vec3_of(d.prop(r, "InitialSize"))
@@ -12669,9 +12680,9 @@ mod tests {
 
     #[test]
     fn pirate_island_ship_floats() {
-        let Some(home) = std::env::var_os("HOME") else { return };
-        let path = std::path::PathBuf::from(home).join(".cache/rustudio/templates/264719325/v53.rbxl");
+        let path = rustudio_core::paths::home().join(".cache/rustudio/templates/264719325/v53.rbxl");
         if !path.exists() {
+            rustudio_core::test_files::skip("the downloaded Pirate Island template");
             return;
         }
         let mut doc = Document::open(&path).expect("open Pirate Island template");

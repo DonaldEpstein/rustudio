@@ -470,6 +470,19 @@ pub fn share_channel(ch: u8) -> ShareChannel {
     ShareChannel(SHARE_CHANNEL.with(|c| c.replace(ch)))
 }
 
+/// What the GUI shares, for one of the tests that need it at a time and away
+/// from the other tests' (one that opens the in-game menu takes the others'
+/// clicks).
+#[cfg(test)]
+pub(crate) fn own_share() -> impl Drop {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    struct Own(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>, #[allow(dead_code)] ShareChannel);
+    impl Drop for Own {
+        fn drop(&mut self) {}
+    }
+    Own(ONE.lock().unwrap_or_else(|e| e.into_inner()), share_channel(2))
+}
+
 pub struct ShareChannel(u8);
 
 impl Drop for ShareChannel {
@@ -1200,6 +1213,8 @@ struct Hit {
     painted: bool,
     /// True when this hit came from a `CoreGui` root (e.g. SettingsHub, Topbar).
     core: bool,
+    /// On a SurfaceGui, which takes clicks but not mouse movement.
+    surface: bool,
 }
 
 enum Img {
@@ -1334,7 +1349,7 @@ fn decode_off_thread(job: Box<dyn FnOnce() + Send>) {
         Mutex::new(tx)
     });
     if let Ok(tx) = pool.lock() {
-        let _ = tx.send(job);
+        let _ = tx.send(Box::new(rustudio_core::loading::counted(job)));
     }
 }
 
@@ -1506,6 +1521,8 @@ pub struct Gui {
     pressed: Option<(Ref, u8)>,
     /// Whether the pointer was over a sinking GuiObject on the last `input` call.
     last_over_sink: bool,
+    /// Whether `last_over_sink` was only because of a SurfaceGui.
+    last_sink_on_surface: bool,
     /// Whether the mouse wheel was over a sinking / scrolling GuiObject on the last `input` call.
     last_wheel_sunk: bool,
     /// The object being dragged with the left button.
@@ -1626,8 +1643,9 @@ pub struct Gui {
     root_boxes: rustc_hash::FxHashMap<Ref, Arc<[(Ref, GuiBox)]>>,
     /// ScreenGuis drawn as they were last frame (gui_input.rs `RootCache`).
     cache: rustc_hash::FxHashMap<Ref, input::RootCache>,
-    /// Model billboard anchors, invalidated through the document journal.
-    billboard_model_centers: HashMap<Ref, Option<Vec3>>,
+    /// Model adornees' boxes (`billboard_model_box`), invalidated through the
+    /// document journal.
+    billboard_model_boxes: HashMap<Ref, Option<(rustudio_core::math::Xform, Vec3)>>,
     /// Workspace SurfaceGuis' own placement properties (gui_input.rs
     /// `SurfaceSpec`), invalidated through the document journal.
     surface_specs: rustc_hash::FxHashMap<Ref, input::SurfaceSpec>,
@@ -1883,11 +1901,6 @@ fn name_of(d: &Document, r: Ref) -> String {
         .unwrap_or_default()
 }
 
-/// Gradient colour and transparency at t (0..1) along a UIGradient.
-fn sample_gradient(d: &Document, g: Ref, t: f32) -> ([f32; 3], f32) {
-    sample_seqs(&eff_prop(d, g, "Color"), &eff_prop(d, g, "Transparency"), t)
-}
-
 /// Colour and transparency at t (0..1) of a UIGradient's Color and
 /// Transparency (read once by the caller).
 fn sample_seqs(color: &Option<Variant>, transparency: &Option<Variant>, t: f32) -> ([f32; 3], f32) {
@@ -1960,40 +1973,228 @@ fn grad_basis(rect: Rect, rot: f32, offset: [f32; 2]) -> (Pos2, egui::Vec2, f32)
     (center, dir, (2.0 * half_len).max(1e-3))
 }
 
-/// A UIGradient over a rect, owned (sampled into a table), for text glyphs
-/// and stroke paths whose colour callbacks outlive the walk's borrow.
-#[derive(Clone)]
-struct GradLut {
-    lut: Arc<Vec<([f32; 3], f32)>>,
-    center: Pos2,
-    dir: egui::Vec2,
-    inv_len: f32,
+/// The shape of a Radial (Enum.GradientType 1), Conical (2) or Elliptical (3)
+/// UIGradient, whose t is not linear over the plane.
+///
+/// Measured on issue #266's picture of Studio (100 px square Frames, Rotation
+/// and Offset 0): Radial and Elliptical run linearly from 0 at the centre to 1
+/// at the edges' midpoints and hold there; Conical runs linearly with the
+/// angle, clockwise from +x. From Roblox's reference (GradientType,
+/// UIGradient.Offset): Radial's radius is (width + height) / 4, Elliptical's
+/// radii half the width and height, its axes turned by Rotation; Conical
+/// starts at Rotation; Offset moves the centre by a share of the size.
+/// Estimated: that an Elliptical's radii stay those of the unrotated box when
+/// Rotation turns it.
+struct GradCurve {
+    conical: bool,
+    /// Rows of the map from pixels off the centre to the gradient's own
+    /// space, where t is the length, or the angle from +x (Conical).
+    to: [egui::Vec2; 2],
+    /// Columns of its inverse.
+    from: [egui::Vec2; 2],
+    /// The angles (turns, 0 to 1) a mesh is cut along.
+    rays: Vec<f32>,
 }
 
-impl GradLut {
-    const STEPS: usize = 256;
-    fn new(d: &Document, g: Ref, rect: Rect) -> GradLut {
-        let rot = num(d, g, "Rotation", 0.0).to_radians();
-        let offset = vec2(d, g, "Offset", [0.0, 0.0]);
-        let (center, dir, full_len) = grad_basis(rect, rot, offset);
-        GradLut {
-            lut: Arc::new((0..Self::STEPS).map(|i| sample_gradient(d, g, i as f32 / (Self::STEPS - 1) as f32)).collect()),
-            center,
-            dir,
-            inv_len: 1.0 / full_len,
+/// A piece of a triangle being cut: each corner with its place in the
+/// gradient's space.
+#[derive(Clone, Copy)]
+struct CurvePiece {
+    v: [(Vertex, egui::Vec2); 8],
+    n: usize,
+}
+
+impl CurvePiece {
+    /// The part where `side` (linear over the piece) is 0 or more.
+    fn clip(&self, side: impl Fn(egui::Vec2) -> f32) -> CurvePiece {
+        let mut out = CurvePiece { v: [(Vertex::default(), egui::Vec2::ZERO); 8], n: 0 };
+        let mut push = |c: (Vertex, egui::Vec2)| {
+            if out.n < out.v.len() {
+                out.v[out.n] = c;
+                out.n += 1;
+            }
+        };
+        for i in 0..self.n {
+            let (a, b) = (self.v[i], self.v[(i + 1) % self.n]);
+            let (sa, sb) = (side(a.1), side(b.1));
+            if sa >= 0.0 {
+                push(a);
+            }
+            if (sa < 0.0) != (sb < 0.0) && sa != 0.0 && sb != 0.0 {
+                // (from the same end on both sides of a shared edge, so
+                // neighbours meet without a crack)
+                let (a, b, sa, sb) = if (a.0.pos.x, a.0.pos.y) <= (b.0.pos.x, b.0.pos.y) { (a, b, sa, sb) } else { (b, a, sb, sa) };
+                let k = sa / (sa - sb);
+                push((lerp_vertex(&a.0, &b.0, k), a.1 + (b.1 - a.1) * k));
+            }
         }
+        out
     }
-    fn at(&self, p: Pos2) -> ([f32; 3], f32) {
-        let dp = p - self.center;
-        let t = ((dp.x * self.dir.x + dp.y * self.dir.y) * self.inv_len + 0.5).clamp(0.0, 1.0);
-        self.lut[(t * (Self::STEPS - 1) as f32).round() as usize]
+}
+
+/// A turn (0 to 1) as a direction.
+fn turn_dir(turn: f32) -> egui::Vec2 {
+    egui::Vec2::angled(turn * std::f32::consts::TAU)
+}
+
+/// Adds a convex polygon to `out`, each corner coloured by `color(vertex, a
+/// point where the gradient has that corner's value)`.
+fn push_poly(out: &mut Mesh, poly: &[(Vertex, Pos2)], color: impl Fn(&Vertex, Pos2) -> Color32) {
+    if poly.len() < 3 {
+        return;
     }
-    /// A premultiplied colour times the gradient at p.
-    fn tint(&self, p: Pos2, c: Color32) -> Color32 {
-        let (g, t) = self.at(p);
-        let k = 1.0 - t;
-        let m = |x: u8, f: f32| (x as f32 * f * k).round().clamp(0.0, 255.0) as u8;
-        Color32::from_rgba_premultiplied(m(c.r(), g[0]), m(c.g(), g[1]), m(c.b(), g[2]), m(c.a(), 1.0))
+    let base = out.vertices.len() as u32;
+    out.vertices.extend(poly.iter().map(|(v, at)| Vertex { color: color(v, *at), ..*v }));
+    for k in 1..poly.len() as u32 - 1 {
+        out.indices.extend_from_slice(&[base, base + k, base + k + 1]);
+    }
+}
+
+impl GradCurve {
+    /// About how many pixels t = 0 to 1 spans, where it spans most.
+    fn length(kind: u32, rect: Rect) -> f32 {
+        let (w, h) = (rect.width(), rect.height());
+        (match kind {
+            1 => (w + h) * 0.25,
+            2 => w.hypot(h) * std::f32::consts::PI,
+            _ => w.max(h) * 0.5,
+        })
+        .max(1e-3)
+    }
+
+    /// `cuts` are the gradient's (`Grad::cuts`); a Conical one has them as rays.
+    fn new(
+        kind: u32,
+        rect: Rect,
+        rot: f32,
+        cuts: &mut Vec<f32>,
+        sample: impl Fn(f32) -> ([f32; 3], f32),
+    ) -> Option<GradCurve> {
+        let (radii, rot) = match kind {
+            1 => (egui::Vec2::splat(Self::length(1, rect)), 0.0),
+            2 => (egui::Vec2::splat(1.0), rot),
+            3 => ((rect.size() * 0.5).max(egui::Vec2::splat(1e-3)), rot),
+            _ => return None,
+        };
+        let (s, c) = rot.sin_cos();
+        let conical = kind == 2;
+        let mut rays = Vec::new();
+        if conical {
+            // Between two rays the colour runs across the wedge, not quite with
+            // the angle: wedges of at most 2 steps of 255, and an eighth turn.
+            for w in cuts.windows(2) {
+                let ((c0, a0), (c1, a1)) = (sample(w[0]), sample(w[1]));
+                let most = (0..3).map(|i| (c1[i] - c0[i]).abs()).fold((a1 - a0).abs(), f32::max);
+                let n = (most * 127.5).max((w[1] - w[0]) * 8.0).ceil().max(1.0) as usize;
+                rays.extend((0..n).map(|i| w[0] + (w[1] - w[0]) * i as f32 / n as f32));
+            }
+            rays.push(1.0);
+            cuts.clear();
+        } else {
+            // The circles are drawn as polygons at most a quarter px inside them.
+            let sag = (0.25 / radii.max_elem()).min(0.5);
+            let n = (std::f32::consts::PI / (1.0 - sag).acos()).ceil().clamp(16.0, 128.0) as usize;
+            rays.extend((0..=n).map(|i| i as f32 / n as f32));
+        }
+        Some(GradCurve {
+            conical,
+            to: [egui::vec2(c, s) / radii.x, egui::vec2(-s, c) / radii.y],
+            from: [egui::vec2(c, s) * radii.x, egui::vec2(-s, c) * radii.y],
+            rays,
+        })
+    }
+
+    fn key(&self) -> (bool, [u32; 4]) {
+        let [a, b] = self.to;
+        (self.conical, [a.x, a.y, b.x, b.y].map(f32::to_bits))
+    }
+
+    fn turn(q: egui::Vec2) -> f32 {
+        (q.y.atan2(q.x) / std::f32::consts::TAU).rem_euclid(1.0)
+    }
+
+    /// t at `dp` pixels off the centre.
+    fn t(&self, dp: egui::Vec2) -> f32 {
+        let q = egui::vec2(self.to[0].dot(dp), self.to[1].dot(dp));
+        if self.conical { Self::turn(q) } else { q.length() }
+    }
+
+    /// Cuts a triangle into convex pieces over which the colour is as good as
+    /// linear: wedges between `rays`, and for Radial and Elliptical, where t
+    /// is taken as linear across such a wedge, along `cuts`. Each corner comes
+    /// with a point where the gradient has its value in that piece (the
+    /// corner itself won't do on Conical's seam, where t is both 0 and 1, nor
+    /// at its centre, where it is everything).
+    fn cut(&self, tri: [Vertex; 3], center: Pos2, cuts: &[f32], emit: &mut dyn FnMut(&[(Vertex, Pos2)])) {
+        let mut whole = CurvePiece { v: [(Vertex::default(), egui::Vec2::ZERO); 8], n: 3 };
+        for (slot, v) in whole.v.iter_mut().zip(tri) {
+            let dp = v.pos - center;
+            *slot = (v, egui::vec2(self.to[0].dot(dp), self.to[1].dot(dp)));
+        }
+        let q = [whole.v[0].1, whole.v[1].1, whole.v[2].1];
+        let cross = |a: egui::Vec2, b: egui::Vec2| a.x * b.y - a.y * b.x;
+        if cross(q[1] - q[0], q[2] - q[0]) == 0.0 {
+            return;
+        }
+        // The angles the triangle spans: all of them around the centre, else
+        // less than half a turn, taken from its first corner.
+        let edge = [cross(q[0], q[1]), cross(q[1], q[2]), cross(q[2], q[0])];
+        let around = edge.iter().all(|&e| e >= 0.0) || edge.iter().all(|&e| e <= 0.0);
+        let (lo, hi) = if around {
+            (0.0, 1.0)
+        } else {
+            let first = Self::turn(q[0]);
+            let off = [0.0, 1.0, 2.0].map(|i| {
+                let d = Self::turn(q[i as usize]) - first;
+                d - d.round()
+            });
+            (first + off[0].min(off[1]).min(off[2]), first + off[0].max(off[1]).max(off[2]))
+        };
+        let at = |q: egui::Vec2| center + self.from[0] * q.x + self.from[1] * q.y;
+        let mut poly = [(Vertex::default(), Pos2::ZERO); 8];
+        for ray in self.rays.windows(2) {
+            let (a, b) = (ray[0], ray[1]);
+            if ![-1.0, 0.0, 1.0].iter().any(|k| a + k < hi && b + k > lo) {
+                continue;
+            }
+            let (da, db) = (turn_dir(a), turn_dir(b));
+            let wedge = whole.clip(|q| cross(da, q)).clip(|q| cross(q, db));
+            if wedge.n < 3 {
+                continue;
+            }
+            let mid = 0.5 * (a + b);
+            if self.conical {
+                // (kept off the rays themselves: rounding must not cross the seam)
+                let inside = 0.01 * (b - a).min(1e-3);
+                for (o, (v, q)) in poly.iter_mut().zip(&wedge.v[..wedge.n]) {
+                    let turn = if q.length() < 1e-2 {
+                        mid
+                    } else {
+                        let d = Self::turn(*q) - mid;
+                        (mid + d - d.round()).clamp(a + inside, b - inside)
+                    };
+                    *o = (*v, at(turn_dir(turn) * 100.0));
+                }
+                emit(&poly[..wedge.n]);
+                continue;
+            }
+            let axis = turn_dir(mid);
+            let along = axis / (std::f32::consts::PI * (b - a)).cos();
+            let ts = || wedge.v[..wedge.n].iter().map(|c| c.1.dot(along));
+            let (least, most) = (ts().fold(f32::MAX, f32::min), ts().fold(f32::MIN, f32::max));
+            let mut band = |piece: &CurvePiece| {
+                for (o, (v, q)) in poly.iter_mut().zip(&piece.v[..piece.n]) {
+                    *o = (*v, at(axis * q.dot(along).max(0.0)));
+                }
+                emit(&poly[..piece.n]);
+            };
+            let mut rest = wedge;
+            for &cut in cuts.iter().filter(|&&k| k > least && k < most) {
+                band(&rest.clip(|q| cut - q.dot(along)));
+                rest = rest.clip(|q| q.dot(along) - cut);
+            }
+            band(&rest);
+        }
     }
 }
 
@@ -2046,7 +2247,7 @@ fn recolor_galley_grad(
             !color_starts.is_empty() && color_starts.iter().any(|&s| vi >= s as usize && vi < s as usize + 4)
         };
         let mesh = &mut row.visuals.mesh;
-        let needs_slice = grad.cuts.len() > 2 && {
+        let needs_slice = grad.curve.is_some() || grad.cuts.len() > 2 && {
             let mut any = false;
             for tri in mesh.indices.chunks_exact(3) {
                 let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
@@ -2115,6 +2316,14 @@ fn recolor_galley_grad(
             let (Some(a), Some(b), Some(c)) = (mesh.vertices.get(i0), mesh.vertices.get(i1), mesh.vertices.get(i2)) else {
                 continue;
             };
+            if let Some(curve) = &grad.curve {
+                curve.cut([*a, *b, *c], grad.center - off, &grad.cuts, &mut |poly| {
+                    push_poly(&mut out, poly, |v, at| {
+                        grad.tint(at + off, base_tint.unwrap_or(v.color))
+                    });
+                });
+                continue;
+            }
             let (ta, tb, tc) = (grad.t(a.pos + off), grad.t(b.pos + off), grad.t(c.pos + off));
             let (lo, hi) = (ta.min(tb).min(tc), ta.max(tb).max(tc));
             let first = grad.cuts.partition_point(|&k| k <= lo + 1e-4);
@@ -2221,6 +2430,7 @@ pub(super) struct GradGalleyKey {
     local_center: [u32; 2],
     dir: [u32; 2],
     inv_len: u32,
+    curve: Option<(bool, [u32; 4])>,
     base_tint: Option<Color32>,
     color: Option<Variant>,
     transparency: Option<Variant>,
@@ -2238,6 +2448,8 @@ struct Grad {
     /// are linear in t, so a mesh cut along them is exact (`Grad::mesh`);
     /// spans where both change are cut finer (`Grad::new`).
     cuts: Vec<f32>,
+    /// Radial, Elliptical and Conical (None: Linear).
+    curve: Option<GradCurve>,
 }
 
 impl Grad {
@@ -2249,6 +2461,7 @@ impl Grad {
         key.local_center == [qx as u32, qy as u32]
             && key.dir == [self.dir.x.to_bits(), self.dir.y.to_bits()]
             && key.inv_len == self.inv_len.to_bits()
+            && key.curve == self.curve.as_ref().map(GradCurve::key)
             && key.base_tint == base_tint
             && key.color == self.color
             && key.transparency == self.transparency
@@ -2262,6 +2475,7 @@ impl Grad {
             local_center: [qx as u32, qy as u32],
             dir: [self.dir.x.to_bits(), self.dir.y.to_bits()],
             inv_len: self.inv_len.to_bits(),
+            curve: self.curve.as_ref().map(GradCurve::key),
             base_tint,
             color: self.color.clone(),
             transparency: self.transparency.clone(),
@@ -2270,7 +2484,11 @@ impl Grad {
     fn new(d: &Document, g: Ref, rect: Rect) -> Grad {
         let rot = num(d, g, "Rotation", 0.0).to_radians();
         let offset = vec2(d, g, "Offset", [0.0, 0.0]);
-        let (center, dir, full_len) = grad_basis(rect, rot, offset);
+        let kind = enum_u32(eff_prop(d, g, "Type")).unwrap_or(0);
+        let (center, dir, mut full_len) = grad_basis(rect, rot, offset);
+        if (1..=3).contains(&kind) {
+            full_len = GradCurve::length(kind, rect);
+        }
         let (color, transparency) = (eff_prop(d, g, "Color"), eff_prop(d, g, "Transparency"));
         let mut cuts = vec![0.0, 1.0];
         if let Some(Variant::ColorSequence(s)) = &color {
@@ -2298,6 +2516,7 @@ impl Grad {
             fine.extend((1..n).map(|i| w[0] + (w[1] - w[0]) * i as f32 / n as f32));
         }
         fine.extend(cuts.last());
+        let curve = GradCurve::new(kind, rect, rot, &mut fine, |t| sample_seqs(&color, &transparency, t));
         Grad {
             color,
             transparency,
@@ -2305,11 +2524,15 @@ impl Grad {
             dir,
             inv_len: 1.0 / full_len,
             cuts: fine,
+            curve,
         }
     }
     /// The gradient position at p (unclamped; 0..1 across the gradient).
     fn t(&self, p: Pos2) -> f32 {
         let dp = p - self.center;
+        if let Some(c) = &self.curve {
+            return c.t(dp);
+        }
         (dp.x * self.dir.x + dp.y * self.dir.y) * self.inv_len + 0.5
     }
     fn at(&self, p: Pos2) -> ([f32; 3], f32) {
@@ -2362,6 +2585,15 @@ impl Grad {
     }
     fn mesh_with(&self, m: Mesh, paint: impl Fn(&Vertex) -> Vertex) -> Mesh {
         let mut out = Mesh::with_texture(m.texture_id);
+        if let Some(curve) = &self.curve {
+            for tri in m.indices.chunks_exact(3) {
+                let [Some(a), Some(b), Some(c)] = [0, 1, 2].map(|i| m.vertices.get(tri[i] as usize)) else { continue };
+                curve.cut([*a, *b, *c], self.center, &self.cuts, &mut |poly| {
+                    push_poly(&mut out, poly, |v, at| paint(&Vertex { pos: at, ..*v }).color);
+                });
+            }
+            return out;
+        }
         out.vertices.reserve(m.vertices.len());
         out.indices.reserve(m.indices.len());
         // Most triangles cross no cut: they keep their shared vertices,
@@ -4279,7 +4511,7 @@ fn fallback_fonts_ready(ctx: &egui::Context) -> Option<&'static [&'static [u8]]>
             let repaint = ctx.clone();
             let spawned = std::thread::Builder::new()
                 .name("rustudio-fonts".into())
-                .spawn(move || {
+                .spawn(rustudio_core::loading::counted(move || {
                     let g = rustudio_core::studio_vfs::generation();
                     let cg = rustudio_core::studio_content::generation();
                     let sr = rustudio_core::default_scripts::studio_dir().is_some();
@@ -4289,7 +4521,7 @@ fn fallback_fonts_ready(ctx: &egui::Context) -> Option<&'static [&'static [u8]]>
                     }
                     LOADING.store(false, std::sync::atomic::Ordering::Release);
                     repaint.request_repaint();
-                });
+                }));
             if spawned.is_err() {
                 LOADING.store(false, std::sync::atomic::Ordering::Release);
             }
@@ -4321,7 +4553,7 @@ impl Gui {
                     FaceLookup::Pending => 0.15,
                     FaceLookup::Missing => 1.0,
                 };
-                at.elapsed().as_secs_f32() >= delay && store.allows(&k.0)
+                rustudio_core::sim_clock::since(*at).as_secs_f32() >= delay && store.allows(&k.0)
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -4329,7 +4561,7 @@ impl Gui {
         for key in due {
             let lookup = face_file(store, &key.0, key.1, key.2, &self.fonts_failed);
             found |= matches!(lookup, FaceLookup::Ready(_));
-            self.faces.insert(key, (lookup, rustudio_core::time::Instant::now()));
+            self.faces.insert(key, (lookup, rustudio_core::sim_clock::now()));
         }
         found
     }
@@ -4396,11 +4628,11 @@ impl Gui {
         let key = font.clone();
         let lookup = match self.faces.get(&key) {
             Some((l @ FaceLookup::Ready(_), _)) => l.clone(),
-            Some((FaceLookup::Pending, at)) if at.elapsed().as_secs_f32() < 0.15 => FaceLookup::Pending,
-            Some((FaceLookup::Missing, at)) if at.elapsed().as_secs_f32() < 1.0 => FaceLookup::Missing,
+            Some((FaceLookup::Pending, at)) if rustudio_core::sim_clock::since(*at).as_secs_f32() < 0.15 => FaceLookup::Pending,
+            Some((FaceLookup::Missing, at)) if rustudio_core::sim_clock::since(*at).as_secs_f32() < 1.0 => FaceLookup::Missing,
             _ => {
                 let l = face_file(store, &font.0, font.1, font.2, &self.fonts_failed);
-                self.faces.insert(key, (l.clone(), rustudio_core::time::Instant::now()));
+                self.faces.insert(key, (l.clone(), rustudio_core::sim_clock::now()));
                 l
             }
         };
@@ -4428,13 +4660,20 @@ impl Gui {
             self.fonts_reset_gen = reset_gen;
         }
         if let Some((fam, ready)) = self.fonts.get_mut(&path) {
-            if *ready {
-                return fam.clone();
-            }
             if ctx.fonts(|f| f.definitions().families.contains_key(fam)) {
                 *ready = true;
                 return fam.clone();
             }
+            if *ready {
+                // It was bound and no longer is: `ctx.set_fonts` replaces the
+                // definitions at the next pass, after `text_fonts_reset`, so a
+                // face looked up in between was found in the old ones. What
+                // was laid out with it goes, and it is added again below.
+                self.fonts.remove(&path);
+                self.text_fit.clear_galleys();
+            }
+        }
+        if self.fonts.contains_key(&path) {
             self.no_cache = Some("font not ready");
             self.face_pending = true;
             ctx.request_repaint();
@@ -4498,11 +4737,11 @@ impl Gui {
                     let repaint = ctx.clone();
                     let spawned = std::thread::Builder::new()
                         .name("rustudio-font-prep".into())
-                        .spawn(move || {
+                        .spawn(rustudio_core::loading::counted(move || {
                             let ligs = parse_ttf_ligatures(&spawn_bytes);
                             let _ = tx.send((spawn_bytes, ligs));
                             repaint.request_repaint();
-                        });
+                        }));
                     if spawned.is_ok() {
                         self.fonts_preparing.insert(path, rx);
                         self.no_cache = Some("font parsing");
@@ -5713,16 +5952,19 @@ impl Gui {
     }
 
     /// The textures the renderer drew the ViewportFrames into.
-    pub fn set_vf_textures(&mut self, tex: impl Fn(Ref) -> Option<(egui::TextureId, [u32; 2])>) {
-        self.vf_tex.clear();
+    pub fn set_vf_textures(&mut self, tex: impl Fn(Ref) -> Option<(egui::TextureId, [u32; 2])>) -> bool {
+        let mut next = HashMap::with_capacity(self.vf_live.len());
         for &r in &self.vf_live {
             if let Some(t) = tex(r) {
-                self.vf_tex.insert(r, t);
+                next.insert(r, t);
             }
         }
+        let changed = next != self.vf_tex;
+        self.vf_tex = next;
         let live = &self.vf_live;
         self.vf_size.retain(|r, _| live.contains(r));
         self.vf_walked.retain(|r, _| live.contains(r));
+        changed
     }
 }
 
@@ -6800,6 +7042,7 @@ mod calibrate {
     fn oswald_width() {
         let path = rustudio_core::assets::content_dir().join("fonts/Oswald-Regular.ttf");
         let Ok(bytes) = std::fs::read(&path) else {
+            rustudio_core::test_files::skip("Roblox Studio's fonts");
             return;
         };
         let ctx = egui::Context::default();
@@ -6832,6 +7075,7 @@ mod calibrate {
     fn fallback_color_emoji_and_bidi_metrics() {
         let ss_path = rustudio_core::assets::content_dir().join("fonts/SourceSansPro-Regular.ttf");
         let Ok(ss_bytes) = std::fs::read(&ss_path) else {
+            rustudio_core::test_files::skip("Roblox Studio's fonts");
             return;
         };
         let ctx = egui::Context::default();
@@ -7411,25 +7655,30 @@ static MEASURE_PPP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 /// behaviour: a miss lays the text out as before).
 const MEASURED_MAX: usize = 4096;
 
+/// Whether every named family in `job` is bound in `defs`.
+pub(super) fn job_is_bound(defs: &egui::FontDefinitions, job: &egui::text::LayoutJob) -> bool {
+    job.sections.iter().all(|s| {
+        let family = &s.format.font_id.family;
+        !matches!(family, FontFamily::Name(_)) || defs.families.contains_key(family)
+    })
+}
+
+/// Puts egui's default font in place of every family of `job` that isn't
+/// bound in `defs` (still loading, missing, failed, or dropped by a
+/// `ctx.set_fonts`): epaint panics on one (`FontsImpl::font`).
+pub(super) fn bind_job(defs: &egui::FontDefinitions, job: &mut egui::text::LayoutJob) {
+    for sec in &mut job.sections {
+        let family = &mut sec.format.font_id.family;
+        if matches!(family, FontFamily::Name(_)) && !defs.families.contains_key(family) {
+            *family = FontFamily::Proportional;
+        }
+    }
+}
+
 /// `ctx.fonts_mut(|f| f.layout_job(job))` for a read outside the walk.
 fn measured_layout(ctx: &egui::Context, mut job: egui::text::LayoutJob) -> Arc<egui::Galley> {
     use std::sync::atomic::Ordering;
-    // Defense-in-depth: if `ctx.set_fonts(...)` replaced egui's font definitions
-    // before dynamically registered `rbx:*` families were re-added, never pass an
-    // unbound `FontFamily::Name` into epaint (which panics in `FontsImpl::font`).
-    let has_named = job.sections.iter().any(|s| matches!(s.format.font_id.family, FontFamily::Name(_)));
-    if has_named {
-        ctx.fonts(|f| {
-            let defs = f.definitions();
-            for sec in &mut job.sections {
-                if matches!(sec.format.font_id.family, FontFamily::Name(_))
-                    && !defs.families.contains_key(&sec.format.font_id.family)
-                {
-                    sec.format.font_id.family = FontFamily::Proportional;
-                }
-            }
-        });
-    }
+    ctx.fonts(|f| bind_job(f.definitions(), &mut job));
     let key = egui::epaint::util::hash(&job);
     let generation = MEASURE_GEN.load(Ordering::Acquire);
     {
@@ -7777,6 +8026,49 @@ mod unbound_font_tests {
         let galley = measured_layout(&ctx, job);
         assert!(galley.rect.width() > 0.0);
     }
+
+    /// A font reset takes effect a pass after it is asked for: a face looked
+    /// up in between is found in the old definitions and gone from the new.
+    #[test]
+    fn a_face_dropped_by_a_font_reset_falls_back_then_returns() {
+        // (any TrueType font does: the family's file is served from memory)
+        let bytes = egui::FontDefinitions::default().font_data.into_values().next().expect("egui's font");
+        let pid = std::process::id();
+        // (served from memory, but parsed as a cloud asset: `asset_ref`)
+        let face = format!("rbxtemp://roblox.com/unbound-{pid}?id=1");
+        let json = format!("rbxtemp://rustudio/unbound-{pid}.json");
+        rustudio_core::assets::register_generated(&face, bytes.font.to_vec());
+        rustudio_core::assets::register_generated(
+            &json,
+            format!(r#"{{"faces":[{{"name":"Regular","weight":400,"style":"normal","assetId":"{face}"}}]}}"#).into_bytes(),
+        );
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let mut store = AssetStore::default();
+        let font = (json.clone(), 400, false);
+        let bound = FontFamily::Name(format!("rbx:{face}").into());
+        // One frame drawing a label in `font`; the family it got.
+        let mut frame = |reset: bool| {
+            let mut fam = FontFamily::Proportional;
+            ctx.run_ui(Default::default(), |ui| {
+                if reset {
+                    ui.ctx().set_fonts(egui::FontDefinitions::default());
+                }
+                fam = gui.family(ui.ctx(), &mut store, &font);
+                ui.ctx().fonts_mut(|f| f.row_height(&egui::FontId::new(20.0, fam.clone())));
+            })
+            .textures_delta
+            .clear();
+            fam
+        };
+        let until_bound = |frame: &mut dyn FnMut(bool) -> FontFamily| (0..8).any(|_| frame(false) == bound);
+        assert!(until_bound(&mut frame), "the face is drawn once registered");
+        assert_eq!(frame(true), bound, "the old definitions last until the next pass");
+        assert_eq!(frame(false), FontFamily::Proportional, "stands in while the face is added again");
+        assert!(until_bound(&mut frame), "the real face comes back");
+        rustudio_core::assets::unregister_generated(&face);
+        rustudio_core::assets::unregister_generated(&json);
+    }
 }
 
 #[cfg(test)]
@@ -7895,6 +8187,109 @@ mod ui_fix_tests {
         );
     }
 
+    /// A UIGradient of `kind` (Enum.GradientType), black to white.
+    fn typed_gradient(kind: u32, rot: f32, offset: [f32; 2]) -> (Document, Ref) {
+        let mut doc = Document::new_place();
+        let g = doc.dom.insert(
+            doc.dom.root_ref(),
+            InstanceBuilder::new("UIGradient")
+                .with_property("Type", rbx_dom_weak::types::Enum::from_u32(kind))
+                .with_property("Rotation", rot)
+                .with_property("Offset", rbx_dom_weak::types::Vector2::new(offset[0], offset[1]))
+                .with_property("Color", ColorSequence {
+                    keypoints: vec![
+                        ColorSequenceKeypoint::new(0.0, Color3::new(0.0, 0.0, 0.0)),
+                        ColorSequenceKeypoint::new(1.0, Color3::new(1.0, 1.0, 1.0)),
+                    ],
+                }),
+        );
+        (doc, g)
+    }
+
+    /// What the GPU draws of `m` at `p`: the red its triangles interpolate.
+    fn drawn_red(m: &Mesh, p: Pos2) -> Option<f32> {
+        m.indices.chunks_exact(3).find_map(|t| {
+            let [a, b, c] = [0, 1, 2].map(|i| m.vertices[t[i] as usize]);
+            let cross = |a: Pos2, b: Pos2, c: Pos2| (b - a).x * (c - a).y - (b - a).y * (c - a).x;
+            let area = cross(a.pos, b.pos, c.pos);
+            if area.abs() < 1e-6 {
+                return None;
+            }
+            let k = [cross(p, b.pos, c.pos) / area, cross(a.pos, p, c.pos) / area, cross(a.pos, b.pos, p) / area];
+            k.iter().all(|&k| k >= -1e-4).then(|| {
+                k[0] * a.color.r() as f32 + k[1] * b.color.r() as f32 + k[2] * c.color.r() as f32
+            })
+        })
+    }
+
+    /// Radial, Conical and Elliptical as Studio draws them (issue #266's
+    /// picture; Roblox's reference for the sizes and Rotation), sampled off the
+    /// drawn triangles of a plain two-triangle box.
+    #[test]
+    fn ui_gradient_types_draw_their_shape() {
+        let rect = Rect::from_min_size(Pos2::new(700.0, 300.0), egui::vec2(200.0, 100.0));
+        let c = rect.center();
+        let at = |x: f32, y: f32| c + egui::vec2(x, y);
+        let white = |r: Rect| {
+            let mut m = Mesh::default();
+            m.add_colored_rect(r, Color32::WHITE);
+            m
+        };
+        let check = |kind: u32, rot: f32, offset: [f32; 2], points: &[(Pos2, f32)]| {
+            let (doc, g) = typed_gradient(kind, rot, offset);
+            let gr = Grad::new(&doc, g, rect);
+            let m = gr.mesh(white(rect), &|p| {
+                let (c, _) = gr.at(p);
+                rgba(c, 1.0)
+            });
+            assert!(m.vertices.len() < 2000, "type {kind}: {} vertices", m.vertices.len());
+            for &(p, t) in points {
+                let red = drawn_red(&m, p).unwrap_or_else(|| panic!("type {kind}: nothing drawn at {p:?}"));
+                assert!((red - 255.0 * t).abs() < 4.0, "type {kind} rot {rot} at {:?}: {red}, not {}", p - c, 255.0 * t);
+            }
+        };
+        // Linear, for reference: left to right.
+        check(0, 0.0, [0.0; 2], &[(at(-50.0, 20.0), 0.25), (at(50.0, -20.0), 0.75)]);
+        // Radial: a circle of radius (200 + 100) / 4 = 75, whatever Rotation.
+        for rot in [0.0, 30.0] {
+            check(1, rot, [0.0; 2], &[(at(0.0, 0.0), 0.0), (at(37.5, 0.0), 0.5), (at(0.0, 45.0), 0.6), (at(-36.0, 27.0), 0.6), (at(90.0, 0.0), 1.0)]);
+        }
+        check(1, 0.0, [0.25, 0.0], &[(at(50.0, 0.0), 0.0), (at(12.5, 0.0), 0.5)]);
+        // Elliptical: reaches 1 at the edges' midpoints.
+        check(3, 0.0, [0.0; 2], &[(at(0.0, 0.0), 0.0), (at(50.0, 0.0), 0.5), (at(0.0, 25.0), 0.5), (at(-60.0, 40.0), 1.0), (at(30.0, -20.0), 0.5)]);
+        // ... with its axes turned: the long one now down the box.
+        check(3, 90.0, [0.0; 2], &[(at(0.0, 40.0), 0.4), (at(25.0, 0.0), 0.5)]);
+        // Conical: clockwise from +x, the last colour meeting the first there.
+        check(2, 0.0, [0.0; 2], &[(at(40.0, 0.6), 0.0), (at(30.0, 30.0), 0.125), (at(0.0, 30.0), 0.25), (at(-60.0, 0.0), 0.5), (at(0.0, -30.0), 0.75), (at(40.0, -0.6), 1.0)]);
+        // ... from Rotation on.
+        check(2, 90.0, [0.0; 2], &[(at(-60.0, 0.0), 0.25), (at(0.0, -30.0), 0.5), (at(60.0, 0.0), 0.75)]);
+    }
+
+    /// Glyphs under a Radial gradient are coloured by their distance.
+    #[test]
+    fn text_takes_a_radial_gradient() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let job = egui::text::LayoutJob::simple_singleline("MMMMMMMM".into(), egui::FontId::proportional(40.0), Color32::WHITE);
+            let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
+            let rect = Rect::from_min_size(Pos2::ZERO, galley.size());
+            let (doc, g) = typed_gradient(1, 0.0, [0.0; 2]);
+            let grad = Grad::new(&doc, g, rect);
+            let colored = recolor_galley_grad(&galley, Pos2::ZERO, &grad, Some(Color32::WHITE));
+            let radius = (rect.width() + rect.height()) * 0.25;
+            let mut seen = [false; 2];
+            for pr in &colored.rows {
+                for v in &pr.row.visuals.mesh.vertices {
+                    let t = ((v.pos + pr.pos.to_vec2() - rect.center()).length() / radius).min(1.0);
+                    seen[usize::from(t > 0.8)] |= !(0.2..=0.8).contains(&t);
+                    assert!((v.color.r() as f32 - 255.0 * t).abs() < 6.0, "t {t}: {:?}", v.color);
+                }
+            }
+            assert_eq!(seen, [true; 2]);
+        });
+        out.textures_delta.clear();
+    }
+
     #[test]
     fn face_file_does_not_poison_cache_when_family_initially_unavailable() {
         let mut store = AssetStore::default();
@@ -7935,7 +8330,7 @@ mod ui_fix_tests {
             && rustudio_core::assets::resolve("rbxasset://fonts/FredokaOne-Regular.ttf", None)
                 .is_some_and(|p| p.is_file());
         if !has_fredoka {
-            eprintln!("no Studio FredokaOne font installed: test skipped");
+            rustudio_core::test_files::skip("Roblox Studio's fonts");
             return;
         }
         let ctx = egui::Context::default();

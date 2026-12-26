@@ -287,6 +287,9 @@ pub struct Document {
     /// (`Name`, `Tags`, `Interactable`, `StyleSheet`) change (excluding
     /// `StyleRule` rule/token edits, which defer to the next PreRender pass).
     pub selector_revision: u64,
+    /// Bumped when a part's `PhysicsData` or an entry of the CSG dictionaries
+    /// changes (the collision geometry found for a part is kept against it).
+    pub physics_data_revision: u64,
     journal: Journal,
     /// ChangeHistoryService's state (doc_history.rs).
     history: history::History,
@@ -713,21 +716,45 @@ pub fn db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
             });
             folder.default_properties.entry("IconTint").or_insert(black);
         }
+        // A mesh part or union without mass values of its own has NaN in
+        // Studio: its mass then comes from its collision data or its box.
+        let unknown = Vector3::new(f32::NAN, f32::NAN, f32::NAN);
+        for (name, default) in [
+            ("UnscaledVolume", Variant::Float32(f32::NAN)),
+            ("UnscaledCofm", Variant::Vector3(unknown)),
+            ("UnscaledVolInertiaDiags", Variant::Vector3(unknown)),
+            ("UnscaledVolInertiaOffDiags", Variant::Vector3(unknown)),
+        ] {
+            for class in db.classes.values_mut() {
+                if let Some(value) = class.default_properties.get_mut(name) {
+                    *value = default.clone();
+                }
+            }
+        }
         db
     })
 }
 
 /// Whether `class` is a known, instantiable Roblox class (present in the
-/// reflection database and carrying neither `NotCreatable` nor `Service`).
+/// reflection database, or for classes newer than it in the API dump, and
+/// carrying neither `NotCreatable` nor `Service`).
 ///
 /// Services and `NotCreatable` classes exist only when created by the engine
 /// (such as top-level `DataModel` services or `StarterPlayerScripts`) and
 /// cannot be instantiated via `Instance.new` or Team Create replication.
 pub fn is_creatable_class(class: &str) -> bool {
     use rbx_reflection::ClassTag;
-    db().classes.get(class).is_some_and(|c| {
-        !c.tags.contains(&ClassTag::NotCreatable) && !c.tags.contains(&ClassTag::Service)
-    })
+    match db().classes.get(class) {
+        Some(c) => !c.tags.contains(&ClassTag::NotCreatable) && !c.tags.contains(&ClassTag::Service),
+        // `creatable` is false for services too.
+        None => crate::api::get().and_then(|a| a.classes.get(class)).is_some_and(|c| c.creatable),
+    }
+}
+
+/// Whether `class` is present in Roblox's reflection database or API dump.
+pub fn is_known_class(class: &str) -> bool {
+    db().classes.contains_key(class)
+        || crate::api::get().is_some_and(|a| a.classes.contains_key(class))
 }
 
 /// Reflection database sanitized for `rbx_binary` serialization.
@@ -990,6 +1017,16 @@ fn untyped_text(inst: &rbx_dom_weak::Instance) -> Vec<(Ustr, Variant)> {
     inst.properties.iter().filter_map(text).collect()
 }
 
+/// A union or MeshPart of an older file: its collision data is in PhysicsData,
+/// which Studio uses only while PhysicalConfigData is empty. The class default
+/// of the latter is a box, so it must not stand in for the missing value.
+fn has_only_physics_data(inst: &rbx_dom_weak::Instance) -> bool {
+    matches!(
+        inst.properties.get(&crate::ukey!("PhysicsData")),
+        Some(Variant::BinaryString(b)) if !AsRef::<[u8]>::as_ref(b).is_empty()
+    ) && !inst.properties.contains_key(&crate::ukey!("PhysicalConfigData"))
+}
+
 fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(WeakDom, Vec<Ref>)> {
     static KEYS: std::sync::OnceLock<[Ustr; 4]> = std::sync::OnceLock::new();
     let keys = *KEYS.get_or_init(|| DECAL_VIEWS.map(ustr));
@@ -998,6 +1035,10 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
     let mut decals = Vec::new();
     let mut upgrade_unions = Vec::new();
     let mut texts = Vec::new();
+    let mut mesh_sizes = Vec::new();
+    let mut physics_data = Vec::new();
+    let mut config_data = false;
+    let mut known_meshes = std::collections::HashMap::new();
     let packages = crate::ukey!("Packages");
     let mut nested_packages = Vec::new();
     let mut colors = false;
@@ -1038,11 +1079,21 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
             if needs_solid_mesh_upgrade(inst) {
                 upgrade_unions.push(cur);
             }
+            // Roblox draws a MeshPart at Size / InitialSize: without the
+            // latter, a mesh whose id was typed in shows as a huge box.
+            if let Some(size) = crate::mesh::missing_initial_size(inst, &mut known_meshes) {
+                mesh_sizes.push((cur, size));
+            }
             if xml {
                 let found = untyped_text(inst);
                 if !found.is_empty() {
                     texts.push((cur, found));
                 }
+            } else {
+                if has_only_physics_data(inst) {
+                    physics_data.push(cur);
+                }
+                config_data = config_data || inst.properties.contains_key(&crate::ukey!("PhysicalConfigData"));
             }
             colors = colors || has_legacy_color(inst);
             for &child in inst.children().iter().rev() {
@@ -1050,13 +1101,19 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
             }
         }
     }
+    if !config_data {
+        // No instance has the property, so the file won't either.
+        physics_data.clear();
+    }
     if !skipped_roots
+        && physics_data.is_empty()
         && non_archivable_descendants.is_empty()
         && !colors
         && decals.is_empty()
         && nested_packages.is_empty()
         && upgrade_unions.is_empty()
         && texts.is_empty()
+        && mesh_sizes.is_empty()
     {
         return None;
     }
@@ -1081,6 +1138,17 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
     }
     if colors {
         normalize_color3_types_for_refs(&mut clean, &roots);
+    }
+    for (r, size) in mesh_sizes {
+        if let Some(inst) = map.get(&r).and_then(|&mapped| clean.get_by_ref_mut(mapped)) {
+            inst.properties.insert(crate::ukey!("InitialSize"), Variant::Vector3(crate::math::rv3(size)));
+        }
+    }
+    for r in physics_data {
+        if let Some(inst) = map.get(&r).and_then(|&mapped| clean.get_by_ref_mut(mapped)) {
+            let empty = rbx_dom_weak::types::SharedString::new(Vec::new());
+            inst.properties.insert(crate::ukey!("PhysicalConfigData"), Variant::SharedString(empty));
+        }
     }
     for (r, values) in texts {
         if let Some(inst) = map.get(&r).and_then(|&mapped| clean.get_by_ref_mut(mapped)) {
@@ -1866,7 +1934,8 @@ pub fn is_singleton(class: &str) -> bool {
 /// serializable geometry classes such as `UnionOperation`, `NegateOperation`,
 /// `IntersectOperation`, and `MeshPart` are preserved.
 pub fn is_model_deserializable(class: &str) -> bool {
-    !is_singleton(class)
+    is_known_class(class)
+        && !is_singleton(class)
         && !matches!(
             class,
             "DataModel"
@@ -2135,6 +2204,7 @@ impl Document {
             place_attributes_revision: 0,
             style_revision: 0,
             selector_revision: 0,
+            physics_data_revision: 0,
             journal: Journal {
                 base: 0,
                 marks: Vec::new(),
@@ -2218,6 +2288,9 @@ impl Document {
             self.icon_revision = self.icon_revision.wrapping_add(1);
         } else if s == "Attributes" && !in_unsaved {
             self.place_attributes_revision += 1;
+        }
+        if s == "PhysicsData" || matches!(s, "Name" | "Value") && class == Some("BinaryStringValue") {
+            self.physics_data_revision += 1;
         }
         let mark = Mark::Prop(r, name);
         if matches!(s, "Name" | "Tags" | "Interactable" | "StyleSheet") {
@@ -2452,9 +2525,11 @@ impl Document {
         self.tree_revision += 1;
         self.selector_revision += 1;
         self.structure_revision += 1;
-        let is_local_only = in_unsaved
-            || in_plugin
-            || self.dom.get_by_ref(r).is_some_and(|i| i.class.as_str() == "Camera");
+        let class = self.dom.get_by_ref(r).map(|i| i.class.as_str());
+        if matches!(class, Some("BinaryStringValue" | "CSGDictionaryService" | "NonReplicatedCSGDictionaryService")) {
+            self.physics_data_revision += 1;
+        }
+        let is_local_only = in_unsaved || in_plugin || class == Some("Camera");
         if !is_local_only {
             self.place_revision = self.place_revision.wrapping_add(1);
         }
@@ -2510,6 +2585,7 @@ impl Document {
 
     fn reset_general_marks(&mut self) {
         self.revision += 1;
+        self.physics_data_revision += 1;
         self.tree_revision += 1;
         self.place_tree_revision += 1;
         self.place_attributes_revision += 1;
@@ -3885,15 +3961,17 @@ impl Document {
             match rbx_xml::from_reader(Cursor::new(clean.as_ref()), options.clone()) {
                 Ok(dom) => dom,
                 Err(first_err) => {
-                    if let Some(fixed) = normalize_xml_struct_properties(clean.as_ref()) {
-                        match rbx_xml::from_reader(Cursor::new(&fixed), options) {
-                            Ok(dom) => dom,
-                            Err(retry_err) => {
-                                return Err(format!("{retry_err} (original: {first_err})"));
-                            }
+                    let escaped = escape_bare_ampersands(clean.as_ref());
+                    let fixed = match (normalize_xml_struct_properties(&escaped), escaped) {
+                        (Some(fixed), _) => fixed,
+                        (None, std::borrow::Cow::Owned(fixed)) => fixed,
+                        (None, std::borrow::Cow::Borrowed(_)) => return Err(first_err.to_string()),
+                    };
+                    match rbx_xml::from_reader(Cursor::new(&fixed), options) {
+                        Ok(dom) => dom,
+                        Err(retry_err) => {
+                            return Err(format!("{retry_err} (original: {first_err})"));
                         }
-                    } else {
-                        return Err(first_err.to_string());
                     }
                 }
             }
@@ -4598,7 +4676,7 @@ impl Document {
 
     /// `prop` by an already interned name (the runtime's member routes).
     pub fn prop_key(&self, r: Ref, key: rbx_dom_weak::Ustr) -> Option<Variant> {
-        static SPECIAL_KEYS: std::sync::OnceLock<[Ustr; 21]> = std::sync::OnceLock::new();
+        static SPECIAL_KEYS: std::sync::OnceLock<[Ustr; 22]> = std::sync::OnceLock::new();
         let [
             k_enabled,
             k_disabled,
@@ -4621,6 +4699,7 @@ impl Document {
             k_use2022_xml,
             k_mesh_size,
             k_initial_size,
+            k_collision,
         ] = *SPECIAL_KEYS.get_or_init(|| {
             [
                 ustr("Enabled"),
@@ -4644,6 +4723,7 @@ impl Document {
                 ustr("Use2022MaterialsXml"),
                 ustr("MeshSize"),
                 ustr("InitialSize"),
+                ustr("PhysicalConfigData"),
             ]
         });
         let inst = self.dom.get_by_ref(r)?;
@@ -4751,6 +4831,9 @@ impl Document {
         }
         if let Some(v) = inst.properties.get(&key) {
             return Some(v.clone());
+        }
+        if key == k_collision && has_only_physics_data(inst) {
+            return Some(Variant::SharedString(rbx_dom_weak::types::SharedString::new(Vec::new())));
         }
         // Content properties (AudioContent, ImageContent, SkyboxBackContent…)
         // fall back to any stored legacy ContentId twin before the class default.
@@ -5088,6 +5171,60 @@ impl Document {
             }
         }
         self.push(label, changes, merge_key);
+    }
+
+    /// Adds properties of `r` to the undo step that gave it its current `cause`
+    /// value (what a MeshId brings once downloaded, say), so that both are
+    /// undone and redone together. What a later step changed since is left
+    /// alone. A step of its own when that one is no longer in the history.
+    pub fn amend_props(&mut self, label: &str, r: Ref, cause: Ustr, edits: Vec<(Ustr, Variant)>) {
+        let sets = |c: &Change, prop: Ustr| matches!(c, Change::Prop { r: cr, name, .. } if *cr == r && *name == prop);
+        let current = self.dom.get_by_ref(r).and_then(|i| i.properties.get(&cause)).cloned();
+        let Some(step) = self.undo.iter().rposition(|cmd| cmd.changes.iter().any(|c| sets(c, cause)))
+            .filter(|&at| self.undo[at].changes.iter().any(|c| {
+                sets(c, cause) && matches!(c, Change::Prop { new, .. } if *new == current)
+            }))
+        else {
+            let edits = edits.into_iter().map(|(name, value)| (r, name, value)).collect();
+            self.set_props(label, edits, None);
+            return;
+        };
+        for (name, value) in edits {
+            let later = self.undo[step + 1..].iter().chain(&self.redo);
+            if later.flat_map(|cmd| &cmd.changes).any(|c| sets(c, name)) {
+                continue;
+            }
+            let Some(inst) = self.dom.get_by_ref_mut(r) else { return };
+            let old = inst.properties.insert(name, value.clone());
+            if old.as_ref() == Some(&value) {
+                continue;
+            }
+            let changes = &mut self.undo[step].changes;
+            match changes.iter_mut().find(|c| sets(c, name)) {
+                Some(Change::Prop { new, .. }) => *new = Some(value),
+                _ => changes.push(Change::Prop { r, name, old, new: Some(value) }),
+            }
+            self.mark_prop(r, name);
+        }
+    }
+
+    /// True when any step on the redo stack sets `MeshId`/`MeshContent` on `r`
+    /// to `uri`, so pending async mesh metadata survives Undo until Redo
+    /// restores it or a new edit clears the redo stack.
+    pub fn redo_sets_mesh_uri(&self, r: Ref, uri: &str) -> bool {
+        self.redo.iter().any(|cmd| {
+            cmd.changes.iter().any(|c| match c {
+                Change::Prop {
+                    r: cr,
+                    name,
+                    new: Some(v),
+                    ..
+                } if *cr == r && matches!(name.as_str(), "MeshId" | "MeshContent") => {
+                    content_string(Some(v.clone())).as_deref() == Some(uri)
+                }
+                _ => false,
+            })
+        })
     }
 
     fn expand_recorded_twins(
@@ -7892,6 +8029,48 @@ mod studio_defaults_tests {
     }
 
     #[test]
+    fn unknown_classes_round_trip_but_are_rejected_at_paste() {
+        let xml = br#"<roblox version="4">
+            <Item class="newclasslel" referent="RBX0">
+                <Properties><string name="Name">UnknownParent</string></Properties>
+                <Item class="Part" referent="RBX1">
+                    <Properties><string name="Name">KnownChild</string></Properties>
+                </Item>
+            </Item>
+        </roblox>"#;
+
+        let decoded = Document::decode(xml).expect("forward-compatible XML must open safely");
+        assert!(decoded.descendants().any(|inst| inst.class == "newclasslel"));
+        assert!(decoded.descendants().any(|inst| inst.class == "Part"));
+
+        let roots: Vec<Ref> = decoded.root().children().to_vec();
+        let mut saved = Vec::new();
+        xml_to_writer(&decoded, &roots, &mut saved).expect("unknown classes must save safely");
+        let reopened = Document::decode(&saved).expect("saved forward-compatible XML must reopen safely");
+        assert!(reopened.descendants().any(|inst| inst.class == "newclasslel"));
+        assert!(reopened.descendants().any(|inst| inst.class == "Part"));
+
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let inserted = doc.try_paste(xml, ws, "Insert").expect("unknown paste must not fail decoding");
+        assert!(inserted.is_empty());
+
+        // Classes newer than rbx_reflection_database but present in the API dump
+        // must still paste intact.
+        let newer_xml = br#"<roblox version="4">
+            <Item class="NavigationModifier" referent="RBX0">
+                <Properties><string name="Name">Blocker</string></Properties>
+                <Item class="Part" referent="RBX1">
+                    <Properties><string name="Name">KnownChild</string></Properties>
+                </Item>
+            </Item>
+        </roblox>"#;
+        let inserted = doc.try_paste(newer_xml, ws, "Insert").expect("API-dump class must paste");
+        assert_eq!(inserted.len(), 1);
+        assert_eq!(doc.dom.get_by_ref(inserted[0]).unwrap().class, "NavigationModifier");
+    }
+
+    #[test]
     fn decode_handles_bom_and_xml_declaration() {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
         let root = dom.root_ref();
@@ -8077,6 +8256,61 @@ fn parse_xml_char_ref(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
         pos += 1;
     }
     None
+}
+
+/// Writes `&amp;` for every `&` that does not start a reference, outside CDATA
+/// sections and comments: files not written by Studio leave it bare in names
+/// and texts ("Rock & Roll"), and a strict XML parser refuses the whole place
+/// for it. The text read back is the text in the file, `&nbsp;` included.
+/// Names a DOCTYPE may declare are left alone.
+fn escape_bare_ampersands(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let find = |from: usize, end: &[u8]| {
+        bytes[from..].windows(end.len()).position(|w| w == end).map_or(bytes.len(), |p| from + p + end.len())
+    };
+    let mut declares_entities = false;
+    let mut out: Vec<u8> = Vec::new();
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        match rest[0] {
+            b'<' if rest.starts_with(b"<![CDATA[") => i = find(i + 9, b"]]>"),
+            b'<' if rest.starts_with(b"<!--") => i = find(i + 4, b"-->"),
+            b'<' => {
+                declares_entities |= rest.starts_with(b"<!DOCTYPE");
+                i += 1;
+            }
+            b'&' => {
+                i += 1;
+                if !starts_with_reference(rest, declares_entities) {
+                    out.extend_from_slice(&bytes[copied..i]);
+                    out.extend_from_slice(b"amp;");
+                    copied = i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    if copied == 0 {
+        return std::borrow::Cow::Borrowed(bytes);
+    }
+    out.extend_from_slice(&bytes[copied..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// Whether `text`, which starts with `&`, starts with a reference the parser
+/// knows: a character's number, one of XML's five names, or any name when the
+/// file declares its own.
+fn starts_with_reference(text: &[u8], any_name: bool) -> bool {
+    if text.get(1) == Some(&b'#') {
+        // (`&#X41;` is not a reference in XML: the `x` is lower-case.)
+        return text.get(2) != Some(&b'X') && parse_xml_char_ref(text, 0).is_some_and(|(_, valid)| valid);
+    }
+    if [&b"&amp;"[..], b"&lt;", b"&gt;", b"&quot;", b"&apos;"].iter().any(|known| text.starts_with(known)) {
+        return true;
+    }
+    let name = text[1..].iter().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')).count();
+    any_name && name > 0 && text.get(1 + name) == Some(&b';')
 }
 
 /// Strips Roblox `HASH` and `SIGN` chunks from a binary `.rbxm`/`.rbxl` buffer
@@ -9178,6 +9412,67 @@ fn canonicalize_xml_struct_inner(inner: &str, fields: &[(&str, &str)]) -> Option
 mod xml_normalize_tests {
     use super::*;
 
+    /// A place written the way the one that would not open was: no
+    /// indentation, a matrix without its zero fields, and `&` left bare.
+    const SPARSE_CFRAME: &str = "<CoordinateFrame name=\"CFrame\">\n<X>1</X>\n<Y>0</Y>\n<Z>0</Z>\n<R00>1</R00>\n<R01>0</R01>\n<R02>0</R02>\n<R11>1</R11>\n<R22>1</R22>\n</CoordinateFrame>\n";
+
+    fn unindented_place(properties: &str) -> Vec<u8> {
+        format!(
+            "<roblox xmlns:xmime=\"http://www.w3.org/2005/05/xmlmime\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" version=\"4\">\n<Item class=\"Part\" referent=\"RBX0\">\n<Properties>\n{properties}</Properties>\n</Item>\n</roblox>"
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn decode_reads_sparse_cframe_beside_bare_ampersand() {
+        let xml = unindented_place(&format!(
+            "{SPARSE_CFRAME}<string name=\"Name\">Fourteen chars & more</string>\n"
+        ));
+        // The two messages of the report: a plain read, then one with only
+        // the matrix repaired.
+        let read = |xml: &[u8]| rbx_xml::from_reader_default(xml).map(|_| ()).unwrap_err().to_string();
+        let first = read(&xml);
+        assert!(first.contains(", column 0: Unexpected XML event StartElement(R11, {"), "{first}");
+        let second = read(&normalize_xml_struct_properties(&xml).unwrap());
+        assert_eq!(second, "line 5, column 20: 5:37 Unexpected token inside entity:  ");
+
+        let dom = Document::decode(&xml).expect("both defects in one file");
+        let part = dom.get_by_ref(dom.root().children()[0]).unwrap();
+        assert_eq!(part.name, "Fourteen chars & more");
+        let Some(Variant::CFrame(cf)) = part.properties.get(&"CFrame".into()) else {
+            panic!("CFrame lost");
+        };
+        assert_eq!(cf.position, Vector3::new(1.0, 0.0, 0.0));
+        assert_eq!(cf.orientation, rbx_dom_weak::types::Matrix3::identity());
+    }
+
+    #[test]
+    fn decode_reads_bare_ampersands_and_keeps_every_text_byte_for_byte() {
+        let source = "local s = \"a && b & c &amp; &nbsp; <R11>\" -- &#24; & <!-- &";
+        let xml = unindented_place(&format!(
+            "<string name=\"Name\">&& &;&nbsp;&#;&#12&#xZZ; &lt;b&gt; &amp;amp; &#65;&#x42; é&é &</string>\n\
+             <BinaryString name=\"Tags\"><![CDATA[YSZi]]></BinaryString><!-- a & b -->\n\
+             </Properties>\n<Item class=\"Script\" referent=\"A & B\">\n<Properties>\n\
+             <ProtectedString name=\"Source\"><![CDATA[{source}]]></ProtectedString>\n</Properties>\n</Item>\n<Properties>\n"
+        ));
+        let dom = Document::decode(&xml).expect("bare ampersands alone");
+        let part = dom.get_by_ref(dom.root().children()[0]).unwrap();
+        assert_eq!(part.name, "&& &;&nbsp;&#;&#12&#xZZ; <b> &amp; AB é&é &");
+        let script = dom.get_by_ref(part.children()[0]).unwrap();
+        assert_eq!(script.properties.get(&"Source".into()), Some(&Variant::String(source.into())));
+    }
+
+    #[test]
+    fn escaping_ampersands_leaves_well_formed_files_alone() {
+        for xml in [
+            "<a b=\"&quot;&apos;\">&amp;&lt;&gt;&#10;&#xA;<![CDATA[ & ]]><!-- & --></a>",
+            "<!DOCTYPE a [<!ENTITY own \"x\">]><a>&own;</a>",
+            "<![CDATA[ & never closed",
+        ] {
+            assert!(matches!(escape_bare_ampersands(xml.as_bytes()), std::borrow::Cow::Borrowed(_)), "{xml}");
+        }
+    }
+
     #[test]
     fn decode_recovers_coordinate_frame_missing_r10() {
         // Reproduces Place 139010541422978's `Unexpected XML event StartElement(R11, ...)`.
@@ -9957,6 +10252,54 @@ mod spill_tests {
                 .unwrap();
             assert_eq!(rt.prop(rt_snd, "PlaybackSpeed"), Some(Variant::Float32(0.5)));
         }
+    }
+
+    /// A binary file has a value of each property for every union. One without
+    /// mass values must not get any, which Studio would take for its own.
+    #[test]
+    fn saving_unions_together_gives_none_a_made_up_mass() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        doc.dom.insert(ws, InstanceBuilder::new("UnionOperation").with_name("Own").with_property("UnscaledVolume", 8.0f32));
+        doc.dom.insert(ws, InstanceBuilder::new("UnionOperation").with_name("None"));
+        let saved = Document::from_place_bytes(&doc.encode_all(false).unwrap(), "unions.rbxl".into()).unwrap();
+        let volume = |name: &str| {
+            let union = saved.dom.descendants().find(|i| i.name == name).unwrap();
+            match union.properties.get(&ustr("UnscaledVolume")) {
+                Some(&Variant::Float32(v)) => v,
+                other => panic!("{name}: {other:?}"),
+            }
+        };
+        assert_eq!(volume("Own"), 8.0);
+        assert!(volume("None").is_nan());
+    }
+
+    /// A binary file has a value of each property for every union. The one it
+    /// gets for a union that only has the older PhysicsData must not be a box,
+    /// which Studio would use instead; one without any data still is a box.
+    #[test]
+    fn saving_old_and_new_unions_together_keeps_the_old_collision_data() {
+        use rbx_dom_weak::types::{BinaryString, SharedString};
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let new = Variant::SharedString(SharedString::new(b"CSGPHS new".to_vec()));
+        let old = Variant::BinaryString(BinaryString::from(b"CSGPHS old".to_vec()));
+        doc.dom.insert(ws, InstanceBuilder::new("UnionOperation").with_name("New").with_property("PhysicalConfigData", new.clone()));
+        doc.dom.insert(ws, InstanceBuilder::new("UnionOperation").with_name("Old").with_property("PhysicsData", old.clone()));
+        doc.dom.insert(ws, InstanceBuilder::new("UnionOperation").with_name("None"));
+        let empty = Some(Variant::SharedString(SharedString::new(Vec::new())));
+        let block = Some(Variant::SharedString(SharedString::new(b"CSGPHS\0\0\0\0BLOCK".to_vec())));
+        let old_union = doc.dom.descendants().find(|i| i.name == "Old").unwrap().referent();
+        assert_eq!(doc.prop(old_union, "PhysicalConfigData"), empty);
+        let saved = Document::from_place_bytes(&doc.encode_all(false).unwrap(), "unions.rbxl".into()).unwrap();
+        let prop = |name: &str, key: &str| {
+            let union = saved.dom.descendants().find(|i| i.name == name).unwrap();
+            saved.prop(union.referent(), key)
+        };
+        assert_eq!(prop("New", "PhysicalConfigData"), Some(new));
+        assert_eq!(prop("Old", "PhysicsData"), Some(old));
+        assert_eq!(prop("Old", "PhysicalConfigData"), empty);
+        assert_eq!(prop("None", "PhysicalConfigData"), block);
     }
 
     #[test]

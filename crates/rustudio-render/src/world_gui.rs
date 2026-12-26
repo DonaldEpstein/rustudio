@@ -1599,6 +1599,9 @@ pub struct WorldGuiPass {
     depth_binding: [Option<DepthBinding>; 2],
     tex_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    /// For images with `ResampleMode` Pixelated: nearest neighbour at any
+    /// size, as Roblox documents it, so without a mip copy.
+    sampler_nearest: wgpu::Sampler,
     /// Repeating, for beams' and trails' tiled textures (round 25).
     sampler_wrap: wgpu::Sampler,
     /// Effects' textures with mip levels (Studio samples particle, beam and
@@ -2293,6 +2296,11 @@ impl WorldGuiPass {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        // (wgpu's default filters are nearest)
+        let sampler_nearest = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("world gui nearest"),
+            ..Default::default()
+        });
         let sampler_wrap = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("world gui wrap"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -2538,6 +2546,7 @@ impl WorldGuiPass {
             depth_binding: [None, None],
             tex_bgl,
             sampler,
+            sampler_nearest,
             sampler_wrap,
             mips: Default::default(),
             mips_making: Default::default(),
@@ -2858,7 +2867,10 @@ impl WorldGuiPass {
         // same one: making the bind groups again each frame was most of
         // this pass's CPU time)
         let mut group = |this: &mut Self, id: egui::TextureId, wrap: bool| -> Option<wgpu::BindGroup> {
-            let (tex, native_gen) = match egui.texture(&id).and_then(|t| t.texture.clone()) {
+            let entry = egui.texture(&id);
+            let nearest = !wrap
+                && entry.and_then(|t| t.options).is_some_and(|o| o.magnification == egui::TextureFilter::Nearest);
+            let (tex, native_gen) = match entry.and_then(|t| t.texture.clone()) {
                 Some(t) => (t, None),
                 None => {
                     let (t, g) = native(id)?;
@@ -2867,6 +2879,7 @@ impl WorldGuiPass {
             };
             let native_mipped = tex.mip_level_count() > 1;
             let mipped = !native_mipped
+                && !nearest
                 && tex.size().width.max(tex.size().height) > 1
                 && crate::gpu_caps::world_gui_mips_budget() > 0;
             let revision = if let Some(generation) = native_gen {
@@ -2916,7 +2929,7 @@ impl WorldGuiPass {
                         let (copy_pipeline, pipeline, bgl) = (this.mip_copy_pipeline.clone(), this.mip_pipeline.clone(), this.mip_bgl.clone());
                         let source = tex.clone();
                         let need = mip_tex_bytes(&tex);
-                        let made = std::thread::Builder::new().name("gui-mips".into()).spawn(move || {
+                        let made = std::thread::Builder::new().name("gui-mips".into()).spawn(rustudio_core::loading::counted(move || {
                             // (GPU objects drop before the hold: render_thread::quiesce)
                             let Some(_gpu) = crate::render_thread::gpu_work() else { return };
                             let (device, queue, copy_pipeline, pipeline, bgl, source, tx) = (device, queue, copy_pipeline, pipeline, bgl, source, tx);
@@ -2942,7 +2955,7 @@ impl WorldGuiPass {
                             queue.submit([enc.finish()]);
                             let view = copy.create_view(&Default::default());
                             let _ = tx.send((copy, view));
-                        });
+                        }));
                         if made.is_ok() {
                             this.mips_making.insert(tex.clone(), (rx, need));
                             return None;
@@ -2951,7 +2964,9 @@ impl WorldGuiPass {
                 }
             }
             let val = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let (view, sampler) = if native_mipped {
+            let (view, sampler) = if nearest {
+                (tex.create_view(&Default::default()), &this.sampler_nearest)
+            } else if native_mipped {
                 (tex.create_view(&Default::default()), if wrap { &this.sampler_mip_wrap } else { &this.sampler_mip })
             } else if mipped {
                 (this.mipped(device, encoder, &tex, revision), if wrap { &this.sampler_mip_wrap } else { &this.sampler_mip })

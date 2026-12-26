@@ -1028,7 +1028,7 @@ impl Gui {
                 self.surface_specs.clear();
                 self.root_props.clear();
                 self.surface_geo.clear();
-                self.billboard_model_centers.clear();
+                self.billboard_model_boxes.clear();
                 self.clear_billboard_canvases();
                 self.cache.clear();
                 self.paint_only_roots.clear();
@@ -1047,7 +1047,7 @@ impl Gui {
         let has_gui_caches = !self.cache_owner.is_empty()
             || !self.billboard_archive_owner.is_empty()
             || !self.node_cache.is_empty();
-        if !has_specs && !has_gui_caches && self.billboard_model_centers.is_empty() {
+        if !has_specs && !has_gui_caches && self.billboard_model_boxes.is_empty() {
             return;
         }
         let why_on = debug_env(DebugEnv::Why);
@@ -1062,21 +1062,25 @@ impl Gui {
                         continue;
                     }
                     if k == "CFrame" {
-                        if !self.billboard_model_centers.is_empty() {
+                        if !self.billboard_model_boxes.is_empty() {
                             let mut part = r;
                             while let Some(inst) = d.dom.get_by_ref(part) {
-                                self.billboard_model_centers.remove(&part);
+                                self.billboard_model_boxes.remove(&part);
                                 part = inst.parent();
                             }
                         }
                         continue;
                     }
-                    if !self.billboard_model_centers.is_empty()
-                        && matches!(k, "Position" | "Orientation" | "Rotation")
+                    if !self.billboard_model_boxes.is_empty()
+                        && matches!(
+                            k,
+                            "Position" | "Orientation" | "Rotation" | "Size" | "PivotOffset" | "PrimaryPart"
+                                | "WorldPivot" | "WorldPivotData"
+                        )
                     {
                         let mut part = r;
                         while let Some(inst) = d.dom.get_by_ref(part) {
-                            self.billboard_model_centers.remove(&part);
+                            self.billboard_model_boxes.remove(&part);
                             part = inst.parent();
                         }
                     }
@@ -1140,8 +1144,8 @@ impl Gui {
                     }
                 }
                 doc::Mark::Tree(r) => {
-                    if !self.billboard_model_centers.is_empty() {
-                        self.billboard_model_centers.clear();
+                    if !self.billboard_model_boxes.is_empty() {
+                        self.billboard_model_boxes.clear();
                     }
                     if !has_gui_caches {
                         continue;
@@ -2440,7 +2444,7 @@ impl Gui {
                     let geo = self.surface_geo.entry(g).or_default();
                     spec.place_kept(d, inp.cam, geo).map(|p| (p, spec.on_top, spec.light_props, spec.z_offset))
                 }
-                None => place_3d(d, inp.cam, &view_proj, rect, g, &mut self.billboard_model_centers).map(|p| {
+                None => place_3d(d, inp.cam, &view_proj, rect, g, &mut self.billboard_model_boxes).map(|p| {
                     let on_top = boolp(d, g, "AlwaysOnTop", false);
                     let light_props = if on_top { [0.0; 2] } else { light_props(d, g) };
                     (p, on_top, light_props, num(d, g, "ZOffset", 0.0) as i64)
@@ -2859,6 +2863,10 @@ impl Gui {
             let is_flat_world_surface = perspective && world && !curved_surface;
             let interactive_root = match target {
                 Target::Screen(_) => true,
+                // While playing, a BillboardGui in the Workspace gets no mouse
+                // input, even when it's Active. The same one under PlayerGui
+                // does (measured in Studio 0.751).
+                Target::Billboard(..) if inp.playing && inp.roots == Roots::View && self.world_roots_set.contains(&g) => false,
                 Target::Billboard(..) => {
                     (!inp.playing && !matches!(inp.roots, Roots::CoreGui))
                         || boolp(d, g, "Active", false)
@@ -3682,6 +3690,7 @@ impl Gui {
                         drag: h.drag,
                         painted: h.painted,
                         core: root.core,
+                        surface: matches!(target, Target::Surface { .. }),
                     });
                 }
             }
@@ -4047,6 +4056,12 @@ impl Gui {
         self.last_over_sink
     }
 
+    /// Whether the GUI under the pointer also takes mouse movement. A SurfaceGui
+    /// doesn't, even when it's Active (measured in Studio 0.751).
+    pub fn sinks_mouse_move(&self) -> bool {
+        self.last_over_sink && !self.last_sink_on_surface
+    }
+
     /// The last frame's mouse wheel was consumed by a GUI object.
     pub fn wheel_sunk(&self) -> bool {
         self.last_wheel_sunk
@@ -4068,6 +4083,13 @@ impl Gui {
         let p = self.pointer_map.map_or(p, |m| m * p);
         self.hit_iter_at_rev(p)
             .any(|h| (h.sink || h.button || h.textbox) && point_in_hit(h, p))
+    }
+
+    /// `sinks_mouse_move` for screen point `p`.
+    pub fn sinks_mouse_move_at(&self, p: Pos2) -> bool {
+        let p = self.pointer_map.map_or(p, |m| m * p);
+        self.hit_iter_at_rev(p)
+            .any(|h| !h.surface && (h.sink || h.button || h.textbox) && point_in_hit(h, p))
     }
 
     /// A drag from elsewhere (Explorer instances) let go at `p` over this
@@ -4670,6 +4692,7 @@ impl Gui {
                 }
             }
         }
+        self.last_sink_on_surface = false;
         self.last_over_sink = any_sink
             || !self.touch_pressed.is_empty()
             || !self.touch_scroll.is_empty()
@@ -4971,6 +4994,8 @@ impl Gui {
                     .flatten()
             });
         self.last_over_sink = top_sink.is_some() || has_scroll || self.pointer_touch_scroll.is_some();
+        self.last_sink_on_surface = self.pointer_touch_scroll.is_none()
+            && !under.iter().any(|h| !h.surface && (h.sink || h.scrolling));
         self.last_wheel_sunk = false;
         // GUI coordinates: from the view's top-left, below the top bar inset (as InputObject.Position).
         let inset = self.input_inset.unwrap_or(mech::GUI_TOP_INSET);
@@ -7560,13 +7585,35 @@ fn screen_root(rect: Rect, screen: Rect, insets: Option<u32>, inset: f32, bar: c
     )
 }
 
+/// A Model adornee's box: its centre and axes, and half its size along them.
+/// The axes are the model pivot's, as `Model:GetBoundingBox()`'s.
+fn billboard_model_box(d: &Document, model: Ref) -> Option<(Xform, Vec3)> {
+    let pivot = rustudio_core::attachment::model_pivot(d, model);
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for inst in d.dom.descendants_of(model) {
+        if !doc::is_a(&inst.class, "BasePart") {
+            continue;
+        }
+        if let Some(Variant::CFrame(cf)) = d.prop(inst.referent(), "CFrame") {
+            let xf = pivot.to_local(&Xform::from_cframe(&cf));
+            let h = vec3_of(d.prop(inst.referent(), "Size")).unwrap_or(Vec3::ONE) * 0.5;
+            let ext = xf.rot.abs() * h;
+            lo = lo.min(xf.pos - ext);
+            hi = hi.max(xf.pos + ext);
+        }
+    }
+    (lo.is_finite() && hi.is_finite())
+        .then(|| (Xform { pos: pivot.apply((lo + hi) * 0.5), rot: pivot.rot }, (hi - lo) * 0.5))
+}
+
 fn place_3d(
     d: &Document,
     cam: &Camera,
     view_proj: &glam::Mat4,
     rect: Rect,
     g: Ref,
-    model_centers: &mut HashMap<Ref, Option<Vec3>>,
+    model_boxes: &mut HashMap<Ref, Option<(Xform, Vec3)>>,
 ) -> Option<(Target, [f32; 2], f32)> {
     let class = d.class_of(g)?;
     let adornee = match d.prop(g, "Adornee") {
@@ -7583,70 +7630,48 @@ fn place_3d(
         return spec.place(d, cam);
     }
     // BillboardGui: over a part, attachment or model.
-    let part_position = |r| match d.prop(r, "CFrame") {
-        Some(Variant::CFrame(cf)) => Some(Vec3::new(cf.position.x, cf.position.y, cf.position.z)),
-        _ => None,
-    };
-    let base = if doc::is_a(&host_class, "BasePart") {
-        part_position(host)?
+    let local_off = vec3_of(d.prop(g, "StudsOffsetWorldSpace")).unwrap_or(Vec3::ZERO);
+    let cam_off = vec3_of(d.prop(g, "StudsOffset")).unwrap_or(Vec3::ZERO);
+    let ext_cam = vec3_of(d.prop(g, "ExtentsOffset")).unwrap_or(Vec3::ZERO);
+    let ext_local = vec3_of(d.prop(g, "ExtentsOffsetWorldSpace")).unwrap_or(Vec3::ZERO);
+    // The adornee's centre and axes, and half its size along those axes.
+    let (frame, half) = if doc::is_a(&host_class, "BasePart") {
+        let Some(Variant::CFrame(cf)) = d.prop(host, "CFrame") else { return None };
+        let size = if ext_cam != Vec3::ZERO || ext_local != Vec3::ZERO {
+            vec3_of(d.prop(host, "Size")).unwrap_or(Vec3::new(2.0, 1.0, 2.0))
+        } else {
+            Vec3::ZERO
+        };
+        (Xform::from_cframe(&cf), size * 0.5)
     } else if doc::is_a(&host_class, "Attachment") {
-        rustudio_core::attachment::world(d, host, true)?.pos
+        (rustudio_core::attachment::world(d, host, true)?, Vec3::ZERO)
     } else if doc::is_a(&host_class, "Model") {
-        (*model_centers.entry(host).or_insert_with(|| {
-            let mut lo = Vec3::splat(f32::INFINITY);
-            let mut hi = Vec3::splat(f32::NEG_INFINITY);
-            for inst in d.dom.descendants_of(host) {
-                if !doc::is_a(&inst.class, "BasePart") {
-                    continue;
-                }
-                if let Some(Variant::CFrame(cf)) = d.prop(inst.referent(), "CFrame") {
-                    let xf = Xform::from_cframe(&cf);
-                    let h = vec3_of(d.prop(inst.referent(), "Size")).unwrap_or(Vec3::ONE) * 0.5;
-                    let ext = Vec3::new(
-                        xf.rot.x_axis.x.abs() * h.x + xf.rot.y_axis.x.abs() * h.y + xf.rot.z_axis.x.abs() * h.z,
-                        xf.rot.x_axis.y.abs() * h.x + xf.rot.y_axis.y.abs() * h.y + xf.rot.z_axis.y.abs() * h.z,
-                        xf.rot.x_axis.z.abs() * h.x + xf.rot.y_axis.z.abs() * h.y + xf.rot.z_axis.z.abs() * h.z,
-                    );
-                    lo = lo.min(xf.pos - ext);
-                    hi = hi.max(xf.pos + ext);
-                }
-            }
-            (lo.is_finite() && hi.is_finite()).then(|| (lo + hi) * 0.5)
-        }))?
+        (*model_boxes.entry(host).or_insert_with(|| billboard_model_box(d, host)))?
     } else {
         return None;
     };
-    let world_off = vec3_of(d.prop(g, "StudsOffsetWorldSpace")).unwrap_or(Vec3::ZERO);
-    let cam_off = vec3_of(d.prop(g, "StudsOffset")).unwrap_or(Vec3::ZERO);
-    let ext_cam = vec3_of(d.prop(g, "ExtentsOffset")).unwrap_or(Vec3::ZERO);
-    let ext_world = vec3_of(d.prop(g, "ExtentsOffsetWorldSpace")).unwrap_or(Vec3::ZERO);
-    let extents_off = if ext_cam != Vec3::ZERO || ext_world != Vec3::ZERO {
+    // Matches Studio: despite their names, StudsOffsetWorldSpace and
+    // ExtentsOffsetWorldSpace go along the adornee's own axes, the latter in
+    // half sizes along them. Measured on parts turned 180° about X and Y, 90°
+    // and 45° about Z; on Attachments, whose world rotation applies and which
+    // have no extents; and on Models, which go by the box along their pivot's
+    // axes, as GetBoundingBox gives it. Two Models are an estimate: one whose
+    // PrimaryPart has a PivotOffset, and one of turned parts with neither a
+    // PrimaryPart nor a WorldPivot set.
+    let anchor = frame.apply(local_off + ext_local * half);
+    let extents_off = if ext_cam != Vec3::ZERO {
         let obb_half_along = |rot: Mat3, h: Vec3, axis: Vec3| -> f32 {
             rot.x_axis.dot(axis).abs() * h.x
                 + rot.y_axis.dot(axis).abs() * h.y
                 + rot.z_axis.dot(axis).abs() * h.z
         };
-        let (half_world, half_cam) = if doc::is_a(&host_class, "BasePart") {
-            let sz = vec3_of(d.prop(host, "Size")).unwrap_or(Vec3::new(2.0, 1.0, 2.0));
-            let rot = match d.prop(host, "CFrame") {
-                Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf).rot,
-                _ => Mat3::IDENTITY,
-            };
-            let h = sz * 0.5;
-            let hw = Vec3::new(
-                rot.x_axis.x.abs() * h.x + rot.y_axis.x.abs() * h.y + rot.z_axis.x.abs() * h.z,
-                rot.x_axis.y.abs() * h.x + rot.y_axis.y.abs() * h.y + rot.z_axis.y.abs() * h.z,
-                rot.x_axis.z.abs() * h.x + rot.y_axis.z.abs() * h.y + rot.z_axis.z.abs() * h.z,
-            );
-            let hc = Vec3::new(
-                obb_half_along(rot, h, cam.right()),
-                obb_half_along(rot, h, cam.up()),
-                obb_half_along(rot, h, -cam.forward()),
-            );
-            (hw, hc)
+        let half_cam = if doc::is_a(&host_class, "BasePart") {
+            Vec3::new(
+                obb_half_along(frame.rot, half, cam.right()),
+                obb_half_along(frame.rot, half, cam.up()),
+                obb_half_along(frame.rot, half, -cam.forward()),
+            )
         } else if doc::is_a(&host_class, "Model") {
-            let mut w_lo = Vec3::splat(f32::INFINITY);
-            let mut w_hi = Vec3::splat(f32::NEG_INFINITY);
             let mut c_lo = Vec3::splat(f32::INFINITY);
             let mut c_hi = Vec3::splat(f32::NEG_INFINITY);
             let cr = cam.right();
@@ -7659,14 +7684,7 @@ fn place_3d(
                 if let Some(Variant::CFrame(cf)) = d.prop(inst.referent(), "CFrame") {
                     let xf = Xform::from_cframe(&cf);
                     let h = vec3_of(d.prop(inst.referent(), "Size")).unwrap_or(Vec3::ONE) * 0.5;
-                    let w_ext = Vec3::new(
-                        xf.rot.x_axis.x.abs() * h.x + xf.rot.y_axis.x.abs() * h.y + xf.rot.z_axis.x.abs() * h.z,
-                        xf.rot.x_axis.y.abs() * h.x + xf.rot.y_axis.y.abs() * h.y + xf.rot.z_axis.y.abs() * h.z,
-                        xf.rot.x_axis.z.abs() * h.x + xf.rot.y_axis.z.abs() * h.y + xf.rot.z_axis.z.abs() * h.z,
-                    );
-                    w_lo = w_lo.min(xf.pos - w_ext);
-                    w_hi = w_hi.max(xf.pos + w_ext);
-                    let rel = xf.pos - base;
+                    let rel = xf.pos - frame.pos;
                     let c_pos = Vec3::new(rel.dot(cr), rel.dot(cu), rel.dot(cb));
                     let c_ext = Vec3::new(
                         obb_half_along(xf.rot, h, cr),
@@ -7677,20 +7695,17 @@ fn place_3d(
                     c_hi = c_hi.max(c_pos + c_ext);
                 }
             }
-            let hw = if w_lo.is_finite() && w_hi.is_finite() { (w_hi - w_lo) * 0.5 } else { Vec3::ZERO };
-            let hc = if c_lo.is_finite() && c_hi.is_finite() { (c_hi - c_lo) * 0.5 } else { Vec3::ZERO };
-            (hw, hc)
+            if c_lo.is_finite() && c_hi.is_finite() { (c_hi - c_lo) * 0.5 } else { Vec3::ZERO }
         } else {
-            (Vec3::ZERO, Vec3::ZERO)
+            Vec3::ZERO
         };
-        ext_world * half_world
-            + cam.right() * (ext_cam.x * half_cam.x)
+        cam.right() * (ext_cam.x * half_cam.x)
             + cam.up() * (ext_cam.y * half_cam.y)
             - cam.forward() * (ext_cam.z * half_cam.z)
     } else {
         Vec3::ZERO
     };
-    let p = base + world_off + extents_off + cam.right() * cam_off.x + cam.up() * cam_off.y
+    let p = anchor + extents_off + cam.right() * cam_off.x + cam.up() * cam_off.y
         - cam.forward() * cam_off.z;
     let dist = (p - cam.pos).length();
     let depth = (p - cam.pos).dot(cam.forward());
@@ -10035,7 +10050,7 @@ mod image_waiter_tests {
 
     #[test]
     fn touch_drags_draggable_slot_inside_scrolling_frame() {
-        let _own = own_share();
+        let _own = crate::gui::own_share();
         let mut gui = Gui::default();
         gui.input_inset = Some(0.0);
         let sf = Ref::new();
@@ -10061,6 +10076,7 @@ mod image_waiter_tests {
                 drag: false,
                 painted: true,
                 core: false,
+                surface: false,
             },
             Hit {
                 r: slot,
@@ -10079,6 +10095,7 @@ mod image_waiter_tests {
                 drag: true,
                 painted: true,
                 core: false,
+                surface: false,
             },
         ];
 
@@ -10156,7 +10173,7 @@ mod image_waiter_tests {
 
     #[test]
     fn global_zindex_preserves_dom_order_for_equal_zindex_descendants() {
-        let _own = own_share();
+        let _own = crate::gui::own_share();
         use rbx_dom_weak::{InstanceBuilder, types::{Enum, UDim, UDim2, Variant}};
         use rustudio_render::camera::Camera;
         let mut d = Document::new_place();
@@ -10373,9 +10390,128 @@ mod image_waiter_tests {
         assert!(canvas_clamped[0] > canvas_unclamped[0] * 1.8, "clamped={canvas_clamped:?} unclamped={canvas_unclamped:?}");
     }
 
+    /// Where Studio draws the tag, measured on a 2 x 3 x 1 part, on
+    /// Attachments and on Models.
+    #[test]
+    fn billboard_world_space_offsets_follow_the_adornee_axes() {
+        use rbx_dom_weak::{InstanceBuilder, types::{UDim, UDim2, Variant, Vector3}};
+        use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+        let at = Vec3::new(4.0, 10.0, -3.0);
+        let mut cam = Camera::default();
+        cam.pos = at + Vec3::new(0.0, 0.0, 40.0);
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let vp = cam.view_proj(rect);
+        let tag_on = |d: &mut Document, host: Ref, offset: Option<(&str, Vector3)>| -> Vec3 {
+            let mut tag = InstanceBuilder::new("BillboardGui")
+                .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(1.6, 0), UDim::new(0.8, 0))));
+            if let Some((prop, value)) = offset {
+                tag = tag.with_property(prop, value);
+            }
+            let tag = d.insert(host, tag);
+            let (Target::Billboard(_, p), _, _) = place_3d(d, &cam, &vp, rect, tag, &mut HashMap::new()).unwrap() else {
+                panic!("expected Billboard");
+            };
+            p
+        };
+        // (rotation, StudsOffsetWorldSpace (2, 3, 0), ExtentsOffsetWorldSpace (0, 1.5, 0))
+        for (rot, studs, extents) in [
+            (Mat3::from_rotation_x(PI), [2.0, -3.0], [0.0, -2.25]),
+            (Mat3::from_rotation_z(FRAC_PI_2), [-3.0, 2.0], [-2.25, 0.0]),
+            (Mat3::from_rotation_z(FRAC_PI_4), [-0.707, 3.536], [-1.591, 1.591]),
+            (Mat3::from_rotation_y(PI), [-2.0, 3.0], [0.0, 2.25]),
+        ] {
+            let mut d = Document::empty();
+            let root = d.dom.root_ref();
+            let ws = d.insert(root, InstanceBuilder::new("Workspace"));
+            let model = d.insert(ws, InstanceBuilder::new("Model"));
+            let part = d.insert(
+                model,
+                InstanceBuilder::new("Part")
+                    .with_property("Size", Vector3::new(2.0, 3.0, 1.0))
+                    .with_property("CFrame", Xform { pos: at, rot }.to_cframe()),
+            );
+            d.dom.get_by_ref_mut(model).unwrap().properties.insert(rbx_dom_weak::ustr("PrimaryPart"), Variant::Ref(part));
+            for (prop, value, want) in [
+                ("StudsOffsetWorldSpace", Vector3::new(2.0, 3.0, 0.0), studs),
+                ("ExtentsOffsetWorldSpace", Vector3::new(0.0, 1.5, 0.0), extents),
+            ] {
+                for host in [part, model] {
+                    let p = tag_on(&mut d, host, Some((prop, value)));
+                    let want = at + Vec3::new(want[0], want[1], 0.0);
+                    assert!((p - want).length() < 2e-3, "{prop} at {rot:?}: {p}, want {want}");
+                }
+            }
+        }
+
+        // The same part with an Attachment in it, or in a Model with a 1-stud
+        // part 3 studs along its X axis. The numbers were read off a Studio
+        // screenshot at 11.75 pixels per stud, so they are good to 0.1 stud.
+        const READ_TO: f32 = 0.1;
+        enum Host {
+            Attachment(Mat3),
+            Model { has_primary: bool, pivot: Option<Mat3> },
+        }
+        let (straight, turned) = (Mat3::IDENTITY, Mat3::from_rotation_z(FRAC_PI_2));
+        // (the parts' rotation, host, a tag with no offset from the part's centre
+        // where it was read, then from that tag: StudsOffsetWorldSpace (2, 3, 0),
+        // ExtentsOffsetWorldSpace (0, 2, 0))
+        for (i, (rot, on, base, studs, extents)) in [
+            (straight, Host::Attachment(turned), None, [-3.0, 2.0], [0.0, 0.0]),
+            (turned, Host::Attachment(straight), None, [-3.0, 2.0], [0.0, 0.0]),
+            (turned, Host::Model { has_primary: true, pivot: None }, Some([0.0, 1.25]), [-3.0, 2.0], [-3.0, 0.0]),
+            (turned, Host::Model { has_primary: false, pivot: Some(straight) }, Some([0.0, 1.25]), [2.0, 3.0], [0.0, 4.5]),
+            (straight, Host::Model { has_primary: false, pivot: Some(turned) }, Some([1.25, 0.0]), [-3.0, 2.0], [-4.5, 0.0]),
+            (straight, Host::Model { has_primary: false, pivot: None }, Some([1.25, 0.0]), [2.0, 3.0], [0.0, 3.0]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut d = Document::empty();
+            let root = d.dom.root_ref();
+            let ws = d.insert(root, InstanceBuilder::new("Workspace"));
+            let part = |size: Vector3, x: f32| {
+                let cframe = Xform { pos: at + rot * Vec3::new(x, 0.0, 0.0), rot }.to_cframe();
+                InstanceBuilder::new("Part").with_property("Size", size).with_property("CFrame", cframe)
+            };
+            let main = part(Vector3::new(2.0, 3.0, 1.0), 0.0);
+            let host = match on {
+                Host::Attachment(rot) => {
+                    let main = d.insert(ws, main);
+                    let cframe = Xform { pos: Vec3::ZERO, rot }.to_cframe();
+                    d.insert(main, InstanceBuilder::new("Attachment").with_property("CFrame", cframe))
+                }
+                Host::Model { has_primary, pivot } => {
+                    let mut model = InstanceBuilder::new("Model");
+                    if has_primary {
+                        model = model.with_property("PrimaryPart", Variant::Ref(main.referent()));
+                    }
+                    if let Some(rot) = pivot {
+                        let pivot = Some(Xform { pos: at, rot }.to_cframe());
+                        model = model.with_property("WorldPivotData", Variant::OptionalCFrame(pivot));
+                    }
+                    d.insert(ws, model.with_child(main).with_child(part(Vector3::new(1.0, 1.0, 1.0), 3.0)))
+                }
+            };
+            let bare = tag_on(&mut d, host, None);
+            let studs_tag = tag_on(&mut d, host, Some(("StudsOffsetWorldSpace", Vector3::new(2.0, 3.0, 0.0))));
+            let extents_tag = tag_on(&mut d, host, Some(("ExtentsOffsetWorldSpace", Vector3::new(0.0, 2.0, 0.0))));
+            for (what, got, want) in [
+                ("no offset", bare - at, base),
+                ("StudsOffsetWorldSpace", studs_tag - bare, Some(studs)),
+                ("ExtentsOffsetWorldSpace", extents_tag - bare, Some(extents)),
+            ] {
+                let Some(want) = want else { continue };
+                let off = (got.truncate() - glam::Vec2::from(want)).abs().max_element();
+                assert!(off <= READ_TO, "case {}, {what}: {got}, Studio has {want:?}", i + 1);
+            }
+        }
+    }
+
     #[test]
     fn input_touches_does_not_let_active_frame_above_button_steal_touch() {
-        let _own = own_share();
+        let _own = crate::gui::own_share();
         let mut gui = Gui::default();
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
         let quad = [
@@ -10403,6 +10539,7 @@ mod image_waiter_tests {
             drag: false,
             painted: true,
             core: false,
+            surface: false,
         });
         gui.hits.push(Hit {
             r: thumb_frame,
@@ -10421,6 +10558,7 @@ mod image_waiter_tests {
             drag: false,
             painted: true,
             core: false,
+            surface: false,
         });
         let ctx = egui::Context::default();
         let res = gui.input_touches(&ctx, rect, &[(1, 0, Pos2::new(150.0, 150.0))]);
@@ -10440,21 +10578,9 @@ mod image_waiter_tests {
         );
     }
 
-    /// What the GUI shares, for one of these tests at a time and away from the
-    /// other tests' (one that opens the in-game menu takes the others' clicks).
-    fn own_share() -> impl Drop {
-        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        struct Own(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>, #[allow(dead_code)] crate::gui::ShareChannel);
-        impl Drop for Own {
-            fn drop(&mut self) {}
-        }
-        Own(ONE.lock().unwrap_or_else(|e| e.into_inner()), crate::gui::share_channel(2))
-    }
-
-
     #[test]
     fn clear_hover_fires_mouse_leave_and_input_ended() {
-        let _own = own_share();
+        let _own = crate::gui::own_share();
         let mut gui = Gui::default();
         let row = Ref::new();
         gui.hovered.insert(row);
@@ -10494,12 +10620,27 @@ mod image_waiter_tests {
             drag: false,
             painted: true,
             core: false,
+            surface: false,
         }
+    }
+
+    /// A button on a SurfaceGui takes a click but not mouse movement; one on a
+    /// ScreenGui in front of it takes both.
+    #[test]
+    fn a_surface_gui_hit_takes_clicks_but_not_mouse_movement() {
+        let (min, max) = (Pos2::new(0.0, 0.0), Pos2::new(100.0, 100.0));
+        let at = Pos2::new(50.0, 50.0);
+        let mut gui = Gui::default();
+        gui.hits.push(Hit { surface: true, ..make_button_hit(Ref::new(), min, max) });
+        assert!(gui.sinks_pointer_at(at));
+        assert!(!gui.sinks_mouse_move_at(at));
+        gui.hits.push(make_button_hit(Ref::new(), min, max));
+        assert!(gui.sinks_mouse_move_at(at));
     }
 
     #[test]
     fn input_touches_fires_mouse_enter_moved_leave_and_click_order() {
-        let _own = own_share();
+        let _own = crate::gui::own_share();
         let mut gui = Gui::default();
         let rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(400.0, 400.0));
         let btn_a = Ref::new();
@@ -10566,7 +10707,7 @@ mod image_waiter_tests {
 
     #[test]
     fn input_touches_multitouch_and_clear_pointer_hover_isolation() {
-        let _own = own_share();
+        let _own = crate::gui::own_share();
         let mut gui = Gui::default();
         let rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(400.0, 400.0));
         let btn = Ref::new();
@@ -11019,7 +11160,7 @@ mod image_waiter_tests {
 
     #[test]
     fn orphaned_touch_press_emits_input_ended_and_mouse_up() {
-        let _own = own_share();
+        let _own = crate::gui::own_share();
         let mut d = Document::new_place();
         let sg = d.insert(d.dom.root_ref(), InstanceBuilder::new("ScreenGui"));
         let btn = d.insert(
@@ -11053,6 +11194,7 @@ mod image_waiter_tests {
             page_layout: None,
             painted: true,
             core: false,
+            surface: false,
         });
 
         let ctx = egui::Context::default();
@@ -11113,7 +11255,7 @@ mod image_waiter_tests {
 
     #[test]
     fn scrolling_frame_touch_drag_over_child_button_scrolls_cancels_click_and_coasts() {
-        let _own = own_share();
+        let _own = crate::gui::own_share();
         let mut d = Document::new_place();
         let sg = d.insert(
             d.dom.root_ref(),
@@ -11163,6 +11305,7 @@ mod image_waiter_tests {
             page_layout: None,
             painted: true,
             core: false,
+            surface: false,
         });
         gui.hits.push(Hit {
             r: child_btn,
@@ -11181,6 +11324,7 @@ mod image_waiter_tests {
             page_layout: None,
             painted: true,
             core: false,
+            surface: false,
         });
 
         let ctx = egui::Context::default();
@@ -11269,7 +11413,7 @@ mod image_waiter_tests {
 
     #[test]
     fn active_false_overlay_button_does_not_steal_scrolling_frame_touch() {
-        let _own = own_share();
+        let _own = crate::gui::own_share();
         let mut d = Document::new_place();
         let user_sg = d.insert(d.dom.root_ref(), InstanceBuilder::new("ScreenGui").with_name("UserGui"));
         let sf = d.insert(user_sg, InstanceBuilder::new("ScrollingFrame").with_name("List"));
@@ -11314,6 +11458,7 @@ mod image_waiter_tests {
             page_layout: None,
             painted: true,
             core: false,
+            surface: false,
         });
         // Non-sinking `Active = false` button sitting above ScrollingFrame (like IAS DynamicThumbstickUIModifier).
         gui.hits.push(Hit {
@@ -11333,6 +11478,7 @@ mod image_waiter_tests {
             page_layout: None,
             painted: true,
             core: false,
+            surface: false,
         });
 
         let ctx = egui::Context::default();
@@ -11371,7 +11517,7 @@ mod image_waiter_tests {
 
     #[test]
     fn core_menu_and_core_overlay_block_playergui_hover_clicks_and_scroll() {
-        let _own = own_share();
+        let _own = crate::gui::own_share();
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(640.0, 480.0));
         let game_slider = Ref::new();
         let core_shield = Ref::new();
@@ -11436,7 +11582,7 @@ mod image_waiter_tests {
 
     #[test]
     fn core_menu_enter_activates_selected_core_object_without_selection_visible() {
-        let _own = own_share();
+        let _own = crate::gui::own_share();
         let mut doc = Document::empty();
         let root = doc.dom.root_ref();
         let gs = doc.insert(root, InstanceBuilder::new("GuiService"));
@@ -11463,7 +11609,7 @@ mod image_waiter_tests {
 
     #[test]
     fn enter_activates_selected_core_button_while_core_menu_open_without_selection_cursor() {
-        let _own = own_share();
+        let _own = crate::gui::own_share();
         let mut doc = Document::new_place();
         let root = doc.dom.root_ref();
         let gs = doc

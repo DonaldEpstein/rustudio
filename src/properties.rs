@@ -258,6 +258,8 @@ pub struct PropertiesState {
     copied_prop: Option<(String, f64)>,
     /// In-flight editor-time Decal-to-Image lookups queued by Properties edits.
     pending_decal_replaces: Vec<PendingDecalReplace>,
+    /// MeshParts whose typed mesh is still downloading.
+    pending_meshes: Vec<PendingMesh>,
     /// Studio's "Add Attribute" dialog state, when open.
     pub add_attr_dialog: Option<AddAttributeDialog>,
 }
@@ -270,6 +272,17 @@ struct PendingDecalReplace {
     expected: Variant,
     targets: Vec<Ref>,
     merge_key: Option<String>,
+}
+
+/// A mesh id set in Properties before its mesh was on this machine: its size
+/// joins that edit's undo step when it arrives.
+#[derive(Clone, Debug)]
+struct PendingMesh {
+    doc_id: u64,
+    uri: String,
+    asset: rustudio_core::assets::AssetRef,
+    /// The parts, and whether each had stored collision data to build again.
+    targets: Vec<(Ref, bool)>,
 }
 
 /// Attribute types supported by Studio's "Add Attribute" dialog.
@@ -1452,6 +1465,7 @@ impl PropertiesState {
 
     pub(crate) fn clear_pending_decal_replaces(&mut self) {
         self.pending_decal_replaces.clear();
+        self.pending_meshes.clear();
     }
 
     pub(crate) fn has_pending_decal_replaces(&self) -> bool {
@@ -1493,6 +1507,67 @@ impl PropertiesState {
             targets: targets.to_vec(),
             merge_key,
         });
+    }
+
+    /// Waits for `uri`'s mesh for the parts in `waiting`, and no longer for
+    /// what `targets` waited for before.
+    fn queue_meshes(&mut self, doc_id: u64, targets: &[Ref], uri: &str, waiting: Vec<(Ref, bool)>) {
+        for pending in &mut self.pending_meshes {
+            if pending.doc_id == doc_id {
+                pending.targets.retain(|(r, _)| !targets.contains(r));
+            }
+        }
+        self.pending_meshes.retain(|p| !p.targets.is_empty());
+        let Some(asset) = rustudio_core::assets::cloud_asset_ref(uri) else { return };
+        if !waiting.is_empty() {
+            self.pending_meshes.push(PendingMesh { doc_id, uri: uri.to_string(), asset, targets: waiting });
+        }
+    }
+
+    /// Completes the MeshParts whose mesh has arrived, if they still show it
+    /// (keeping targets whose MeshId edit is currently undone on the redo stack
+    /// so Redo does not lose pending mesh metadata).
+    fn poll_meshes(
+        &mut self,
+        doc: &mut doc::Document,
+        keep_other_docs: bool,
+        mut fetch: impl FnMut(rustudio_core::assets::AssetRef) -> rustudio_core::assets::Fetch,
+    ) {
+        for mut item in std::mem::take(&mut self.pending_meshes) {
+            if item.doc_id != doc.id {
+                if keep_other_docs {
+                    self.pending_meshes.push(item);
+                }
+                continue;
+            }
+            item.targets.retain(|(r, _)| {
+                mesh_uri(doc, *r).as_deref() == Some(item.uri.as_str())
+                    || doc.redo_sets_mesh_uri(*r, &item.uri)
+            });
+            if item.targets.is_empty() {
+                continue;
+            }
+            match fetch(item.asset) {
+                rustudio_core::assets::Fetch::Pending => self.pending_meshes.push(item),
+                rustudio_core::assets::Fetch::Unavailable(_) => {}
+                rustudio_core::assets::Fetch::Ready(bytes) => {
+                    let Some(mesh) = SizedMesh::parse(&bytes) else { continue };
+                    let mut deferred = Vec::new();
+                    for (r, collision) in item.targets {
+                        if mesh_uri(doc, r).as_deref() == Some(item.uri.as_str()) {
+                            let changes = mesh.part_changes(doc, r, collision);
+                            doc.amend_props("Set MeshId", r, ustr("MeshId"), changes);
+                        } else if doc.redo_sets_mesh_uri(r, &item.uri) {
+                            deferred.push((r, collision));
+                        }
+                    }
+                    if !deferred.is_empty() {
+                        item.targets = deferred;
+                        self.pending_meshes.push(item);
+                    }
+                }
+            }
+        }
     }
 
     /// Polls queued Decal-to-Image lookups using `fetch`, applying resolved
@@ -5561,7 +5636,7 @@ impl Editor {
                         .copied()
                         .filter(|r| self.game.doc.class_of(*r).is_some_and(|c| has_prop(&c, &name)))
                         .collect();
-                    let changes = targets
+                    let mut changes: Vec<_> = targets
                         .iter()
                         .map(|r| {
                             let val = match (&v, self.game.doc.class_of(*r)) {
@@ -5580,6 +5655,12 @@ impl Editor {
                             (*r, ustr(&name), val)
                         })
                         .collect();
+                    if matches!(name.as_str(), "MeshId" | "MeshContent") {
+                        let uri = content_uri_of(&v).unwrap_or("").trim();
+                        let (mesh_changes, waiting) = mesh_id_prop_changes(&self.game.doc, &targets, uri);
+                        changes.extend(mesh_changes);
+                        self.props.queue_meshes(self.game.doc.id, &targets, uri, waiting);
+                    }
                     let merge_key = Some(format!("prop:{name}:{targets:?}"));
                     self.set_props_with_joint_pose(&format!("Set {name}"), changes, merge_key.clone());
                     self.props.queue_decal_replace(self.game.doc.id, &targets, ustr(&name), &v, merge_key);
@@ -5666,9 +5747,15 @@ impl Editor {
         }
     }
 
-    /// Polls in-flight Decal-to-Image lookups queued from Properties edits,
-    /// using the editor's background `AssetStore` without blocking the UI thread.
+    /// Polls the Decal-to-Image lookups and the meshes that Properties edits
+    /// wait for, using the editor's background `AssetStore` without blocking
+    /// the UI thread.
     pub(crate) fn poll_pending_decal_replaces(&mut self) {
+        if !self.props.pending_meshes.is_empty() {
+            let keep_other_docs = self.game.play.is_some();
+            let assets = &mut self.game.assets;
+            self.props.poll_meshes(&mut self.game.doc, keep_other_docs, |a| assets.fetch(a));
+        }
         if !self.props.has_pending_decal_replaces() {
             return;
         }
@@ -6711,10 +6798,14 @@ fn collision_fidelity_prop_changes(
         if !doc::is_a(&c, "MeshPart") {
             continue;
         }
-        let size = match doc.prop(r, "InitialSize").or_else(|| doc.prop(r, "Size")) {
-            Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
-            _ => Vec3::ONE,
-        };
+        // (A part without a mesh has InitialSize 0, 0, 0, the class default.)
+        let size = ["InitialSize", "Size"]
+            .iter()
+            .find_map(|name| match doc.prop(r, name) {
+                Some(Variant::Vector3(v)) => Some(Vec3::new(v.x, v.y, v.z)).filter(|v| *v != Vec3::ZERO),
+                _ => None,
+            })
+            .unwrap_or(Vec3::ONE);
         let cfg = if fid == rustudio_physics::physics_mesh::FIDELITY_BOX {
             Some(rustudio_physics::physics_mesh::build_box_physical_config(size))
         } else {
@@ -6734,6 +6825,104 @@ fn collision_fidelity_prop_changes(
         }
     }
     changes
+}
+
+fn mesh_uri(doc: &doc::Document, r: Ref) -> Option<String> {
+    ["MeshId", "MeshContent"].iter().find_map(|name| doc::content_string(doc.prop(r, name)).filter(|uri| !uri.is_empty()))
+}
+
+/// A mesh file and the `InitialSize` of a MeshPart that shows it.
+struct SizedMesh {
+    mesh: rustudio_core::mesh::MeshData,
+    size: Vec3,
+}
+
+impl SizedMesh {
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let mesh = rustudio_core::mesh::parse(bytes).ok()?;
+        let size = rustudio_core::mesh::initial_size(&mesh)?;
+        Some(Self { mesh, size })
+    }
+
+    /// What MeshPart `r` stores about its mesh, for this one. `collision`: it
+    /// had stored collision data, made again here at the same fidelity. A part
+    /// without any stays so, as an imported one.
+    fn part_changes(&self, doc: &doc::Document, r: Ref, collision: bool) -> Vec<(rbx_dom_weak::Ustr, Variant)> {
+        let size = Variant::Vector3(rustudio_core::math::rv3(self.size));
+        let mut changes = vec![(ustr("InitialSize"), size.clone())];
+        let Some(inst) = doc.dom.get_by_ref(r) else { return changes };
+        if inst.properties.contains_key(&ustr("MeshSize")) {
+            changes.push((ustr("MeshSize"), size));
+        }
+        let skinned = self.mesh.skin.is_some();
+        if skinned || inst.properties.contains_key(&ustr("HasSkinnedMesh")) {
+            changes.push((ustr("HasSkinnedMesh"), Variant::Bool(skinned)));
+        }
+        if collision {
+            use rustudio_physics::{collision::FIDELITY_DEFAULT, physics_mesh};
+            let fidelity = physics_mesh::fidelity(doc, r).unwrap_or(FIDELITY_DEFAULT);
+            changes.extend(physics_mesh::build_physical_config(&self.mesh.positions, self.size, fidelity).dom_properties());
+        }
+        changes
+    }
+}
+
+/// What else changes on the MeshParts among `targets` when their mesh becomes
+/// `uri`, and those left waiting for its download. Roblox draws a MeshPart at
+/// Size / InitialSize, so a wrong InitialSize shows it at a wrong size in the
+/// game though it looks right here. Size itself is left alone: whether Studio
+/// changes it here is not verified, and it is the person's value.
+///
+/// Whatever described the old mesh goes back to its class default (reflection
+/// database 741) until the new mesh is known.
+fn mesh_id_prop_changes(
+    doc: &doc::Document,
+    targets: &[Ref],
+    uri: &str,
+) -> (Vec<(Ref, rbx_dom_weak::Ustr, Variant)>, Vec<(Ref, bool)>) {
+    let defaults = doc::serialize_db().classes.get("MeshPart").map(|c| &c.default_properties);
+    let default = |name: &str| defaults.and_then(|d| d.get(name)).cloned();
+    let doc_dir = doc.path.as_deref().and_then(|p| p.parent());
+    let mesh = (!uri.is_empty())
+        .then(|| rustudio_core::assets::cached_bytes(uri, doc_dir))
+        .flatten()
+        .and_then(|bytes| SizedMesh::parse(&bytes));
+    let (mut changes, mut waiting) = (Vec::new(), Vec::new());
+    for &r in targets {
+        let Some(inst) = doc.dom.get_by_ref(r).filter(|i| i.class == "MeshPart") else { continue };
+        let initial = match inst.properties.get(&ustr("InitialSize")) {
+            Some(Variant::Vector3(v)) => Some(rustudio_core::math::v3(*v)).filter(|v| *v != Vec3::ZERO),
+            _ => None,
+        };
+        // The same mesh again: only a wrong or missing InitialSize matters.
+        let same = mesh_uri(doc, r).unwrap_or_default() == uri;
+        if same && initial.is_some() && mesh.as_ref().is_none_or(|m| initial == Some(m.size)) {
+            continue;
+        }
+        let stored = |name: &str| inst.properties.contains_key(&ustr(name));
+        let collision = stored("PhysicalConfigData");
+        let mut reset = vec!["AeroMeshData", "PhysicsData", "VertexCount"];
+        if let Some(mesh) = &mesh {
+            changes.extend(mesh.part_changes(doc, r, collision).into_iter().map(|(name, value)| (r, name, value)));
+        } else {
+            reset.extend([
+                "InitialSize", "HasSkinnedMesh", "PhysicalConfigData",
+                "UnscaledVolume", "UnscaledCofm", "UnscaledVolInertiaDiags", "UnscaledVolInertiaOffDiags",
+            ]);
+            // (Not a saved property, so without a default: InitialSize's alias.)
+            if let Some(zero) = default("InitialSize").filter(|_| stored("MeshSize")) {
+                changes.push((r, ustr("MeshSize"), zero));
+            }
+            // The old data also said the part's fidelity: keep it for the new.
+            if let Some(fidelity) = rustudio_physics::physics_mesh::fidelity(doc, r).filter(|_| !stored("CollisionFidelity")) {
+                changes.push((r, ustr("CollisionFidelity"), Variant::Enum(Enum::from_u32(fidelity))));
+            }
+            waiting.push((r, collision));
+        }
+        let reset = reset.into_iter().filter(|name| stored(name));
+        changes.extend(reset.filter_map(|name| Some((r, ustr(name), default(name)?))));
+    }
+    (changes, waiting)
 }
 
 #[cfg(test)]
@@ -7250,6 +7439,192 @@ mod tests {
         let changes_hull = super::collision_fidelity_prop_changes(&doc, &[uncached], Enum::from_u32(FIDELITY_HULL));
         assert_eq!(changes_hull.len(), 1);
         assert_eq!(changes_hull[0].1.as_str(), "CollisionFidelity");
+    }
+
+    /// An editor on a new place, and a MeshPart fresh from Insert Object.
+    fn editor_with_mesh_part(ctx: &egui::Context) -> (crate::app::RustudioApp, super::Ref) {
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(ctx, None, None, None, harness, false);
+        app.ed.game.doc = rustudio_core::doc::Document::new_place();
+        let ws = app.ed.game.doc.workspace().unwrap();
+        let part = app.ed.game.doc.insert(ws, rbx_dom_weak::InstanceBuilder::new("MeshPart").with_name("Typed"));
+        (app, part)
+    }
+
+    fn type_mesh_id(app: &mut crate::app::RustudioApp, part: super::Ref, id: &str) {
+        use rbx_dom_weak::types::ContentId;
+        app.ed.apply_prop_edits(
+            &[part],
+            part,
+            vec![super::Edit::Prop("MeshId".into(), super::Variant::ContentId(ContentId::from(id)))],
+        );
+    }
+
+    fn own(app: &crate::app::RustudioApp, r: super::Ref, prop: &str) -> Option<super::Variant> {
+        app.ed.game.doc.dom.get_by_ref(r).unwrap().properties.get(&rbx_dom_weak::ustr(prop)).cloned()
+    }
+
+    #[test]
+    fn mesh_id_sets_the_meshs_size_in_one_step_and_in_the_saved_file() {
+        use rbx_dom_weak::types::Variant;
+        let id = "rbxtemp://test-mesh-id-known";
+        rustudio_core::assets::register_generated(id, rustudio_physics::collision::l_prism_obj().into_bytes());
+        let extent = rustudio_core::assets::mesh_extent(id).unwrap();
+        let extent = Some(Variant::Vector3(rustudio_core::math::rv3(extent)));
+        let ctx = egui::Context::default();
+        let (mut app, part) = editor_with_mesh_part(&ctx);
+        let (size, steps) = (app.ed.game.doc.prop(part, "Size"), app.ed.game.doc.undo_len());
+
+        type_mesh_id(&mut app, part, id);
+        assert_eq!(own(&app, part, "InitialSize"), extent);
+        assert_eq!(app.ed.game.doc.prop(part, "Size"), size, "Size is the person's");
+        assert_eq!(app.ed.game.doc.undo_len(), steps + 1);
+        for xml in [false, true] {
+            let bytes = app.ed.game.doc.encode_all(xml).unwrap();
+            let saved = rustudio_core::doc::Document::from_place_bytes(&bytes, "saved".into()).unwrap();
+            let r = saved.find_named(saved.workspace().unwrap(), "Typed").unwrap();
+            let inst = saved.dom.get_by_ref(r).unwrap();
+            assert_eq!(inst.properties.get(&rbx_dom_weak::ustr("InitialSize")).cloned(), extent, "xml: {xml}");
+        }
+        app.ed.game.doc.undo();
+        assert_eq!(own(&app, part, "MeshId"), None);
+        assert_eq!(own(&app, part, "InitialSize"), None);
+        app.ed.game.doc.redo();
+        assert_eq!(own(&app, part, "InitialSize"), extent);
+    }
+
+    #[test]
+    fn mesh_downloaded_after_the_edit_joins_its_undo_step() {
+        use rbx_dom_weak::types::{ContentId, Variant, Vector3};
+        use rustudio_core::assets::Fetch;
+        let ctx = egui::Context::default();
+        let (mut app, part) = editor_with_mesh_part(&ctx);
+        let mesh = std::sync::Arc::new(rustudio_physics::collision::l_prism_obj().into_bytes());
+        let size = super::SizedMesh::parse(&mesh).unwrap().size;
+        let size = Some(Variant::Vector3(rustudio_core::math::rv3(size)));
+        let steps = app.ed.game.doc.undo_len();
+
+        type_mesh_id(&mut app, part, "rbxassetid://990250201");
+        app.ed.props.poll_meshes(&mut app.ed.game.doc, false, |_| Fetch::Pending);
+        assert_eq!(own(&app, part, "InitialSize"), None);
+        // Something else happens, and is undone, while it downloads.
+        for name in ["Transparency", "Reflectance"] {
+            app.ed.game.doc.set_props("Later", vec![(part, rbx_dom_weak::ustr(name), Variant::Float32(0.5))], None);
+        }
+        app.ed.game.doc.undo();
+        app.ed.props.poll_meshes(&mut app.ed.game.doc, false, |a| {
+            assert_eq!(a.id, 990250201);
+            Fetch::Ready(mesh.clone())
+        });
+        assert!(app.ed.props.pending_meshes.is_empty());
+        assert_eq!(own(&app, part, "InitialSize"), size);
+        assert_eq!(app.ed.game.doc.undo_len(), steps + 2);
+        assert_eq!(app.ed.game.doc.redo().as_deref(), Some("Later"), "redo survives the download");
+        app.ed.game.doc.undo();
+        app.ed.game.doc.undo();
+        assert_eq!(own(&app, part, "InitialSize"), size);
+        app.ed.game.doc.undo();
+        assert_eq!((own(&app, part, "MeshId"), own(&app, part, "InitialSize")), (None, None));
+        app.ed.game.doc.redo();
+        assert_eq!(own(&app, part, "InitialSize"), size);
+
+        // Another id typed meanwhile: the first mesh no longer counts.
+        type_mesh_id(&mut app, part, "rbxassetid://990250202");
+        app.ed.game.doc.set_props(
+            "Script",
+            vec![(part, rbx_dom_weak::ustr("MeshId"), Variant::ContentId(ContentId::from("rbxassetid://990250203")))],
+            None,
+        );
+        app.ed.props.poll_meshes(&mut app.ed.game.doc, false, |_| panic!("nobody shows this mesh"));
+        assert_eq!(own(&app, part, "InitialSize"), Some(Variant::Vector3(Vector3::new(0.0, 0.0, 0.0))));
+    }
+
+    #[test]
+    fn new_mesh_id_leaves_nothing_of_the_old_mesh() {
+        use rbx_dom_weak::types::{Enum, SharedString, Variant, Vector3};
+        use rustudio_core::assets::Fetch;
+        use rustudio_physics::physics_mesh::{self, Geometry, FIDELITY_HULL};
+        let ctx = egui::Context::default();
+        let (mut app, part) = editor_with_mesh_part(&ctx);
+        let doc = &mut app.ed.game.doc;
+        doc.set_prop_live(part, "MeshId".into(), Variant::ContentId("rbxassetid://990250301".into()));
+        let old_size = glam::Vec3::new(8.0, 9.0, 10.0);
+        let corners: Vec<_> = (0..8).map(|i| glam::Vec3::new((i & 1) as f32, (i >> 1 & 1) as f32, (i >> 2) as f32)).collect();
+        let hull = [corners.iter().map(|c| *c - 0.5).collect::<Vec<_>>()];
+        let old = physics_mesh::build_physical_config_from_hulls(&hull, old_size, FIDELITY_HULL);
+        for (name, value) in old.dom_properties() {
+            doc.set_prop_live(part, name, value);
+        }
+        for (name, value) in [
+            ("InitialSize", Variant::Vector3(rustudio_core::math::rv3(old_size))),
+            ("MeshSize", Variant::Vector3(rustudio_core::math::rv3(old_size))),
+            ("AeroMeshData", Variant::SharedString(SharedString::new(vec![1, 2, 3]))),
+            ("VertexCount", Variant::Int32(8)),
+        ] {
+            doc.set_prop_live(part, name.into(), value);
+        }
+
+        type_mesh_id(&mut app, part, "rbxassetid://990250302");
+        let zero = Some(Variant::Vector3(Vector3::new(0.0, 0.0, 0.0)));
+        assert_eq!((own(&app, part, "InitialSize"), own(&app, part, "MeshSize")), (zero.clone(), zero));
+        assert_eq!(own(&app, part, "VertexCount"), Some(Variant::Int32(0)));
+        assert_eq!(own(&app, part, "AeroMeshData"), Some(Variant::SharedString(SharedString::new(vec![]))));
+        assert!(matches!(physics_mesh::of_part(&app.ed.game.doc, part), Some(Geometry::Block)));
+        assert_eq!(own(&app, part, "CollisionFidelity"), Some(Variant::Enum(Enum::from_u32(FIDELITY_HULL))));
+
+        let mesh = std::sync::Arc::new(rustudio_physics::collision::l_prism_obj().into_bytes());
+        app.ed.props.poll_meshes(&mut app.ed.game.doc, false, |_| Fetch::Ready(mesh.clone()));
+        let sized = super::SizedMesh::parse(&mesh).unwrap();
+        let new = physics_mesh::build_physical_config(&sized.mesh.positions, sized.size, FIDELITY_HULL);
+        for (name, value) in new.dom_properties() {
+            assert_eq!(own(&app, part, name.as_str()), Some(value), "{name}");
+        }
+        assert_ne!(new.data, old.data);
+
+        app.ed.game.doc.undo();
+        assert_eq!(own(&app, part, "InitialSize"), Some(Variant::Vector3(rustudio_core::math::rv3(old_size))));
+        assert_eq!(own(&app, part, "PhysicalConfigData"), Some(Variant::SharedString(SharedString::new(old.data.clone()))));
+
+        // The mesh it already has, typed again, changes nothing.
+        let revision = app.ed.game.doc.place_revision;
+        type_mesh_id(&mut app, part, "rbxassetid://990250301");
+        assert_eq!(app.ed.game.doc.place_revision, revision);
+        assert!(app.ed.props.pending_meshes.is_empty());
+    }
+
+    #[test]
+    fn redo_after_undo_before_mesh_download_keeps_pending_metadata() {
+        use rbx_dom_weak::types::Variant;
+        use rustudio_core::assets::Fetch;
+        let ctx = egui::Context::default();
+        let (mut app, part) = editor_with_mesh_part(&ctx);
+        let mesh = std::sync::Arc::new(rustudio_physics::collision::l_prism_obj().into_bytes());
+        let expected_size = Some(Variant::Vector3(rustudio_core::math::rv3(
+            super::SizedMesh::parse(&mesh).unwrap().size,
+        )));
+
+        // Type an uncached mesh id, undo BEFORE it finishes downloading, let the
+        // poll run while undone, then redo and poll again.
+        type_mesh_id(&mut app, part, "rbxassetid://990250401");
+        app.ed.game.doc.undo();
+        app.ed.props.poll_meshes(&mut app.ed.game.doc, false, |_| Fetch::Pending);
+        assert_eq!(app.ed.props.pending_meshes.len(), 1, "must keep pending mesh while on redo stack");
+        // Even if the download finishes while undone, keep waiting for redo.
+        app.ed.props.poll_meshes(&mut app.ed.game.doc, false, |_| Fetch::Ready(mesh.clone()));
+        assert_eq!(app.ed.props.pending_meshes.len(), 1);
+        assert_eq!(own(&app, part, "InitialSize"), None);
+
+        // Redo restores the MeshId and the next poll populates InitialSize in that step.
+        app.ed.game.doc.redo();
+        app.ed.props.poll_meshes(&mut app.ed.game.doc, false, |_| Fetch::Ready(mesh.clone()));
+        assert!(app.ed.props.pending_meshes.is_empty());
+        assert_eq!(own(&app, part, "InitialSize"), expected_size);
+
+        // Undoing now clears both MeshId and InitialSize together.
+        app.ed.game.doc.undo();
+        assert_eq!((own(&app, part, "MeshId"), own(&app, part, "InitialSize")), (None, None));
     }
 
     #[test]

@@ -94,9 +94,12 @@ impl Editor {
     }
 
     fn native_play_side_label(&self) -> Option<&'static str> {
-        self.game.play.as_ref().map(|p| match p.showing {
-            rustudio_engine::runtime::Side::Server => "Server",
-            rustudio_engine::runtime::Side::Client => "Client",
+        if !self.game.is_playing() {
+            return None;
+        }
+        Some(match self.game.focused_play_client() {
+            Some(_) => "Client",
+            None => "Server",
         })
     }
 
@@ -298,7 +301,13 @@ impl Editor {
         self.command_eval_seq = self.command_eval_seq.wrapping_add(1);
         let id = (1u64 << 62) | self.command_eval_seq;
 
-        if let Some(side) = self.game.play.as_ref().map(|p| p.showing) {
+        if self.game.is_playing() {
+            // The view in front: the focused window when each client has its
+            // own (`showing` stays on the server there), else the side shown.
+            let side = match self.game.focused_play_client() {
+                Some(_) => rustudio_engine::runtime::Side::Client,
+                None => rustudio_engine::runtime::Side::Server,
+            };
             match self.game.mcp_eval_start(side, code, id) {
                 Ok(()) => {
                     self.command_evals.push((Some(side), id));

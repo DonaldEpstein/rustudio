@@ -999,6 +999,54 @@ mod tests {
         assert!(!cb.is_bookmarked("print('hi')"));
     }
 
+    /// In Play a command runs in the DataModel in front, the server's or a
+    /// client's, switched in one view or by focusing a client's own window.
+    #[test]
+    fn command_bar_runs_on_the_side_in_front_in_play() {
+        use rustudio_engine::runtime::{RunMode, Side};
+        for windows in [false, true] {
+            let ctx = egui::Context::default();
+            let mut app =
+                crate::app::RustudioApp::new_in(&ctx, None, None, None, crate::app::Harness::test_empty(), false);
+            let ed = &mut app.ed;
+            ed.game.fixed_dt = Some(1.0 / 60.0);
+            ed.game.default_player_scripts = false;
+            ed.start_play(RunMode::Play);
+            let joined = (0..600).any(|_| {
+                ed.play_tick(&ctx, 1.0 / 60.0);
+                ed.game.run_luau_client(0, "assert(game.Players.LocalPlayer.PlayerGui)").is_none()
+            });
+            assert!(joined, "the client joined");
+            if windows {
+                // (the main view is the server's then)
+                ed.show_play_side(Side::Server);
+                ed.game.play.as_mut().unwrap().multi_window = true;
+            }
+            for side in [Side::Client, Side::Server, Side::Client] {
+                if windows {
+                    ed.game.play.as_mut().unwrap().focused_client = (side == Side::Client).then_some(0);
+                } else {
+                    ed.show_play_side(side);
+                }
+                let name = format!("{}{side:?}", if windows { "Window" } else { "View" });
+                ed.run_command_bar_luau(&format!("Instance.new('Sound', workspace).Name = '{name}' print('made {name}')"));
+                for _ in 0..10 {
+                    ed.play_tick(&ctx, 1.0 / 60.0);
+                }
+                let has = format!("assert(workspace:FindFirstChild('{name}'))");
+                assert_eq!(ed.game.run_luau_client(0, &has), None, "{name}: the client has it");
+                let on_server = ed.game.run_luau(Side::Server, &has).is_none();
+                assert_eq!(on_server, side == Side::Server, "{name}: on the server");
+                let line = format!("[{side:?}] made {name}");
+                assert!(
+                    ed.game.log.iter().any(|l| l.text.starts_with(&line)),
+                    "{line}: {:?}",
+                    ed.game.log.iter().map(|l| &l.text).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
     #[test]
     fn command_bar_executes_luau_in_edit_vm_logs_output_and_supports_undo() {
         let ctx = egui::Context::default();

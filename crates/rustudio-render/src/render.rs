@@ -630,8 +630,8 @@ impl LightShadows {
 
 /// Seconds since the first light shadow was planned (lshadow.rs fades).
 fn lshadow_clock() -> f64 {
-    static T0: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
-    T0.elapsed().as_secs_f64()
+    static T0: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(rustudio_core::sim_clock::now);
+    rustudio_core::sim_clock::since(*T0).as_secs_f64()
 }
 const SAMPLES: u32 = 4;
 const SHADOW_SIZE: u32 = rustudio_core::mech::SHADOW_MAP_TEXELS;
@@ -1016,11 +1016,44 @@ pub mod gpu_check {
 
     pub(crate) static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    pub fn build_and_draw(instance: &wgpu::Instance, adapter: &wgpu::Adapter, limits: Option<wgpu::Limits>) {
-        // `render_thread::HELD` is process-global, so parallel tests using
-        // distinct `wgpu::Device`s must serialize their `build_and_draw` calls.
+    /// The app's pipeline prebuild, waited for (tests/pipelines.rs): panics
+    /// with wgpu's errors when a pipeline was refused, and when the thread
+    /// left some out.
+    pub fn prebuild_every_pipeline(adapter: &wgpu::Adapter) {
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let info = adapter.get_info();
+        let (device, queue) = open_device(adapter, None);
+        // (error scopes are per thread, so they would miss that thread's errors)
+        let errors = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let caught = errors.clone();
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| caught.lock().unwrap().push(e.to_string())));
+        let caps = crate::gpu_caps::GpuCaps::of_adapter(adapter, &device);
+        let mut r = Renderer::with_caps(&device, &queue, &caps);
+        if r.tight
+            || crate::gpu_caps::single_context_backend(&device)
+            || startup_samples(&caps) == 1
+            || std::env::var_os("RUSTUDIO_NO_PIPELINE_PREBUILD").is_some()
+        {
+            eprintln!("SKIPPED prebuild_every_pipeline: prebuild disabled on {} ({:?})", info.name, info.backend);
+            return;
+        }
+        let thread = r
+            .prebuild_pipelines(&device, &queue)
+            .unwrap_or_else(|| panic!("{} ({:?}): no prebuild on this device", info.name, info.backend));
+        thread.join().expect("the prebuild thread panicked");
+        for samples in [startup_samples(&caps), 1] {
+            let pending = r.pipelines_pending[sample_slot(samples)].take().expect("a set for each sample count");
+            let made = pending.recv().expect("the prebuild thread sent no pipelines");
+            // (the last one warm_all makes)
+            assert!(made.linear_transparent_culled.get().is_some(), "{samples} sample(s): the prebuild stopped early");
+        }
+        let errors = errors.lock().unwrap();
+        assert!(errors.is_empty(), "{} ({:?}): {errors:#?}", info.name, info.backend);
+        eprintln!("every pipeline compiled on {} ({:?})", info.name, info.backend);
+    }
+
+    /// A device as the app opens it, or with `limits` of a lesser GPU.
+    fn open_device(adapter: &wgpu::Adapter, limits: Option<wgpu::Limits>) -> (wgpu::Device, wgpu::Queue) {
         let limits = limits.unwrap_or_else(|| crate::gpu_caps::required_limits(&adapter.limits()));
         let desc = wgpu::DeviceDescriptor {
             required_limits: limits,
@@ -1029,8 +1062,18 @@ pub mod gpu_check {
                     | wgpu::Features::DEPTH_CLIP_CONTROL),
             ..Default::default()
         };
-        let (device, queue) = crate::gpu_caps::block_on(adapter.request_device(&desc))
-            .unwrap_or_else(|e| panic!("{} ({:?}) refused rustudio's limits: {e}", info.name, info.backend));
+        crate::gpu_caps::block_on(adapter.request_device(&desc)).unwrap_or_else(|e| {
+            let info = adapter.get_info();
+            panic!("{} ({:?}) refused rustudio's limits: {e}", info.name, info.backend)
+        })
+    }
+
+    pub fn build_and_draw(instance: &wgpu::Instance, adapter: &wgpu::Adapter, limits: Option<wgpu::Limits>) {
+        // `render_thread::HELD` is process-global, so parallel tests using
+        // distinct `wgpu::Device`s must serialize their `build_and_draw` calls.
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let info = adapter.get_info();
+        let (device, queue) = open_device(adapter, limits);
         let caps = crate::gpu_caps::GpuCaps::of_adapter(adapter, &device);
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut r = Renderer::with_caps(&device, &queue, &caps);
@@ -1098,6 +1141,26 @@ pub mod gpu_check {
             alpha: 1.0,
             ..scene.parts[0].draw
         };
+
+        // A restored dock can show a plugin before the first world target exists.
+        let req = vf::Request {
+            size: [64, 64],
+            cam: Xform { pos: Vec3::new(0.0, 0.0, 10.0), rot: glam::Mat3::IDENTITY },
+            fov_y: 1.0,
+            ambient: [0.5; 3],
+            light: [1.0; 3],
+            light_dir: -Vec3::Y,
+            background: [0.0, 0.0, 0.0, 1.0],
+        };
+        let (preview, block) = (Ref::new(), Ref::new());
+        r.set_layer(block, Some(preview));
+        r.set_item(block, vec![host]);
+        r.render_viewport_frames(&rs, &std::collections::HashMap::from([(preview, req)]));
+        assert_eq!(r.vf.drawn, 1);
+        assert!(r.vf_texture(preview).is_some());
+        assert!(r.target_size().is_none());
+        r.remove_layered_item(block);
+
         let texture = PartDraw { custom_mesh: Some(plane), texture: Some(0), tex_mode: TexMode::Decal, cast_shadow: false, ..host };
         r.set_item(Ref::new(), vec![host, texture]);
         // Exercise water and glass depth plus a transparent instance
@@ -1246,15 +1309,6 @@ pub mod gpu_check {
         let (layer, part) = (Ref::new(), Ref::new());
         r.set_layer(part, Some(layer));
         r.set_item(part, vec![PartDraw { custom_mesh: None, ..scene.parts[0].draw }]);
-        let req = vf::Request {
-            size: [64, 64],
-            cam: Xform { pos: Vec3::new(0.0, 0.0, 10.0), rot: glam::Mat3::IDENTITY },
-            fov_y: 1.0,
-            ambient: [0.5; 3],
-            light: [1.0; 3],
-            light_dir: -Vec3::Y,
-            background: [0.0, 0.0, 0.0, 1.0],
-        };
         r.render_viewport_frames(&rs, &std::collections::HashMap::from([(layer, req)]));
         let main_vf_tex = r.vf_texture(layer).expect("the ViewportFrame was not drawn");
         // Detached PlayClient extra viewports keep isolated ViewportFrame layers and
@@ -2422,7 +2476,7 @@ mod cull_tests {
         .iter()
         .any(|id| !rustudio_core::assets::resolve(id, None).is_some_and(|p| p.is_file()))
         {
-            eprintln!("no Studio cloud textures, skipped");
+            rustudio_core::test_files::skip("Roblox Studio's cloud textures");
             return;
         }
         let Some((mut r, rs, block)) = setup() else { return };
@@ -2847,6 +2901,147 @@ mod cull_tests {
                 "quality={quality:?}: Glass pane should refract opaque back wall + blue back-wall texture cleanly, got rgb={glass_px:?}",
             );
         }
+    }
+
+    /// UVs past a Decal's image hold its edge at low and full quality, however
+    /// far they run per pixel, and never pick up the opposite edge.
+    #[test]
+    fn decal_past_its_image_holds_the_edge() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else { return };
+        let cam = crate::camera::Camera { pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, fov_deg: 90.0, ..Default::default() };
+        let sz = 128usize;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(sz as f32, sz as f32));
+        let doc = rustudio_core::doc::Document::new_place();
+        let irr = [Vec3::splat(0.5); 6];
+        let fl = crate::lighting::globals(&doc, &cam, rect, 0, false, &irr, &irr);
+        // Red on the left half, blue on the right.
+        let n = 256u32;
+        let rgba: Vec<u8> = (0..n * n).flat_map(|i| if i % n < n / 2 { [255, 0, 0, 255] } else { [0, 0, 255, 255] }).collect();
+        let tex = r.add_texture(&rs.device, &rs.queue, n, n, &rgba);
+        let quad = [(-0.5f32, -0.5f32), (0.5, -0.5), (0.5, 0.5), (-0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)];
+        for (name, v_scale) in [("past in u", 1.0f32), ("past in u and v", 8.0)] {
+            let mesh = r.add_mesh(
+                &rs.device,
+                &quad.map(|(x, y)| Vec3::new(x, y, 0.5)),
+                &[Vec3::Z; 6],
+                &quad.map(|(x, y)| glam::Vec2::new(5.5 + 8.0 * x, (0.5 - y) * v_scale)),
+            );
+            // (a solid host, so the low profile draws the decal with shade_decal_low)
+            let host = part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -8.0), Vec3::new(8.0, 8.0, 0.2));
+            let decal = PartDraw {
+                custom_mesh: Some(mesh),
+                texture: Some(tex),
+                tex_mode: TexMode::Decal,
+                color: [1.0; 3],
+                alpha: 1.0,
+                material: 0.0,
+                material_id: 256,
+                cast_shadow: false,
+                ..host
+            };
+            let item = Ref::new();
+            r.set_item(item, vec![host, decal]);
+            for quality in [Some(crate::quality::Profile::at(1)), None] {
+                let frame = Frame {
+                    globals: fl.globals,
+                    postfx: Default::default(),
+                    quality,
+                    cull_view_proj: cam.view_proj(rect),
+                    fov_y: cam.fov_deg.to_radians(),
+                    lights: &[],
+                    shadows: false,
+                    immediate_shadows: true,
+                    sun_cascades: crate::sun_shadow::cascades(cam.pos, cam.forward(), [1.0, 1.0], fl.sun, 0.2),
+                    lines: &[],
+                    sky: false,
+                    water: Default::default(),
+                    clouds: None,
+                    probe: None,
+                    wireframe: false,
+                    adorn: &[],
+                };
+                r.render_with_effects(&rs, [sz as u32, sz as u32], &frame, None);
+                r.finish_frame(&rs);
+                let img = r.read_frame(&rs).unwrap().2;
+                for x in [40usize, 52, 64, 76, 88] {
+                    let i = (64 * sz + x) * 4;
+                    let (red, blue) = (img[i], img[i + 2]);
+                    assert!(blue > 100 && red < blue / 4, "{name}, quality={quality:?}, x={x}: rgb={:?}", &img[i..i + 3]);
+                }
+            }
+            r.set_item(item, vec![]);
+        }
+    }
+
+    #[test]
+    fn soft_lighting_reflects_the_sky_without_prioritized_quality() {
+        use rbx_dom_weak::{types::Enum, InstanceBuilder, WeakDom};
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else { return };
+        let cam = crate::camera::Camera { pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, fov_deg: 90.0, ..Default::default() };
+        let sz = 64usize;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(sz as f32, sz as f32));
+        let irr = [Vec3::splat(0.5); 6];
+        let item = Ref::new();
+        // The middle pixel of a block's front face, with reflections fading
+        // out at `reach` studs and shading at `detail` (perf.x).
+        let mut shot = |prioritize: bool, scale: f32, color: f32, reach: f32, detail: f32| -> [u8; 3] {
+            let doc = rustudio_core::doc::Document::from_template_dom(
+                WeakDom::new(InstanceBuilder::new("DataModel").with_child(
+                    InstanceBuilder::new("Lighting")
+                        .with_name("Lighting")
+                        .with_property("LightingStyle", Enum::from_u32(1))
+                        .with_property("PrioritizeLightingQuality", prioritize)
+                        .with_property("GlobalShadows", false)
+                        .with_property("EnvironmentDiffuseScale", 1.0f32)
+                        .with_property("EnvironmentSpecularScale", scale),
+                )),
+                String::new(),
+            );
+            let mut fl = crate::lighting::globals(&doc, &cam, rect, 0, false, &irr, &irr);
+            fl.globals.env_spec[0] = 1.0 / reach;
+            fl.globals.perf[0] = detail;
+            let host = part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -8.0), Vec3::new(8.0, 8.0, 0.2));
+            r.set_item(item, vec![PartDraw { color: [color; 3], ..host }]);
+            let frame = Frame {
+                globals: fl.globals,
+                postfx: Default::default(),
+                quality: None,
+                cull_view_proj: cam.view_proj(rect),
+                fov_y: cam.fov_deg.to_radians(),
+                lights: &[],
+                shadows: false,
+                immediate_shadows: true,
+                sun_cascades: crate::sun_shadow::cascades(cam.pos, cam.forward(), [1.0, 1.0], fl.sun, 0.2),
+                lines: &[],
+                sky: false,
+                water: Default::default(),
+                clouds: None,
+                probe: None,
+                wireframe: false,
+                adorn: &[],
+            };
+            r.render_with_effects(&rs, [sz as u32, sz as u32], &frame, None);
+            r.finish_frame(&rs);
+            let img = r.read_frame(&rs).unwrap().2;
+            let i = (sz / 2 * sz + sz / 2) * 4;
+            [img[i], img[i + 1], img[i + 2]]
+        };
+        let sum = |c: [u8; 3]| c.iter().map(|v| i32::from(*v)).sum::<i32>();
+        // A black part shows only what it reflects, plus a faint sun highlight.
+        let (off, on) = (shot(false, 1.0, 0.0, 1200.0, 2.0), shot(true, 1.0, 0.0, 1200.0, 2.0));
+        assert!(sum(off) > 30, "no reflection without PrioritizeLightingQuality: {off:?}");
+        assert!((sum(off) - sum(on)).abs() <= 3, "PrioritizeLightingQuality changed the reflection: {off:?} {on:?}");
+        let (none, half) = (shot(false, 0.0, 0.0, 1200.0, 2.0), shot(false, 0.5, 0.0, 1200.0, 2.0));
+        assert!(sum(none) < 10, "reflection at EnvironmentSpecularScale 0: {none:?}");
+        assert!(sum(none) < sum(half) && sum(half) < sum(off), "EnvironmentSpecularScale 0.5 isn't in between: {half:?}");
+        let past = shot(false, 1.0, 0.0, 5.0, 2.0);
+        assert!(sum(past) < 10, "reflection past where it fades out: {past:?}");
+        // Medium detail has no reflections but still gets the sky's diffuse light.
+        let (off, on) = (shot(false, 1.0, 0.5, 1200.0, 1.0), shot(true, 1.0, 0.5, 1200.0, 1.0));
+        assert!((sum(off) - sum(on)).abs() <= 3, "sky light at medium detail: {off:?} {on:?}");
+        r.set_item(item, vec![]);
     }
 
     #[test]
@@ -3579,6 +3774,86 @@ mod cull_tests {
         r.finish_frame(rs);
         crate::render_thread::wait();
         r.read_frame(rs).expect("read_frame").2
+    }
+
+    /// Two SurfaceGuis with the same 2x2 picture enlarged, in one frame: the
+    /// one loaded as nearest neighbour (ResampleMode Pixelated) has only the
+    /// picture's two colours, the smooth one (Default) blends between them.
+    #[test]
+    fn world_gui_keeps_pixelated_images_sharp_beside_smooth_ones() {
+        use crate::world_gui::{push_surface, SurfacePlace};
+        use egui::epaint::{textures::TextureOptions, Color32, ColorImage, ImageDelta};
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, _)) = setup() else { return };
+        let size = [256u32, 128];
+        let image = ColorImage::new([2, 2], vec![Color32::RED, Color32::BLUE, Color32::RED, Color32::BLUE]);
+        let ids = [egui::TextureId::Managed(9001), egui::TextureId::Managed(9002)];
+        for (id, options) in ids.into_iter().zip([TextureOptions::LINEAR, TextureOptions::NEAREST]) {
+            rs.renderer.write().update_texture(&rs.device, &rs.queue, id, &ImageDelta::full(image.clone(), options));
+        }
+        let mut dom = rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel"));
+        let mut batches = Vec::new();
+        for (id, left) in ids.into_iter().zip([-0.9f32, 0.1]) {
+            let root = dom.insert(dom.root_ref(), rbx_dom_weak::InstanceBuilder::new("SurfaceGui"));
+            let mut mesh = egui::Mesh::with_texture(id);
+            let unit = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(1.0));
+            mesh.add_rect_with_uv(unit, unit, Color32::WHITE);
+            // (a unit canvas facing the camera; LightInfluence 0, Brightness 1)
+            let place = SurfacePlace {
+                clip: [[0.8, 0.0, 0.0, 0.0], [0.0, -1.6, 0.0, 0.0], [left, 0.8, 0.5, 1.0]],
+                rel: [[1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 1.0], [0.0, 0.0, -5.0, 0.0]],
+            };
+            push_surface(&mut batches, root, place, std::sync::Arc::new(mesh));
+        }
+        let cam = Vec3::new(0.0, 0.0, 8.0);
+        let view_rel = Mat4::look_to_rh(Vec3::ZERO, -Vec3::Z, Vec3::Y);
+        let mut globals: Globals = bytemuck::Zeroable::zeroed();
+        globals.view_proj = (Mat4::perspective_infinite_reverse_rh(1.0, 2.0, 0.1) * view_rel).to_cols_array_2d();
+        globals.cam_pos = [cam.x, cam.y, cam.z, 0.0];
+        globals.params = [0.0, 1.0, 0.0, 0.0]; // (no lights, exposure 1)
+        // The middle row of each picture, from the first to the last column.
+        let mut rows = [Vec::new(), Vec::new()];
+        for _ in 0..200 {
+            let frame = Frame {
+                globals,
+                postfx: Default::default(),
+                quality: None,
+                cull_view_proj: Mat4::perspective_rh(1.0, 2.0, 0.1, 100.0) * Mat4::look_to_rh(cam, -Vec3::Z, Vec3::Y),
+                fov_y: 1.0,
+                lights: &[],
+                shadows: false,
+                immediate_shadows: false,
+                sun_cascades: crate::sun_shadow::cascades(cam, -Vec3::Z, [1.0, 0.5], Vec3::Y, 0.2),
+                lines: &[],
+                sky: false,
+                water: Default::default(),
+                clouds: None,
+                probe: None,
+                wireframe: false,
+                adorn: &[],
+            };
+            r.render(&rs, size, &frame);
+            r.draw_world_gui(&rs, (0, None), &batches, None);
+            r.finish_frame(&rs);
+            crate::render_thread::wait();
+            let picture = r.read_frame(&rs).expect("read_frame").2;
+            let y = size[1] as usize / 2;
+            for (row, x0) in rows.iter_mut().zip([13usize, 141]) {
+                *row = (x0 + 2..x0 + 100).map(|x| { let i = (y * size[0] as usize + x) * 4; [picture[i], picture[i + 2]] }).collect();
+            }
+            // (the smooth one waits for its mip copy, made on another thread)
+            if rows[0][0][0] > 150 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mixed = |row: &[[u8; 2]]| row.iter().filter(|[red, blue]| *red > 40 && *blue > 40).count();
+        for row in &rows {
+            assert!(row[0][0] > 150 && row[0][1] < 40, "red at the left: {:?}", row[0]);
+            assert!(row[97][1] > 150 && row[97][0] < 40, "blue at the right: {:?}", row[97]);
+        }
+        assert!(mixed(&rows[0]) > 20, "Default blends: {:?}", rows[0]);
+        assert!(mixed(&rows[1]) <= 1, "Pixelated has a hard edge: {:?}", rows[1]);
     }
 
     /// Enlarged 2x2 ColorMap + different-size 4x4 EmissiveMask rendered side by
@@ -9279,7 +9554,7 @@ impl Renderer {
             last_cam_pos: Vec3::ZERO,
             last_cull_vp: Mat4::IDENTITY,
             glass_layout,
-            material_epoch: Instant::now(),
+            material_epoch: rustudio_core::sim_clock::now(),
             post_due: false,
             post_encoder: None,
             shadow,
@@ -9451,96 +9726,106 @@ impl Renderer {
             reshade_view: None,
         };
         r.add_texture(device, queue, 1, 1, &[255, 255, 255, 255]);
+        r
+    }
+
+    /// Compiles the viewport's pipelines on a thread of their own, so that
+    /// neither the first frames nor a scene's first glass or water wait for
+    /// them. The app calls this as soon as it has its renderer. Tests don't:
+    /// each would compile every pipeline and draw with a few
+    /// (tests/pipelines.rs compiles them all, once). None where the device
+    /// compiles only what it draws.
+    pub fn prebuild_pipelines(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<std::thread::JoinHandle<()>> {
         // On a backend that already starts at one sample (OpenGL) the prebuilt
         // set is the viewport's own: compiling it on a second thread holds the
         // shared GL context, and wgpu-hal's context lock gives up after 1 s
         // ("Could not lock adapter context").
-        let start = startup_samples(&r.caps);
-        if !cfg!(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
-            && !crate::gpu_caps::single_context_backend(device)
-            && !r.tight
-            && !crate::gpu_health::oom_seen()
-            && start != 1
-            && std::env::var_os("RUSTUDIO_NO_PIPELINE_PREBUILD").is_none()
+        let start = startup_samples(&self.caps);
+        if cfg!(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+            || crate::gpu_caps::single_context_backend(device)
+            || self.tight
+            || crate::gpu_health::oom_seen()
+            || start == 1
+            || std::env::var_os("RUSTUDIO_NO_PIPELINE_PREBUILD").is_some()
         {
-            // Hand the base `Arc<ViewportPipelines>` sets to Main immediately
-            // after `ViewportPipelines::new` (fast shader-module + layout init)
-            // so frame 1 never blocks on 40+ lazy pipeline compiles, then
-            // asynchronously warm the lazy `OnceLock` pipelines after a brief
-            // grace period so egui's font atlas and initial viewport targets
-            // allocate cleanly without driver-lock or VRAM contention.
-            // Only prebuild WebGPU-guaranteed sample counts (`start` and `1`):
-            // `Rgb10a2Unorm` is only guaranteed to support 1x and 4x MSAA.
-            let mut plan: Vec<(u32, std::sync::mpsc::Sender<Arc<ViewportPipelines>>)> = Vec::with_capacity(2);
-            let mut receivers: Vec<(usize, std::sync::mpsc::Receiver<Arc<ViewportPipelines>>)> = Vec::with_capacity(2);
-            for samples in [start, 1] {
-                let (tx, rx) = std::sync::mpsc::channel();
-                plan.push((samples, tx));
-                receivers.push((sample_slot(samples), rx));
-            }
-            let (device, queue) = (device.clone(), queue.clone());
-            let (g, t, gl, tr, reduced, tight, clamp, storage_lights, full_mat) = (
-                r.globals_layout.clone(),
-                r.tex_layout.clone(),
-                r.glass_layout.clone(),
-                r.terrain_layout.clone(),
-                r.reduced,
-                r.tight,
-                r.caps.depth_bias_clamp(),
-                r.caps.storage_buffers(),
-                full_mat_params(&r.caps),
-            );
-            let spawned = std::thread::Builder::new()
-                .name("rustudio-pipelines".into())
-                .stack_size(crate::SHADER_STACK_SIZE)
-                .spawn(move || {
-                    let mut to_warm: Vec<Arc<ViewportPipelines>> = Vec::with_capacity(plan.len());
-                    // (once the process is exiting nothing may be freed either)
-                    let leave = |to_warm, device, queue, layouts| std::mem::forget((to_warm, device, queue, layouts));
-                    for (idx, (samples, tx)) in plan.into_iter().enumerate() {
-                        if idx > 0 && crate::gpu_health::oom_seen() {
-                            break;
-                        }
-                        let Some(_gpu) = crate::render_thread::gpu_work() else {
-                            return leave(to_warm, device, queue, (g, t, gl, tr));
-                        };
-                        let made = Arc::new(ViewportPipelines::new(
-                            &device,
-                            &queue,
-                            &g,
-                            &t,
-                            &gl,
-                            &tr,
-                            samples,
-                            reduced,
-                            tight,
-                            clamp,
-                            storage_lights,
-                            full_mat,
-                            None,
-                        ));
-                        let _ = tx.send(Arc::clone(&made));
-                        to_warm.push(made);
+            return None;
+        }
+        // Hand the base `Arc<ViewportPipelines>` sets to Main immediately
+        // after `ViewportPipelines::new` (fast shader-module + layout init)
+        // so frame 1 never blocks on 40+ lazy pipeline compiles, then
+        // asynchronously warm the lazy `OnceLock` pipelines after a brief
+        // grace period so egui's font atlas and initial viewport targets
+        // allocate cleanly without driver-lock or VRAM contention.
+        // Only prebuild WebGPU-guaranteed sample counts (`start` and `1`):
+        // `Rgb10a2Unorm` is only guaranteed to support 1x and 4x MSAA.
+        let mut plan: Vec<(u32, std::sync::mpsc::Sender<Arc<ViewportPipelines>>)> = Vec::with_capacity(2);
+        let mut receivers: Vec<(usize, std::sync::mpsc::Receiver<Arc<ViewportPipelines>>)> = Vec::with_capacity(2);
+        for samples in [start, 1] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            plan.push((samples, tx));
+            receivers.push((sample_slot(samples), rx));
+        }
+        let (device, queue) = (device.clone(), queue.clone());
+        let (g, t, gl, tr, reduced, tight, clamp, storage_lights, full_mat) = (
+            self.globals_layout.clone(),
+            self.tex_layout.clone(),
+            self.glass_layout.clone(),
+            self.terrain_layout.clone(),
+            self.reduced,
+            self.tight,
+            self.caps.depth_bias_clamp(),
+            self.caps.storage_buffers(),
+            full_mat_params(&self.caps),
+        );
+        let thread = std::thread::Builder::new()
+            .name("rustudio-pipelines".into())
+            .stack_size(crate::SHADER_STACK_SIZE)
+            .spawn(move || {
+                let mut to_warm: Vec<Arc<ViewportPipelines>> = Vec::with_capacity(plan.len());
+                // (once the process is exiting nothing may be freed either)
+                let leave = |to_warm, device, queue, layouts| std::mem::forget((to_warm, device, queue, layouts));
+                for (idx, (samples, tx)) in plan.into_iter().enumerate() {
+                    if idx > 0 && crate::gpu_health::oom_seen() {
+                        break;
                     }
-                    // Let Main finish frame 1 (egui font atlas + viewport targets)
-                    // before warming unused lazy variants in the background.
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                    // (GPU objects drop before the hold: render_thread::quiesce)
                     let Some(_gpu) = crate::render_thread::gpu_work() else {
                         return leave(to_warm, device, queue, (g, t, gl, tr));
                     };
-                    let (to_warm, device, _others) = (to_warm, device, (queue, g, t, gl, tr));
-                    for made in &to_warm {
-                        made.warm_all(&device);
-                    }
-                });
-            if spawned.is_ok() {
-                for (slot, rx) in receivers {
-                    r.pipelines_pending[slot] = Some(rx);
+                    let made = Arc::new(ViewportPipelines::new(
+                        &device,
+                        &queue,
+                        &g,
+                        &t,
+                        &gl,
+                        &tr,
+                        samples,
+                        reduced,
+                        tight,
+                        clamp,
+                        storage_lights,
+                        full_mat,
+                        None,
+                    ));
+                    let _ = tx.send(Arc::clone(&made));
+                    to_warm.push(made);
                 }
-            }
+                // Let Main finish frame 1 (egui font atlas + viewport targets)
+                // before warming unused lazy variants in the background.
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                // (GPU objects drop before the hold: render_thread::quiesce)
+                let Some(_gpu) = crate::render_thread::gpu_work() else {
+                    return leave(to_warm, device, queue, (g, t, gl, tr));
+                };
+                let (to_warm, device, _others) = (to_warm, device, (queue, g, t, gl, tr));
+                for made in &to_warm {
+                    made.warm_all(&device);
+                }
+            })
+            .ok()?;
+        for (slot, rx) in receivers {
+            self.pipelines_pending[slot] = Some(rx);
         }
-        r
+        Some(thread)
     }
 
     /// The last frame as shown (RGBA8, top row first): width, height,
@@ -12003,10 +12288,10 @@ impl Renderer {
                     let job_raw = base_raw.clone();
                     let spawned = std::thread::Builder::new()
                         .name("rustudio-sky-env".into())
-                        .spawn(move || {
+                        .spawn(rustudio_core::loading::counted(move || {
                             let mips = prefilter_env_mips(&job_raw, pre, atmos.as_ref());
                             let _ = tx.send((sky_gen, base, desired_key, mips));
-                        });
+                        }));
                     if spawned.is_ok() {
                         self.sky_env_job = Some((desired_key, rx));
                     } else {
@@ -12561,7 +12846,7 @@ impl Renderer {
             lightgrid_skylight,
             lightgrid_sun,
             env_diffuse_scale: g.sky_grad[0][3],
-            env_specular_scale: g.env_spec[0],
+            env_specular_scale: g.sky_grad[1][3],
             env_probe_blend: g.env_spec[3],
             fog_enabled: g.fog[2] > 0.5,
             atmosphere_density: g.atmos[3],
@@ -12608,6 +12893,23 @@ impl Renderer {
         if let Some(t) = self.target.as_ref() {
             self.postfx.rebuild_targets(&rs.device, t.size, t.samples, &t.hdr_view, &t.depth);
         }
+    }
+
+    fn glass_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        tight: bool,
+        color: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        let entries = [
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(color) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
+        ];
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("glass scene snapshot"), layout,
+            entries: if tight { &[] } else { &entries },
+        })
     }
 
     fn try_make_target(&mut self, rs: &egui_wgpu::RenderState, size: [u32; 2], samples: u32) -> bool {
@@ -12680,18 +12982,7 @@ impl Renderer {
         let glass_depth = glass_depth_tex.create_view(&Default::default());
         owned_textures.push(glass_depth_tex);
         let scene_copy_view = scene_copy.create_view(&Default::default());
-        let glass_entries: Vec<_> = if self.tight {
-            Vec::new()
-        } else {
-            vec![
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&scene_copy_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&glass_depth) },
-            ]
-        };
-        let glass_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("glass scene snapshot"), layout: &self.glass_layout,
-            entries: &glass_entries,
-        });
+        let glass_bg = Self::glass_group(device, &self.glass_layout, self.tight, &scene_copy_view, &glass_depth);
         let display = tex(
             "viewport",
             DISPLAY_FORMAT,
@@ -13572,7 +13863,7 @@ impl Renderer {
             && !frame.wireframe
             && !low_detail
             && frame.quality.is_none_or(|p| p.level() >= 4 || !rustudio_core::rustudio_settings::weak_gpu());
-        globals.cam_pos[3] = self.material_epoch.elapsed().as_secs_f32();
+        globals.cam_pos[3] = rustudio_core::sim_clock::since(self.material_epoch).as_secs_f32();
         // Deterministic isolated render probes (no effect in ordinary runs).
         if let Some(t) = env_material_time() {
             globals.cam_pos[3] = t;

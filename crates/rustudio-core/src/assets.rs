@@ -1212,11 +1212,11 @@ fn download_shared(a: AssetRef, download: impl FnOnce() -> Result<Vec<u8>, Strin
 /// How soon a download is wanted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Priority {
-    /// Something waits for it: a part on screen, a sound told to play, an
-    /// animation a track was made for.
+    /// Interactive requests such as GUI images, sounds and animation tracks.
     Needed,
-    /// ContentProvider:PreloadAsync, warming the cache: after everything
-    /// needed, and never on more than a few of the download slots.
+    /// Meshes and textures discovered in bulk while walking the scene.
+    Scene,
+    /// ContentProvider:PreloadAsync warms the cache on a limited share of slots.
     Preload,
 }
 
@@ -1237,6 +1237,8 @@ struct Scheduler {
 #[derive(Default)]
 struct Queues {
     needed: std::collections::VecDeque<DownloadJob>,
+    scene: std::collections::VecDeque<DownloadJob>,
+    scene_turn: bool,
     preload: std::collections::VecDeque<DownloadJob>,
     preload_active: usize,
     needed_streak: usize,
@@ -1247,40 +1249,34 @@ impl Scheduler {
         let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match priority {
             Priority::Needed => q.needed.push_back(job),
+            Priority::Scene => q.scene.push_back(job),
             Priority::Preload => q.preload.push_back(job),
         }
         drop(q);
         self.changed.notify_one();
     }
 
-    /// The next job: a needed one, else a preload while fewer than
-    /// [`MAX_PRELOAD_DOWNLOADS`] run — with a periodic fairness slot for
-    /// preloads so `ContentProvider:PreloadAsync` (e.g. spawn-area meshes
-    /// during a loading screen) cannot starve behind thousands of distant
-    /// scene assets in `needed`.
+    /// Alternate interactive and scene downloads so neither waits behind a
+    /// whole map or animation library. Reserve every fifth turn for preloads.
     fn next(&self) -> (DownloadJob, Priority) {
         let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if q.needed_streak >= 4
-                && q.preload_active < MAX_PRELOAD_DOWNLOADS
-                && !q.preload.is_empty()
-            {
+            let idle = q.needed.is_empty() && q.scene.is_empty();
+            if (idle || q.needed_streak >= 4) && q.preload_active < MAX_PRELOAD_DOWNLOADS {
                 if let Some(job) = q.preload.pop_front() {
                     q.preload_active += 1;
                     q.needed_streak = 0;
                     return (job, Priority::Preload);
                 }
             }
-            if let Some(job) = q.needed.pop_front() {
+            if !idle {
                 q.needed_streak = q.needed_streak.saturating_add(1);
-                return (job, Priority::Needed);
-            }
-            if q.preload_active < MAX_PRELOAD_DOWNLOADS {
-                if let Some(job) = q.preload.pop_front() {
-                    q.preload_active += 1;
-                    q.needed_streak = 0;
-                    return (job, Priority::Preload);
+                if q.needed.is_empty() || (q.scene_turn && !q.scene.is_empty()) {
+                    q.scene_turn = false;
+                    return (q.scene.pop_front().unwrap(), Priority::Scene);
                 }
+                q.scene_turn = true;
+                return (q.needed.pop_front().unwrap(), Priority::Needed);
             }
             q = self.changed.wait(q).unwrap_or_else(|e| e.into_inner());
         }
@@ -1297,20 +1293,20 @@ impl Scheduler {
 
     fn has_queued(&self) -> bool {
         let q = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        !q.needed.is_empty() || !q.preload.is_empty()
+        !q.needed.is_empty() || !q.scene.is_empty() || !q.preload.is_empty()
     }
 
     #[cfg(test)]
     fn queued(&self) -> (usize, usize) {
         let q = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        (q.needed.len(), q.preload.len())
+        (q.needed.len() + q.scene.len(), q.preload.len())
     }
 }
 
 /// Queues a download job for the asset workers.
 pub fn schedule(priority: Priority, job: impl FnOnce() + Send + 'static) {
     LazyLock::force(&ASSET_WORKERS);
-    SCHEDULER.push(priority, Box::new(job));
+    SCHEDULER.push(priority, Box::new(crate::loading::counted(job)));
 }
 
 static SCHEDULER: LazyLock<Scheduler> = LazyLock::new(|| Scheduler {
@@ -1649,7 +1645,7 @@ fn wasm_queue_fetch(
         PIPELINE.with(|p| {
             let mut p = p.borrow_mut();
             match priority {
-                Priority::Needed => p.download_needed.push_back(job),
+                Priority::Needed | Priority::Scene => p.download_needed.push_back(job),
                 Priority::Preload => p.download_preload.push_back(job),
             }
         });
@@ -1874,7 +1870,7 @@ fn wasm_queue_fetch(
         let mut p = p.borrow_mut();
         if let Some(cbs) = p.inflight.get_mut(&a) {
             cbs.push(on_done);
-            if priority == Priority::Needed {
+            if priority != Priority::Preload {
                 if let Some(pos) = p.cache_preload.iter().position(|j| j.a == a) {
                     if let Some(mut item) = p.cache_preload.remove(pos) {
                         item.priority = Priority::Needed;
@@ -1896,7 +1892,7 @@ fn wasm_queue_fetch(
         p.inflight.insert(a, vec![on_done]);
         let job = CacheJob { a, priority, client };
         match priority {
-            Priority::Needed => p.cache_needed.push_back(job),
+            Priority::Needed | Priority::Scene => p.cache_needed.push_back(job),
             Priority::Preload => p.cache_preload.push_back(job),
         }
         false
@@ -2028,7 +2024,7 @@ fn wasm_queue_fetch(
                     cache_key,
                 };
                 match job.priority {
-                    Priority::Needed => p.resolve_needed.push_back(rj),
+                    Priority::Needed | Priority::Scene => p.resolve_needed.push_back(rj),
                     Priority::Preload => p.resolve_preload.push_back(rj),
                 }
             });
@@ -3389,10 +3385,10 @@ fn web_image(key: String, disk: PathBuf, job: impl FnOnce() -> Result<Vec<u8>, S
         return known;
     }
     if web_image_begin(&key) {
-        std::thread::spawn(move || {
+        std::thread::spawn(crate::loading::counted(move || {
             let r = job();
             web_image_done(key, &disk, r);
-        });
+        }));
     }
     Fetch::Pending
 }
@@ -3944,7 +3940,7 @@ pub fn product_info(id: u64, kind: &str) -> Fetch {
     #[cfg(not(target_arch = "wasm32"))]
     {
         map.insert(key.clone(), None);
-        std::thread::spawn(move || {
+        std::thread::spawn(crate::loading::counted(move || {
             let r = (|| {
                 let mut r = rustudio_account::api::agent()
                     .get(&url)
@@ -3964,7 +3960,7 @@ pub fn product_info(id: u64, kind: &str) -> Fetch {
             if let Ok(mut g) = STATES.lock() {
                 g.get_or_insert_with(HashMap::new).insert(key, Some(r));
             }
-        });
+        }));
         Fetch::Pending
     }
 }
@@ -4029,9 +4025,13 @@ impl AssetStore {
     /// The bytes of a cloud asset: from memory, the disk cache, or a
     /// background download.
     pub fn fetch(&mut self, a: AssetRef) -> Fetch {
+        self.fetch_at(a, Priority::Needed)
+    }
+
+    fn fetch_at(&mut self, a: AssetRef, priority: Priority) -> Fetch {
         let key=format!("rbxassetid://{}{}",a.id,a.version.map(|v|format!("?version={v}")).unwrap_or_default());
         content_track(&key,1);
-        let result=self.fetch_inner(a);
+        let result = self.fetch_inner(a, priority);
         if !matches!(&result,Fetch::Pending){track_fetch(&key,&result);}
         result
     }
@@ -4115,7 +4115,7 @@ impl AssetStore {
         self.memory_bytes = self.memory_bytes.saturating_add(added);
     }
 
-    fn fetch_inner(&mut self, a: AssetRef) -> Fetch {
+    fn fetch_inner(&mut self, a: AssetRef, priority: Priority) -> Fetch {
         if let Some(b) = self.memory.get(&a) {
             return Fetch::Ready(b.clone());
         }
@@ -4187,7 +4187,7 @@ impl AssetStore {
             let tx = self.tx.clone();
             wasm_queue_fetch(
                 a,
-                Priority::Needed,
+                priority,
                 client,
                 Box::new(move |result| {
                     let _ = tx.send((a, result));
@@ -4200,7 +4200,7 @@ impl AssetStore {
             let client = self.client.clone().or_else(session_client);
             self.pending.insert(a);
             let tx = self.tx.clone();
-            schedule(Priority::Needed, move || {
+            schedule(priority, move || {
                 let result = download_shared(a, || {
                     // (a preload may have cached it while this job queued)
                     if let Some(bytes) = read_cache_file(&cache_path(a)) {
@@ -4355,15 +4355,23 @@ impl AssetStore {
     /// Bytes for any content id (cloud or local; local only while no
     /// scripts run).
     pub fn content(&mut self, id: &str, doc_dir: Option<&Path>) -> Fetch {
+        self.content_at(id, doc_dir, Priority::Needed)
+    }
+
+    fn content_at(&mut self, id: &str, doc_dir: Option<&Path>, priority: Priority) -> Fetch {
         if !self.allows(id) {
             return Fetch::Unavailable(format!("{id}: {LOCAL_IN_PLAY}"));
         }
-        let result=self.content_inner(id,doc_dir);
+        let result = self.content_inner(id, doc_dir, priority);
         track_fetch(id,&result);
         result
     }
     /// Image bytes only. Raw content() stays suitable for models and meshes.
     pub fn texture_content(&mut self, id: &str, doc_dir: Option<&Path>) -> Fetch {
+        self.texture_content_at(id, doc_dir, Priority::Needed)
+    }
+
+    fn texture_content_at(&mut self, id: &str, doc_dir: Option<&Path>, priority: Priority) -> Fetch {
         if !self.allows(id) {
             return Fetch::Unavailable(format!("{id}: {LOCAL_IN_PLAY}"));
         }
@@ -4371,7 +4379,7 @@ impl AssetStore {
         let source = asset_ref(id);
         let mut resolver = std::mem::take(&mut self.texture_resolver);
         let previous = source.and_then(|a| resolver.aliases.get(&a).copied());
-        let resolved = resolver.resolve_runtime(id, |uri| self.content(uri, doc_dir));
+        let resolved = resolver.resolve_runtime(id, |uri| self.content_at(uri, doc_dir, priority));
         if let Some(target) = source.and_then(|a| resolver.aliases.get(&a).copied()) {
             if previous != Some(target) {
                 self.messages.push(format!("Texture {id}: resolving Decal to {}", texture_asset_uri(target)));
@@ -4387,7 +4395,7 @@ impl AssetStore {
         result
     }
 
-    fn content_inner(&mut self, id: &str, doc_dir: Option<&Path>) -> Fetch {
+    fn content_inner(&mut self, id: &str, doc_dir: Option<&Path>, priority: Priority) -> Fetch {
         if let Some(b) = generated(id) {
             return Fetch::Ready(b);
         }
@@ -4401,7 +4409,7 @@ impl AssetStore {
             return fetch_cdn_image(id);
         }
         if let Some(a) = asset_ref(id) {
-            return self.fetch(a);
+            return self.fetch_at(a, priority);
         }
         #[cfg(target_arch = "wasm32")]
         if id.starts_with("rbxasset://") || id.starts_with("rbxlocaltheme://") {
@@ -4576,7 +4584,7 @@ impl MeshCache {
         }
         let roblox = match self.roblox_format.get(id) {
             Some(r) => *r,
-            None => match store.content(id, doc_dir) {
+            None => match store.content_at(id, doc_dir, Priority::Scene) {
                 Fetch::Ready(bytes) => {
                     let r = crate::mesh::studio_format(&bytes);
                     self.roblox_format.insert(id.to_string(), r);
@@ -4641,7 +4649,7 @@ impl MeshCache {
         let parsed = match self.parses.take(key) {
             Some(p) => p,
             None if self.parses.running(key) => return None,
-            None => match store.content(id, doc_dir) {
+            None => match store.content_at(id, doc_dir, Priority::Scene) {
                 Fetch::Pending => return None,
                 Fetch::Unavailable(why) => {
                     if id.starts_with(crate::asset_import::IMPORT_PREFIX) {
@@ -4717,7 +4725,7 @@ impl MeshCache {
         let made = match self.deriving.take(key) {
             Some(m) => m,
             None if self.deriving.running(key) => return None,
-            None => match store.content(id, doc_dir) {
+            None => match store.content_at(id, doc_dir, Priority::Scene) {
                 Fetch::Pending => return None,
                 Fetch::Unavailable(_) => {
                     self.derived.insert(key.to_string(), None);
@@ -5120,7 +5128,7 @@ impl TextureCache {
         }
         let decoded = match self.decoded.remove(id) {
             Some((d, _)) => Some(d),
-            None => match store.texture_content(id, doc_dir) {
+            None => match store.texture_content_at(id, doc_dir, Priority::Scene) {
                 Fetch::Pending => return None,
                 Fetch::Unavailable(why) => {
                     if !is_thumb_uri(id) {
@@ -5311,7 +5319,7 @@ impl TextureCache {
         }
         let decoded = match self.decoded.remove(id) {
             Some((d, _)) => d,
-            None => match store.texture_content(id, doc_dir) {
+            None => match store.texture_content_at(id, doc_dir, Priority::Scene) {
                 Fetch::Pending => return None,
                 Fetch::Unavailable(why) => {
                     if !is_thumb_uri(id) {
@@ -5366,7 +5374,7 @@ impl TextureCache {
         if let Some(px) = self.pixels.get(id) {
             return Some(PixelSource::Pixels(px.clone()));
         }
-        match store.texture_content(id, doc_dir) {
+        match store.texture_content_at(id, doc_dir, Priority::Scene) {
             Fetch::Ready(bytes) => Some(PixelSource::Bytes(bytes)),
             _ => None,
         }
@@ -7026,6 +7034,37 @@ mod tests {
                 .to_string(),
             "Authentication required"
         );
+    }
+
+    #[test]
+    fn scene_backlog_does_not_block_gui_animation_or_preload_downloads() {
+        let scheduler = Scheduler {
+            state: Mutex::new(Queues::default()),
+            changed: Condvar::new(),
+        };
+        let (send, receive) = channel();
+        let enqueue = |priority, name| {
+            let send = send.clone();
+            scheduler.push(priority, Box::new(move || send.send(name).unwrap()));
+        };
+        for _ in 0..100 {
+            enqueue(Priority::Scene, "mesh");
+        }
+        enqueue(Priority::Needed, "gui");
+        enqueue(Priority::Needed, "animation");
+        enqueue(Priority::Preload, "preload");
+        for _ in 0..100 {
+            enqueue(Priority::Needed, "sound");
+        }
+        for _ in 0..5 {
+            let (job, priority) = scheduler.next();
+            job();
+            scheduler.finished(priority);
+        }
+        let first: Vec<_> = receive.try_iter().collect();
+        for name in ["gui", "animation", "mesh", "preload"] {
+            assert!(first.contains(&name), "{name} starved: {first:?}");
+        }
     }
 
     #[test]

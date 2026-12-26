@@ -303,6 +303,8 @@ struct ShapingContext {
     bidi_run: u32,
     /// rustudio: the section's [`TextFormat::outline`].
     outline: Option<GlyphOutline>,
+    /// rustudio: the section's [`TextFormat::blur`].
+    blur: f32,
     /// rustudio: the section's [`TextFormat::studio_advance`].
     studio_advance: Option<StudioAdvance>,
     /// rustudio: the [`StudioAdvance`] state of the job, carried from
@@ -523,6 +525,7 @@ fn layout_shaped_run(
                             h_pos: paragraph.cursor_x_px,
                             is_cjk: is_cjk(chr),
                             outline: ctx.outline,
+                            blur: ctx.blur,
                         },
                     )
                 } else {
@@ -549,6 +552,7 @@ fn layout_shaped_run(
                             h_pos: paragraph.cursor_x_px + x_offset_px,
                             is_cjk: is_cjk(chr),
                             outline: ctx.outline,
+                            blur: ctx.blur,
                         },
                     )
                 } else {
@@ -700,6 +704,7 @@ fn layout_section(
         bidi_level: 0,
         bidi_run: 0,
         outline: format.outline,
+        blur: format.blur,
         studio_advance: format.studio_advance,
         studio_pen: *studio_pen,
     };
@@ -1302,6 +1307,7 @@ fn replace_last_glyph_with_overflow_character(
                             h_pos: overflow_glyph_x * pixels_per_point,
                             is_cjk: is_cjk(overflow_character),
                             outline: section.format.outline,
+                            blur: section.format.blur,
                         },
                     )
                 })
@@ -2562,6 +2568,7 @@ mod tests {
             bidi_level: 0,
             bidi_run: 0,
             outline: None,
+            blur: 0.0,
             studio_advance: None,
             studio_pen: 0,
         };
