@@ -2975,6 +2975,76 @@ mod cull_tests {
     }
 
     #[test]
+    fn soft_lighting_reflects_the_sky_without_prioritized_quality() {
+        use rbx_dom_weak::{types::Enum, InstanceBuilder, WeakDom};
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else { return };
+        let cam = crate::camera::Camera { pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, fov_deg: 90.0, ..Default::default() };
+        let sz = 64usize;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(sz as f32, sz as f32));
+        let irr = [Vec3::splat(0.5); 6];
+        let item = Ref::new();
+        // The middle pixel of a block's front face, with reflections fading
+        // out at `reach` studs and shading at `detail` (perf.x).
+        let mut shot = |prioritize: bool, scale: f32, color: f32, reach: f32, detail: f32| -> [u8; 3] {
+            let doc = rustudio_core::doc::Document::from_template_dom(
+                WeakDom::new(InstanceBuilder::new("DataModel").with_child(
+                    InstanceBuilder::new("Lighting")
+                        .with_name("Lighting")
+                        .with_property("LightingStyle", Enum::from_u32(1))
+                        .with_property("PrioritizeLightingQuality", prioritize)
+                        .with_property("GlobalShadows", false)
+                        .with_property("EnvironmentDiffuseScale", 1.0f32)
+                        .with_property("EnvironmentSpecularScale", scale),
+                )),
+                String::new(),
+            );
+            let mut fl = crate::lighting::globals(&doc, &cam, rect, 0, false, &irr, &irr);
+            fl.globals.env_spec[0] = 1.0 / reach;
+            fl.globals.perf[0] = detail;
+            let host = part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -8.0), Vec3::new(8.0, 8.0, 0.2));
+            r.set_item(item, vec![PartDraw { color: [color; 3], ..host }]);
+            let frame = Frame {
+                globals: fl.globals,
+                postfx: Default::default(),
+                quality: None,
+                cull_view_proj: cam.view_proj(rect),
+                fov_y: cam.fov_deg.to_radians(),
+                lights: &[],
+                shadows: false,
+                immediate_shadows: true,
+                sun_cascades: crate::sun_shadow::cascades(cam.pos, cam.forward(), [1.0, 1.0], fl.sun, 0.2),
+                lines: &[],
+                sky: false,
+                water: Default::default(),
+                clouds: None,
+                probe: None,
+                wireframe: false,
+                adorn: &[],
+            };
+            r.render_with_effects(&rs, [sz as u32, sz as u32], &frame, None);
+            r.finish_frame(&rs);
+            let img = r.read_frame(&rs).unwrap().2;
+            let i = (sz / 2 * sz + sz / 2) * 4;
+            [img[i], img[i + 1], img[i + 2]]
+        };
+        let sum = |c: [u8; 3]| c.iter().map(|v| i32::from(*v)).sum::<i32>();
+        // A black part shows only what it reflects, plus a faint sun highlight.
+        let (off, on) = (shot(false, 1.0, 0.0, 1200.0, 2.0), shot(true, 1.0, 0.0, 1200.0, 2.0));
+        assert!(sum(off) > 30, "no reflection without PrioritizeLightingQuality: {off:?}");
+        assert!((sum(off) - sum(on)).abs() <= 3, "PrioritizeLightingQuality changed the reflection: {off:?} {on:?}");
+        let (none, half) = (shot(false, 0.0, 0.0, 1200.0, 2.0), shot(false, 0.5, 0.0, 1200.0, 2.0));
+        assert!(sum(none) < 10, "reflection at EnvironmentSpecularScale 0: {none:?}");
+        assert!(sum(none) < sum(half) && sum(half) < sum(off), "EnvironmentSpecularScale 0.5 isn't in between: {half:?}");
+        let past = shot(false, 1.0, 0.0, 5.0, 2.0);
+        assert!(sum(past) < 10, "reflection past where it fades out: {past:?}");
+        // Medium detail has no reflections but still gets the sky's diffuse light.
+        let (off, on) = (shot(false, 1.0, 0.5, 1200.0, 1.0), shot(true, 1.0, 0.5, 1200.0, 1.0));
+        assert!((sum(off) - sum(on)).abs() <= 3, "sky light at medium detail: {off:?} {on:?}");
+        r.set_item(item, vec![]);
+    }
+
+    #[test]
     fn depth_tested_adornments_respect_transparent_decals_and_glass() {
         use crate::adorn::{AdornDraw, AdornShading, AdornShape};
 
@@ -12776,7 +12846,7 @@ impl Renderer {
             lightgrid_skylight,
             lightgrid_sun,
             env_diffuse_scale: g.sky_grad[0][3],
-            env_specular_scale: g.env_spec[0],
+            env_specular_scale: g.sky_grad[1][3],
             env_probe_blend: g.env_spec[3],
             fog_enabled: g.fog[2] > 0.5,
             atmosphere_density: g.atmos[3],

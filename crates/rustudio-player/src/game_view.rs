@@ -4306,14 +4306,14 @@ impl Game {
             let _l = rustudio_core::bench::scope("lighting");
             self.frame_lighting_opts(rrect, !bg_server, quality)
         };
-        // Studio's scene environment probe (env_probe.rs): the PBR
-        // technologies' 128 px indoor reflection cube. Skipped on wasm32/iOS
+        // Studio's scene environment probe (env_probe.rs): the 128 px indoor
+        // reflection cube. Nothing reads it at EnvironmentSpecularScale 0. Skipped on wasm32/iOS
         // where 6-face probe rendering + CPU raycasts stall frame times.
         let probe = (!bg_server
             && !self.show_wireframe
             && !cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
             && quality.is_none_or(|p| p.detail() >= 2.0)
-            && globals.env_spec[2] > 0.5
+            && globals.sky_grad[1][3] > 0.0
             && !env_no_env_probe())
         .then(|| {
             let _p = rustudio_core::bench::scope("env_probe");
@@ -6127,6 +6127,8 @@ impl Game {
         if let Some(profile) = quality {
             fl.globals.perf[0] = profile.detail();
             fl.globals.perf[3] = 1.0;
+            let reach = profile.reflection_reach(rustudio_render::lighting::prioritize_lighting_quality(&self.doc));
+            fl.globals.env_spec[0] = 1.0 / reach.max(1e-3);
             fl.postfx.post_fx_tier = profile.post_fx_tier();
             if !profile.depth_of_field() {
                 fl.globals.dof = [0.0; 4];
