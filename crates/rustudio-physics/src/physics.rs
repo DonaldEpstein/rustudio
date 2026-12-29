@@ -3017,11 +3017,22 @@ impl Physics {
         self.query_live = true;
     }
 
+    /// A collision pass outside the solver's step, so queries find the colliders
+    /// where they are now. It uses up rapier's list of edited bodies, which the
+    /// solver reads scripts' writes from: without passing that list on, the next
+    /// step carries a body on from where it was before the write.
+    pub(crate) fn detect_between_steps(&mut self) {
+        self.world.detect_collisions(&(), &());
+        if let Some(sv) = self.studio.as_mut() {
+            sv.bodies.note_edits(&self.world.bodies, self.world.collision_pipeline.processed_bodies());
+        }
+    }
+
     fn prime(&mut self) {
         if self.studio.is_some() {
             // The Studio solver owns islands and sleep: rapier's pipeline never
             // runs, so its island manager stays empty (crates/rustudio-physics/src/solver/step.rs).
-            self.world.detect_collisions(&(), &self.collector);
+            self.detect_between_steps();
         } else {
             self.world.integration_parameters.dt = 1e-6;
             self.world.step_with_events(&(), &self.collector);
@@ -6266,7 +6277,7 @@ impl Physics {
     pub fn sync_guest_colliders(&mut self, mirror: &mut Document) {
         self.sync(mirror);
         self.sync_terrain_colliders();
-        self.world.detect_collisions(&(), &());
+        self.detect_between_steps();
     }
 
     /// A grant is valid for one body lifetime. Rebuilding a body clears
