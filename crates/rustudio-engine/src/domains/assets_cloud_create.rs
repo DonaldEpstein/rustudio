@@ -46,6 +46,7 @@ struct UploadSpec {
     expected_price: Option<u64>,
     is_package: bool,
     payload: UploadPayload,
+    session: rustudio_core::play_session::Session,
 }
 
 #[cfg(test)]
@@ -245,7 +246,7 @@ fn execute_upload(mut spec: UploadSpec) -> CreateOutcome {
     let bytes = match spec.payload {
         UploadPayload::Bytes(b) => b,
         UploadPayload::Speech(speech, universe) => {
-            let speech = crate::speech::speak(speech, universe);
+            let speech = crate::speech::speak(speech, universe, &spec.session);
             let deadline = std::time::Instant::now()
                 + std::time::Duration::from_secs_f32(rustudio_core::mech::SPEECH_TIMEOUT_S + 10.0);
             let spoken = loop {
@@ -294,6 +295,9 @@ fn execute_upload(mut spec: UploadSpec) -> CreateOutcome {
         Ok(api) => api,
         Err((result, message)) => return CreateOutcome::Err { result, message },
     };
+    if let Err(why) = spec.session.may_send() {
+        return CreateOutcome::Err { result: "UploadFailed", message: why.into() };
+    }
 
     let req = AssetUploadRequest {
         asset_type: spec.asset_type,
@@ -453,6 +457,7 @@ fn begin_upload(
         expected_price,
         is_package,
         payload,
+        session: world(lua)?.session.clone(),
     };
 
     let token = NEXT.fetch_add(1, Ordering::Relaxed);

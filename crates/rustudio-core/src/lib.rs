@@ -36,6 +36,7 @@ pub mod grass_stream;
 pub mod motion_trace;
 pub mod sim_clock;
 pub mod speech;
+pub mod play_session;
 pub mod heap;
 pub mod load_trace;
 pub mod loading;

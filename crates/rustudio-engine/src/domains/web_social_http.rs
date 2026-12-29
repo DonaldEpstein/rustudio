@@ -322,6 +322,7 @@ pub(super) fn background(
     lua: &Lua,
     work: impl FnOnce(std::sync::Arc<rustudio_account::Session>, rustudio_account::web_social::CacheScope) -> Result<serde_json::Value,String> + Send + 'static,
 ) -> mlua::Result<u64> {
+    world(lua)?.session.may_send().map_err(rt_err)?;
     let (tx,rx)=mpsc::channel();
     let mut jobs=lua.app_data_mut::<Jobs>().ok_or_else(||rt_err("Web requests unavailable"))?;
     jobs.next+=1;let id=jobs.next;jobs.pending.insert(id,rx);

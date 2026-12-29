@@ -535,6 +535,8 @@ side {
     pub doc: Option<Document>,
     pub mode: RunMode,
     pub side: Side,
+    /// The Play session it is part of, and what that may still send.
+    pub session: rustudio_core::play_session::Session,
     /// True when a separate client exists (Play); remotes are delivered.
     pub has_peer: bool,
     /// Only Play clients wait for initial replication. Scripts outside
@@ -2537,6 +2539,7 @@ impl World {
             guest_touch_interest: None,
             unreliable_rate: remote_xfer::UnreliableRateTracker::default(),
             time: 0.0,
+            session: Default::default(),
             is_studio: true,
             load_module_enabled: false,
             distributed_game_time: 0.0,

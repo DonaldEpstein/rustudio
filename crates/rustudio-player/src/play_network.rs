@@ -2403,7 +2403,10 @@ impl Guest {
         // one-shot frame-1 edits (CFrame/Size/CanCollide/Material/Parent) are
         // observed on the very first `collect_client_link_sync`.
         client.discard_marks_for(rustudio_core::doc::Reader::ClientPhysics);
-        let mut side = new_side(RunMode::Play, Side::Client, true, SignalMode::of(&client))?;
+        if !game.is_play_worker_game {
+            game.session = Default::default();
+        }
+        let mut side = new_side(RunMode::Play, Side::Client, true, SignalMode::of(&client), &game.session)?;
         let authority = rustudio_core::authority::effective(&mirror);
         let w = side.world.as_mut().unwrap();
         w.realtime = game.fixed_dt.is_none();
@@ -4827,6 +4830,25 @@ impl Guest {
 mod join_tests {
     use super::*;
     use rbx_dom_weak::types::{CFrame, Vector3};
+
+    /// Joined, left and joined again: the second time is a session of its own.
+    #[test]
+    fn a_guest_that_joins_again_may_speak_again() {
+        let mut game = Game::new(None);
+        let mut join = || {
+            let mut mirror = Document::new_place();
+            mirror.ensure_services();
+            let players = mirror.find_child(mirror.dom.root_ref(), "Players").unwrap();
+            let player = mirror.dom.insert(players, InstanceBuilder::new("Player").with_name("Player1"));
+            Guest::join(&mut game, mirror, player, None, None).unwrap();
+            let session = game.with_side(Side::Client, |rt, _, _| rt.world_mut().unwrap().session.clone()).unwrap();
+            assert!(session.may_speak().is_ok() && session.may_send().is_ok());
+            game.stop_play(&mut ());
+            assert!(session.may_speak().is_err());
+            session
+        };
+        assert!(!join().is_same(&join()));
+    }
 
     /// A guest's client shares the mirror's instances, and the guest builds
     /// its mirror's collider world only once a client-owned part needs it.

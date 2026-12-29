@@ -193,6 +193,9 @@ pub fn install(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
             let w = lua
                 .app_data_ref::<World>()
                 .ok_or_else(|| error("the play session has ended"))?;
+            w.session.may_send().map_err(error)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            let playing = w.session.clone();
             let d = w.d();
             let root = d.dom.root_ref();
             let id = |name| match d.prop(root, name) {
@@ -238,6 +241,8 @@ pub fn install(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
                 crate::runtime::domains::spawn_io(move || {
                     let response = (|| {
                         let s = session()?;
+                        // (cancelled while it waited)
+                        playing.may_send()?;
                         let r = request.execute(&s, context).map_err(|e| e.to_string())?;
                         serde_json::to_string(&r).map_err(|e| e.to_string())
                     })();
@@ -791,6 +796,21 @@ return k,v,s,key
         assert_eq!(stored(store, "DataStoreName"), Some(Variant::String("store".into())));
         assert_eq!(stored(store, "UpdatedTime"), Some(Variant::Int64(2)));
         assert_eq!(stored(key, "KeyName"), Some(Variant::String("k".into())));
+    }
+
+    /// DataStores, MemoryStores and messages all go out through `begin`.
+    #[test]
+    fn a_cancelled_session_sends_no_cloud_data() {
+        use crate::runtime::{RunMode, Runtime};
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(rustudio_core::doc::Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.world_mut().unwrap().session.cancel();
+        let wire: Table = rt.lua.named_registry_value("rustudio_data_wire").unwrap();
+        let begin: mlua::Function = wire.get("begin").unwrap();
+        let request = r#"{"method":"GET","path":"","body":"","headers":{}}"#;
+        let refused = begin.call::<u64>((request, 0)).unwrap_err().to_string();
+        assert!(refused.contains("the playtest is over"), "{refused}");
     }
 
     /// Matches Studio's observed behavior (and `data_local.rs`): getting a

@@ -286,10 +286,15 @@ impl PlayWorker {
         Ok(reply)
     }
 
+    /// The thread ends after what it is at now.
+    fn signal_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+    }
+
     /// Lets the thread end alone, freeing its stopped session's DataModels
     /// and VMs.
     fn detach(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        self.signal_shutdown();
         if let Some(tx) = self.jobs.take() {
             let _ = tx.send(Box::new(|_, _| {}));
         }
@@ -308,7 +313,7 @@ impl PlayWorker {
 
 impl Drop for PlayWorker {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        self.signal_shutdown();
         if let Some(tx) = self.jobs.take() {
             let _ = tx.send(Box::new(|_, _| {}));
         }
@@ -930,6 +935,92 @@ mod tests {
         }
         assert!(!game.is_playing());
         assert_eq!(speech::speech_to_text(), NO_PLACE);
+    }
+
+    /// The start is cancelled at the last moment before its plugins and
+    /// scripts would run: none does.
+    #[test]
+    fn a_start_cancelled_before_its_scripts_runs_none() {
+        #[derive(Default)]
+        struct Host {
+            cancels: Option<rustudio_core::play_session::Session>,
+            plugins: usize,
+            has_run: Option<bool>,
+        }
+        impl GameHost for Host {
+            fn document_changed(&mut self, _: &rustudio_core::doc::Document) {
+                if let Some(session) = self.cancels.take() {
+                    session.cancel();
+                }
+            }
+            fn load_plugins(&mut self, _: &rustudio_engine::runtime::Runtime) {
+                self.plugins += 1;
+            }
+            fn unload_plugins(&mut self, rt: &rustudio_engine::runtime::Runtime) {
+                self.has_run = rt.lua.load("return game:GetService('Workspace'):GetAttribute('Ran') == true").eval().ok();
+            }
+        }
+        for is_cancelled in [false, true] {
+            let mut worker = place_called("Old");
+            let sss = worker.doc.find_child(worker.doc.dom.root_ref(), "ServerScriptService").unwrap();
+            let script = InstanceBuilder::new("Script").with_property("Source", "workspace:SetAttribute('Ran', true)");
+            worker.doc.dom.insert(sss, script);
+            worker.is_play_worker_game = true;
+            let mut host = Host { cancels: is_cancelled.then(|| worker.session.clone()), ..Default::default() };
+            worker.start_play(RunMode::Run, &mut host, false, None);
+            worker.stop_play(&mut host);
+            assert_eq!((host.plugins, host.has_run), (usize::from(!is_cancelled), Some(!is_cancelled)));
+        }
+    }
+
+    #[test]
+    fn cancel_ends_the_session_and_stop_lets_it_save() {
+        let mut game = place_called("Old");
+        game.start_play_threaded_async(RunMode::Run, &mut (), false, None);
+        let cancelled = game.session.clone();
+        game.cancel_play_start();
+        assert!(cancelled.may_send().is_err() && cancelled.may_speak().is_err());
+
+        game.start_play_threaded(RunMode::Run, &mut (), false, None);
+        let stopped = game.session.clone();
+        assert!(!stopped.is_same(&cancelled) && stopped.may_speak().is_ok());
+        game.stop_play(&mut ());
+        assert!(stopped.may_send().is_ok() && stopped.may_speak().is_err());
+    }
+
+    /// The server's DataModel and the clients', wherever they run, are part of
+    /// the session the main thread stops.
+    #[test]
+    fn every_datamodel_is_part_of_the_session() {
+        type Seen = (rustudio_engine::runtime::Side, rustudio_core::play_session::Session);
+        struct Host(mpsc::Sender<Seen>);
+        impl GameHost for Host {
+            fn play_worker_host(&self) -> Box<dyn GameHost + Send> {
+                Box::new(Host(self.0.clone()))
+            }
+            fn load_plugins(&mut self, rt: &rustudio_engine::runtime::Runtime) {
+                let w = rt.world_mut().unwrap();
+                let _ = self.0.send((w.side, w.session.clone()));
+            }
+        }
+        for on_worker in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            let mut game = place_called("Here");
+            let mut host = Host(tx);
+            if on_worker {
+                game.start_play_multi_threaded(2, &mut host, false, None);
+            } else {
+                game.start_play_multi(2, &mut host, false, None);
+            }
+            let mut clients = 0;
+            for _ in 0..3 {
+                let (side, session) = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("three DataModels");
+                assert!(session.is_same(&game.session), "{side:?}, on a worker: {on_worker}");
+                clients += usize::from(side == rustudio_engine::runtime::Side::Client);
+            }
+            assert_eq!(clients, 2);
+            game.stop_play(&mut host);
+        }
     }
 
     #[test]
@@ -3205,22 +3296,32 @@ impl Game {
     /// Cancels an in-flight non-blocking Play startup without blocking the UI thread.
     pub fn cancel_play_start(&mut self) {
         if let Some(PendingPlayStart(pending)) = self.play_starting.take() {
-            rustudio_core::speech::end_session();
-            if let PendingPlayStartInner::WaitWorker { booting, .. } = pending {
-                let BootingPlay { worker, mut local_clients, .. } = booting;
-                // Join/drop the booting workers off the UI thread so cancelling
-                // mid-startup never stalls input handling.
-                let _ = thread::Builder::new()
-                    .name("play-cancel-drop".into())
-                    .spawn(move || {
-                        for c in &mut local_clients {
-                            c.signal_shutdown();
-                        }
-                        drop(local_clients);
-                        drop(worker);
-                    });
+            let PendingPlayStartInner::WaitWorker { booting, .. } = pending else {
+                // (nothing runs yet)
+                return self.silence();
+            };
+            self.end_start();
+            let BootingPlay { worker, mut local_clients, .. } = booting;
+            worker.signal_shutdown();
+            for c in &mut local_clients {
+                c.signal_shutdown();
             }
+            // Join/drop the booting workers off the UI thread so cancelling
+            // mid-startup never stalls input handling.
+            let _ = thread::Builder::new()
+                .name("play-cancel-drop".into())
+                .spawn(move || {
+                    drop(local_clients);
+                    drop(worker);
+                });
         }
+    }
+
+    /// A start that comes to nothing: whatever its threads are still at, the
+    /// place's scripts don't start there, and send nothing if they have.
+    fn end_start(&self) {
+        self.session.cancel();
+        self.silence();
     }
 
     /// Starts a session whose live DataModels stay on the gameplay worker.
@@ -3348,7 +3449,7 @@ impl Game {
                     true
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    rustudio_core::speech::end_session();
+                    self.end_start();
                     drop(booting.local_clients);
                     self.error("Play worker stopped during startup");
                     false
@@ -3366,6 +3467,8 @@ impl Game {
         default_hq: bool,
     ) -> Result<BootingPlay, String> {
         rustudio_core::load_trace::mark("session: account ready");
+        self.session = Default::default();
+        let session = self.session.clone();
         // Share immutable property maps via COW before cloning so the edit
         // document, worker DataModels, and mirror do not duplicate payloads.
         self.doc.dom.share_properties();
@@ -3395,11 +3498,12 @@ impl Game {
         if teleport.is_none() {
             self.play_origin = live_ids;
         }
-        let place = match &teleport {
-            Some(to) => crate::play::speech_place(&to.doc, Some((to.universe_id, to.place_id))),
-            None => crate::play::speech_place(&self.doc, live_ids),
+        let (play_doc, play_ids) = match &teleport {
+            Some(to) => (&to.doc, Some((to.universe_id, to.place_id))),
+            None => (&self.doc, live_ids),
         };
-        rustudio_core::speech::set_place(place);
+        rustudio_core::speech::set_place(crate::play::speech_place(play_doc, play_ids));
+        crate::play::set_play_universe(crate::play::play_universe(play_doc, play_ids));
 
         let multi_window = mode == RunMode::Play && self.render_state.is_some() && self.allow_multi_window;
         let parallel_clients = parallel_clients_enabled(
@@ -3457,6 +3561,7 @@ impl Game {
                     early: starts_early.then(|| self.early_place(i, is_solo, live_ids)).flatten(),
                     account: self.account.play_copy(),
                     place_path: self.doc.path.clone(),
+                    session: session.clone(),
                 };
                 let cw = LocalClientWorker::spawn(
                     client_id,
@@ -3473,6 +3578,7 @@ impl Game {
 
         let worker = PlayWorker::spawn(host.play_worker_host(), move |game, worker_host| {
             game.is_play_worker_game = true;
+            game.session = session;
             game.doc = doc;
             game.teleport_to = teleport;
             game.cam = cam;
@@ -3495,6 +3601,9 @@ impl Game {
                     game.start_play_solo_hosted(mode, worker_host, false, live_ids);
                 } else {
                     game.start_play_multi_hosted(peer_links.len(), worker_host, false, live_ids);
+                }
+                if game.session.is_cancelled() {
+                    return;
                 }
                 for peer_link in peer_links {
                     if let Some(slot) = game.add_play_slot(worker_host, true) {
@@ -3626,7 +3735,7 @@ impl Game {
             self.log_drained = 0;
         }
         if matches!(startup.frame, PublishedFrame::Stopped) {
-            rustudio_core::speech::end_session();
+            self.end_start();
             self.append_play_output(startup.log);
             return;
         }
@@ -3784,7 +3893,7 @@ impl Game {
             }
         };
         let Ok((startup, source)) = booting.startup_rx.recv() else {
-            rustudio_core::speech::end_session();
+            self.end_start();
             drop(booting.local_clients);
             self.error("Play worker stopped during startup");
             return;
@@ -4973,6 +5082,7 @@ impl Game {
                 early: None,
                 account: self.account.play_copy(),
                 place_path: self.doc.path.clone(),
+                session: self.session.clone(),
             };
             match LocalClientWorker::spawn(client_id, name.clone(), guest_link, host.play_worker_host(), cfg) {
                 Ok(cw) => {

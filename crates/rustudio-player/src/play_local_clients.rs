@@ -141,6 +141,7 @@ pub(super) struct ClientInitCfg {
     /// waits for the place).
     pub early: Option<crate::play::network::EarlyPlace>,
     pub place_path: Option<std::path::PathBuf>,
+    pub session: rustudio_core::play_session::Session,
 }
 
 pub(super) struct ClientInputFrame {
@@ -896,6 +897,7 @@ fn run_client_thread(
 ) {
     let mut game = Game::new(None);
     game.is_play_worker_game = true;
+    game.session = cfg.session.clone();
     game.doc.path = cfg.place_path.clone();
     game.viewport_rect = cfg.viewport_rect;
     game.native_safe_insets = cfg.native_safe_insets;
@@ -918,7 +920,7 @@ fn run_client_thread(
     game.account = cfg.account;
     game.assets.set_client(game.account.shared_client());
     let mut joined = false;
-    if let Some(place) = cfg.early {
+    if let Some(place) = cfg.early.filter(|_| !game.session.is_cancelled()) {
         guest.start_early(&mut game, place);
     }
     let mut last_step = Instant::now();
@@ -1033,7 +1035,8 @@ fn run_client_thread(
             &name,
         );
         cmds_drained += extra_cmds;
-        if stopped {
+        // (a cancelled start's: the step below may start the place's scripts)
+        if stopped || game.session.is_cancelled() {
             break 'outer;
         }
         if game.frame_no != before_drain_frame {
@@ -1396,6 +1399,7 @@ mod tests {
             early: None,
             account: crate::account::Account::new(),
             place_path: None,
+            session: Default::default(),
         }
     }
 

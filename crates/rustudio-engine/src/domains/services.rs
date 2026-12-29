@@ -2187,6 +2187,7 @@ impl mlua::UserData for LSecret {
 }
 
 fn http_enabled_check(lua: &Lua, hs: Ref) -> mlua::Result<()> {
+    world(lua)?.session.may_send().map_err(rt_err)?;
     let on = matches!(world(lua)?.d().prop(hs, "HttpEnabled"), Some(Variant::Bool(true)));
     // Plugins reach the web with HttpEnabled off (measured in Studio: a local
     // plugin's GetAsync / RequestAsync worked, no prompt).
@@ -2323,6 +2324,9 @@ fn http_internal_start(
     };
     if let Some((status, body)) = super::media::voice::chat::answer(lua, &method, &url) {
         return Ok((Some(http::answered(status, body)), None));
+    }
+    if let Err(why) = world(lua)?.session.may_send() {
+        return Ok((None, Some(why.into())));
     }
     let id = http::start_internal(http::Request {
         method,

@@ -2105,6 +2105,17 @@ pub(crate) fn speech_place(doc: &Document, live_ids: Option<(u64, u64)>) -> rust
     rustudio_core::speech::Place { key, name: doc.title.clone() }
 }
 
+/// The universe a session's cloud data is of (0 for a local file).
+pub(crate) fn play_universe(doc: &Document, live_ids: Option<(u64, u64)>) -> u64 {
+    live_ids.map(|(u, _)| u).or_else(|| doc.cloud.as_ref().map(|o| o.universe_id)).unwrap_or(0)
+}
+
+/// Says so for the runtimes made from here on: the main thread does, as a
+/// worker may get to it only once the next session plays.
+pub(crate) fn set_play_universe(universe: u64) {
+    rustudio_engine::runtime::domains::data::PLAY_UNIVERSE.store(universe, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The ids a session's DataModel has. A place opened from Roblox plays with
 /// its real ones, as in Studio (an unpublished one keeps 0: runtime_ext's
 /// DataModel defaults).
@@ -2165,7 +2176,13 @@ fn new_player(doc: &Document, name: String, display_name: String, user_id: i64, 
     player
 }
 
-fn new_side(mode: RunMode, side: Side, peer: bool, signal_mode: SignalMode) -> Result<SideState, String> {
+fn new_side(
+    mode: RunMode,
+    side: Side,
+    peer: bool,
+    signal_mode: SignalMode,
+    session: &rustudio_core::play_session::Session,
+) -> Result<SideState, String> {
     let runtime = Runtime::new()?;
     runtime
         .install_side()
@@ -2177,6 +2194,7 @@ fn new_side(mode: RunMode, side: Side, peer: bool, signal_mode: SignalMode) -> R
     let mut world = World::new(Document::empty(), mode);
     world.doc = None;
     world.side = side;
+    world.session = session.clone();
     world.client_joined = side != Side::Client;
     world.has_peer = peer;
     if side == Side::Client && mode == RunMode::Play {
@@ -2870,6 +2888,12 @@ impl Game {
         if self.play.is_some() {
             return;
         }
+        if !self.is_play_worker_game {
+            self.session = Default::default();
+        } else if self.session.is_cancelled() {
+            // (what is set below may be the next session's by now)
+            return;
+        }
         self.edit_audio.stop_playback();
         // (a hosted start's clients are on their way already, with what their
         // saved settings put here: `spawn_play_worker_common` reset it)
@@ -2925,12 +2949,7 @@ impl Game {
         let scripts_running = rustudio_core::assets::ScriptsRunning::new();
         // Cloud data stays in memory for any published place but the
         // scratch experience (domains::data::local_mode_for).
-        let universe = live_ids
-            .map(|(u, _)| u)
-            .or_else(|| self.doc.cloud.as_ref().map(|o| o.universe_id))
-            .unwrap_or(0);
-        rustudio_engine::runtime::domains::data::PLAY_UNIVERSE
-            .store(universe, std::sync::atomic::Ordering::Relaxed);
+        let universe = play_universe(&self.doc, live_ids);
         let local_data = rustudio_engine::runtime::domains::data::local_mode_for(universe);
         if local_data && universe != 0 {
             let reason = if rustudio_core::experience_security::studio_access_to_apis_allowed_for(universe) == Some(false) {
@@ -2952,20 +2971,21 @@ impl Game {
         if !self.is_play_worker_game {
             // (a worker's session is the main thread's, which said so)
             rustudio_core::speech::set_place(speech_place(play_doc, live_ids));
+            set_play_universe(universe);
         }
         let signal_mode = SignalMode::of(play_doc);
         let authority = rustudio_core::authority::effective(play_doc);
-        let mut server = match new_side(mode, Side::Server, two, signal_mode) {
+        let mut server = match new_side(mode, Side::Server, two, signal_mode, &self.session) {
             Ok(s) => s,
             Err(e) => {
                 self.error(format!("Could not start the Luau runtime: {e}"));
-                self.end_speech_session();
+                self.silence();
                 return;
             }
         };
         let mut client_sides: Vec<SideState> = Vec::with_capacity(client_count);
         for idx in 0..client_count {
-            match new_side(mode, Side::Client, true, signal_mode) {
+            match new_side(mode, Side::Client, true, signal_mode, &self.session) {
                 Ok(c) => {
                     // Distinct deterministic random seed per client VM in --fixed-dt runs.
                     rustudio_engine::lua_bridge::seed_vm(&c.runtime.lua, 2 + idx as u64);
@@ -2973,7 +2993,7 @@ impl Game {
                 }
                 Err(e) => {
                     self.error(format!("Could not start client {} runtime: {e}", idx + 1));
-                    self.end_speech_session();
+                    self.silence();
                     return;
                 }
             }
@@ -3435,6 +3455,11 @@ impl Game {
             self.with_side(Side::Client, bind);
         }
         rustudio_core::load_trace::mark("play: globals bound");
+        // The last moment a cancelled start can end without running anything
+        // of the place's: its plugins and scripts are next.
+        if !self.session.begin() {
+            return;
+        }
         // Studio loads every plugin again in the Play server and client
         // DataModels (measured: each copy runs with IsEdit false).
         self.with_side(Side::Server, |rt, _, _| host.load_plugins(rt));
@@ -3761,7 +3786,7 @@ impl Game {
             .map(|w| w.groups.clone())
             .unwrap_or_else(|| rustudio_core::collision_groups::shared_from_place(&self.doc));
         rustudio_engine::runtime::domains::services::set_keep_game_settings(self.keep_game_settings);
-        let mut side = match new_side(RunMode::Play, Side::Client, true, signal_mode) {
+        let mut side = match new_side(RunMode::Play, Side::Client, true, signal_mode, &self.session) {
             Ok(c) => c,
             Err(e) => {
                 self.shown_front();
@@ -4518,8 +4543,7 @@ impl Game {
         }
         rustudio_core::load_trace::mark("session: Stop asked");
         // (BindToClose may take a while: not with the microphone or speech on)
-        rustudio_engine::microphone::shared().end_session();
-        self.end_speech_session();
+        self.silence();
         if self.is_closing() || self.teleport_to.is_some() || self.fixed_dt.is_some() {
             return self.stop_play_now(host);
         }
@@ -4563,12 +4587,21 @@ impl Game {
         began || !self.is_playing()
     }
 
-    /// Nothing may be asked or sent for the session any more. (A worker's is
-    /// the main thread's to end.)
-    fn end_speech_session(&self) {
-        if !self.is_play_worker_game {
-            rustudio_core::speech::end_session();
+    /// No speech and no microphone for the session any more. What the process
+    /// has one of is the main thread's to end: by the time a worker gets here
+    /// it may be the next session's. (A client's thread ends nothing: the
+    /// others play on.)
+    pub(crate) fn silence(&self) {
+        if self.is_play_worker_game {
+            if self.play.as_ref().is_some_and(|s| s.server.is_some()) {
+                self.session.stop();
+            }
+            return;
         }
+        // (first, so that no client asks for the microphone again after)
+        self.session.stop();
+        rustudio_engine::microphone::shared().end_session();
+        rustudio_core::speech::end_session();
     }
 
     /// Ends the session at once (a forced Stop, a finished close, teleports,
@@ -4578,8 +4611,7 @@ impl Game {
         crate::game_view::web_release_any_pointer_lock();
         self.cancel_play_start();
         rustudio_core::load_trace::mark("session: ending");
-        rustudio_engine::microphone::shared().end_session();
-        self.end_speech_session();
+        self.silence();
         // (a teleport ends this session to start the destination's)
         let teleporting = self.teleport_to.is_some() || std::mem::take(&mut self.quiet_stop);
         if teleporting {
