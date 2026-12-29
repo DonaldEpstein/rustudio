@@ -467,7 +467,10 @@ fn microphone_to_speech_to_text_needs_both_permissions() {
 
     *permission.lock().unwrap() = Permission::Allowed;
     speaking.store(true, Ordering::Relaxed);
-    let end = Instant::now() + Duration::from_secs(4);
+    // (generous: a recording ends after 1.25 s of the game's time, some 80
+    // steps, however long a step takes)
+    let limit = Duration::from_secs(60);
+    let end = Instant::now() + limit;
     let mut detected = false;
     while Instant::now() < end {
         game.0.step(1.0 / 60.0);
@@ -484,7 +487,7 @@ fn microphone_to_speech_to_text_needs_both_permissions() {
         std::thread::sleep(Duration::from_millis(16));
     }
     speaking.store(false, Ordering::Relaxed);
-    let end = Instant::now() + Duration::from_secs(6);
+    let end = Instant::now() + limit;
     while Instant::now() < end && game.eval("return stt.Text").is_empty() {
         game.0.step(1.0 / 60.0);
         std::thread::sleep(Duration::from_millis(16));
