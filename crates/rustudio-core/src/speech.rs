@@ -16,7 +16,7 @@
 
 use std::cell::RefCell;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Map, Value, json};
 
@@ -29,8 +29,6 @@ const PLACES: &str = "speech_to_text_places";
 const AGENT_START_S: f32 = 5.0;
 
 static PERSON: AtomicBool = AtomicBool::new(false);
-/// Moves whenever an earlier yes may no longer hold ([`still`]).
-static EPOCH: AtomicU64 = AtomicU64::new(1);
 static STATE: Mutex<State> = Mutex::new(State::NEW);
 
 thread_local! {
@@ -45,10 +43,12 @@ struct State {
     asking: bool,
     /// When a program last ran something, until the person plays.
     agent: Option<Instant>,
+    /// Moves whenever an earlier yes may no longer hold ([`still`]).
+    epoch: u64,
 }
 
 impl State {
-    const NEW: State = State { place: None, answer: None, asking: false, agent: None };
+    const NEW: State = State { place: None, answer: None, asking: false, agent: None, epoch: 1 };
 }
 
 /// The place a session plays.
@@ -115,8 +115,10 @@ pub fn agent_controls() -> bool {
 
 /// A program ran code, a plugin, the UI or Play.
 pub fn agent_ran() {
-    with_state(|s| s.agent = Some(Instant::now()));
-    EPOCH.fetch_add(1, Ordering::SeqCst);
+    with_state(|s| {
+        s.agent = Some(Instant::now());
+        s.epoch += 1;
+    });
 }
 
 /// The person pressed Play, with no program's call under way.
@@ -125,6 +127,8 @@ pub fn person_plays() {
 }
 
 /// A session on `place` begins: what was allowed before was for another one.
+/// Whoever starts and stops the session says so, never a thread that works for
+/// it: that one may still be at it when the session is over.
 pub fn set_place(place: Place) {
     begin(Some(place));
 }
@@ -135,10 +139,7 @@ pub fn end_session() {
 }
 
 fn begin(place: Option<Place>) {
-    with_state(|s| {
-        *s = State { place, agent: s.agent, ..State::NEW };
-        EPOCH.fetch_add(1, Ordering::SeqCst);
-    });
+    with_state(|s| *s = State { place, agent: s.agent, epoch: s.epoch + 1, ..State::NEW });
 }
 
 /// A place's name on one short line: it comes from the place, and must not
@@ -178,7 +179,7 @@ pub fn speech_to_text() -> Access {
         let Some(place) = &s.place else { return Access::No("no place is playing") };
         let saved = place.key.as_deref().and_then(saved_answer);
         match s.answer.or(saved) {
-            Some(true) => Access::Yes(EPOCH.load(Ordering::SeqCst)),
+            Some(true) => Access::Yes(s.epoch),
             Some(false) => Access::No("you did not allow it for this place (Studio Settings > rustudio > Roblox speech services)"),
             None => Access::Ask,
         }
@@ -251,7 +252,7 @@ pub fn set_place_answer(key: &str, name: &str, allow: Option<bool>) {
         if s.place.as_ref().is_some_and(|p| p.key.as_deref() == Some(key)) {
             s.answer = None;
         }
-        EPOCH.fetch_add(1, Ordering::SeqCst);
+        s.epoch += 1;
     });
 }
 

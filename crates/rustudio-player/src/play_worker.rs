@@ -322,6 +322,7 @@ impl Drop for PlayWorker {
 mod tests {
     use super::*;
     use rbx_dom_weak::{types::Variant, InstanceBuilder};
+    use rustudio_core::speech;
 
     /// Review Focus 3: the fixed simulation's clock and callbacks live in the
     /// Game the worker owns, so a threaded Play runs 60 simulation frames a
@@ -796,6 +797,139 @@ mod tests {
         game.cancel_play_start();
         assert!(!game.is_play_starting());
         assert!(!game.is_playing());
+    }
+
+    const NO_PLACE: speech::Access = speech::Access::No("no place is playing");
+
+    fn place_called(title: &str) -> Game {
+        let mut game = Game::new(None);
+        game.default_player_scripts = false;
+        game.keep_game_settings = false;
+        game.doc.title = title.into();
+        game
+    }
+
+    /// All that a worker whose start was cancelled still does, on this thread:
+    /// it makes the session, and ends it.
+    fn a_late_worker_finishes() {
+        let mut late = place_called("Old");
+        late.is_play_worker_game = true;
+        late.start_play(RunMode::Run, &mut (), false, None);
+        assert!(late.is_playing());
+        late.stop_play(&mut ());
+    }
+
+    #[test]
+    fn a_cancelled_start_leaves_no_place_however_late_its_worker_is() {
+        speech::isolate_test();
+        let mut game = place_called("Old");
+        game.start_play_threaded_async(RunMode::Run, &mut (), false, None);
+        game.cancel_play_start();
+        assert_eq!(speech::speech_to_text(), NO_PLACE);
+        a_late_worker_finishes();
+        assert_eq!(speech::speech_to_text(), NO_PLACE);
+    }
+
+    #[test]
+    fn a_late_worker_leaves_the_next_sessions_question_and_answer_alone() {
+        speech::isolate_test();
+        let new = speech::Place { key: None, name: "New".into() };
+        speech::set_place(new.clone());
+        speech::ask();
+        a_late_worker_finishes();
+        assert_eq!(speech::question(), Some(new.clone()));
+        speech::answer(&new, speech::Answer::Allow);
+        // (with its epoch: what is under way goes on)
+        let allowed = speech::speech_to_text();
+        assert!(matches!(allowed, speech::Access::Yes(_)));
+        a_late_worker_finishes();
+        assert_eq!(speech::speech_to_text(), allowed);
+    }
+
+    #[test]
+    fn every_start_says_which_place_plays_until_it_stops() {
+        fn is_started(game: &mut Game) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while game.poll_play_start(&mut ()) {
+                assert!(std::time::Instant::now() < deadline, "Play starts");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        const STARTS: [(&str, fn(&mut Game)); 9] = [
+            ("run", |g| g.start_play(RunMode::Run, &mut (), false, None)),
+            ("play", |g| g.start_play(RunMode::Play, &mut (), false, None)),
+            ("two clients", |g| g.start_play_multi(2, &mut (), false, None)),
+            ("a network host", |g| g.start_play_multi(0, &mut (), false, None)),
+            ("run on a worker", |g| g.start_play_threaded(RunMode::Run, &mut (), false, None)),
+            ("play on a worker", |g| g.start_play_threaded(RunMode::Play, &mut (), false, None)),
+            ("two clients on a worker", |g| g.start_play_multi_threaded(2, &mut (), false, None)),
+            ("play in the background", |g| {
+                g.start_play_threaded_async(RunMode::Play, &mut (), false, None);
+                is_started(g);
+            }),
+            ("two clients in the background", |g| {
+                g.start_play_multi_threaded_async(2, &mut (), false, None, false);
+                is_started(g);
+            }),
+        ];
+        speech::isolate_test();
+        for (how, start) in STARTS {
+            for is_teleport in [false, true] {
+                let mut game = place_called("Here");
+                let path = std::path::absolute("here.rbxl").unwrap();
+                let mut key = format!("file:{}", path.display());
+                game.doc.path = Some(path);
+                if is_teleport {
+                    key = "place:7".into();
+                    game.teleport_to = Some(crate::play_teleport::Teleport {
+                        doc: place_called("There").doc,
+                        place_id: 7,
+                        universe_id: 0,
+                        arrival: rustudio_engine::play_teleport::Arrival {
+                            source_place_id: 0,
+                            source_universe_id: 0,
+                            data_json: None,
+                            members: None,
+                        },
+                    });
+                }
+                start(&mut game);
+                assert!(game.is_playing(), "{how}");
+                speech::ask();
+                let place = speech::question().unwrap_or_else(|| panic!("{how}: a place"));
+                assert_eq!(place.name, if is_teleport { "There" } else { "Here" }, "{how}");
+                assert_eq!(place.key, Some(key), "{how}");
+                game.stop_play(&mut ());
+                assert_eq!(speech::speech_to_text(), NO_PLACE, "{how}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_start_whose_worker_dies_leaves_no_place() {
+        struct Host;
+        impl GameHost for Host {
+            fn play_worker_host(&self) -> Box<dyn GameHost + Send> {
+                Box::new(Dies)
+            }
+        }
+        struct Dies;
+        impl GameHost for Dies {
+            fn load_plugins(&mut self, _: &rustudio_engine::runtime::Runtime) {
+                panic!("a worker that dies (this test's)");
+            }
+        }
+        speech::isolate_test();
+        let mut game = place_called("Old");
+        game.start_play_threaded(RunMode::Run, &mut Host, false, None);
+        assert!(!game.is_playing());
+        assert_eq!(speech::speech_to_text(), NO_PLACE);
+        game.start_play_threaded_async(RunMode::Run, &mut Host, false, None);
+        while game.poll_play_start(&mut Host) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!game.is_playing());
+        assert_eq!(speech::speech_to_text(), NO_PLACE);
     }
 
     #[test]
@@ -3071,6 +3205,7 @@ impl Game {
     /// Cancels an in-flight non-blocking Play startup without blocking the UI thread.
     pub fn cancel_play_start(&mut self) {
         if let Some(PendingPlayStart(pending)) = self.play_starting.take() {
+            rustudio_core::speech::end_session();
             if let PendingPlayStartInner::WaitWorker { booting, .. } = pending {
                 let BootingPlay { worker, mut local_clients, .. } = booting;
                 // Join/drop the booting workers off the UI thread so cancelling
@@ -3213,6 +3348,7 @@ impl Game {
                     true
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    rustudio_core::speech::end_session();
                     drop(booting.local_clients);
                     self.error("Play worker stopped during startup");
                     false
@@ -3259,6 +3395,11 @@ impl Game {
         if teleport.is_none() {
             self.play_origin = live_ids;
         }
+        let place = match &teleport {
+            Some(to) => crate::play::speech_place(&to.doc, Some((to.universe_id, to.place_id))),
+            None => crate::play::speech_place(&self.doc, live_ids),
+        };
+        rustudio_core::speech::set_place(place);
 
         let multi_window = mode == RunMode::Play && self.render_state.is_some() && self.allow_multi_window;
         let parallel_clients = parallel_clients_enabled(
@@ -3485,6 +3626,7 @@ impl Game {
             self.log_drained = 0;
         }
         if matches!(startup.frame, PublishedFrame::Stopped) {
+            rustudio_core::speech::end_session();
             self.append_play_output(startup.log);
             return;
         }
@@ -3642,6 +3784,7 @@ impl Game {
             }
         };
         let Ok((startup, source)) = booting.startup_rx.recv() else {
+            rustudio_core::speech::end_session();
             drop(booting.local_clients);
             self.error("Play worker stopped during startup");
             return;
