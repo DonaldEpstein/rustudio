@@ -2281,7 +2281,7 @@ fn http_start_inner(lua: &Lua, (hs, method, url, headers, body): (LInst, String,
     Ok(http::start(http::Request {
         method,
         url,
-        headers: http::studio_headers(hv, place_id),
+        headers: http::studio_headers(hv, place_id, body.is_some()),
         body: body.map(|b| b.as_bytes().to_vec()),
     }, crate::runtime::security::current(lua) == crate::runtime::security::PLUGIN_IDENT))
 }
@@ -2479,7 +2479,7 @@ fn create_stream(lua: &Lua, hs: Ref, args: &MultiValue) -> mlua::Result<MultiVal
     if let Some(Decision::Deny(m)) = &decision {
         return Err(rt_err(m.clone()));
     }
-    let req = stream::Request { kind, method, url, headers: http::studio_headers(hv, place_id(lua)?), body };
+    let req = stream::Request { kind, method, url, headers: http::studio_headers(hv, place_id(lua)?, body.is_some()), body };
     let r = ext::create_any(lua, "WebStreamClient")?;
     if let Some(i) = world(lua)?.dm().dom.get_by_ref_mut(r) {
         i.name = "WebStreamClient".to_string();
@@ -2598,6 +2598,10 @@ local function content_type(ct)
 	local v = if typeof(ct) == "EnumItem" then ct.Value else tonumber(ct)
 	return names[v] or "application/json"
 end
+local function has_content_type(h)
+	for k in h do if type(k) == "string" and string.lower(k) == "content-type" then return true end end
+	return false
+end
 local function cast_name(v) return if type(v) == "number" then "double" elseif type(v) == "boolean" then "bool" else typeof(v) end
 -- "HTTP 404 (Not Found)" over HTTP/1.1; HTTP/2 has no reason phrase: "HTTP 404".
 local function status_error(status, msg)
@@ -2616,7 +2620,7 @@ local function simple(self, method, url, body, ct, compress, headers)
 	if headers ~= nil and type(headers) ~= "table" then fail("Unable to cast " .. cast_name(headers) .. " to Dictionary") end
 	local h = {}
 	if headers then for k, v in headers do h[k] = v end end
-	if method == "POST" and h["Content-Type"] == nil then h["Content-Type"] = content_type(ct) end
+	if method == "POST" and not has_content_type(h) then h["Content-Type"] = content_type(ct) end
 	local id, err = begin(self, method, url, h, body)
 	if not id then fail(err) end
 	local okk, status, msg, _, resp = wait_for(id)

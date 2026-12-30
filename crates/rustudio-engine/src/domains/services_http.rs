@@ -66,8 +66,17 @@ pub fn restricted_header(name: &str) -> bool {
 /// httpbin.org/headers): Accept */*, Cache-Control no-cache, Roblox-Id (the
 /// place id), a W3C Traceparent and Studio's User-Agent. (Studio also asks
 /// for deflate / zstd; here only gzip, which the client decodes.)
-pub fn studio_headers(mut h: Vec<(String, String)>, place_id: i64) -> Vec<(String, String)> {
+///
+/// A body whose type the script doesn't give is sent as application/json.
+/// ESTIMATE: Roblox's docs only say that RequestAsync doesn't detect the
+/// body's format. That Studio names some type follows from public plugins
+/// that give none and work with servers that read no body without one; which
+/// type is not documented. This is PostAsync's documented default.
+pub fn studio_headers(mut h: Vec<(String, String)>, place_id: i64, body: bool) -> Vec<(String, String)> {
     let has = |h: &[(String, String)], k: &str| h.iter().any(|(n, _)| n.eq_ignore_ascii_case(k));
+    if body && !has(&h, "Content-Type") {
+        h.push(("Content-Type".into(), "application/json".into()));
+    }
     if !has(&h, "Accept") {
         h.push(("Accept".into(), "*/*".into()));
     }
@@ -529,7 +538,7 @@ mod tests {
     }
     #[test]
     fn studio_adds_its_headers() {
-        let h = studio_headers(vec![("Accept".into(), "text/html".into())], 7);
+        let h = studio_headers(vec![("Accept".into(), "text/html".into())], 7, false);
         let get = |k: &str| h.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         assert_eq!(get("Accept").as_deref(), Some("text/html"));
         assert_eq!(get("Roblox-Id").as_deref(), Some("7"));
@@ -537,6 +546,48 @@ mod tests {
         let tp = get("Traceparent").unwrap();
         assert_eq!(tp.len(), 55);
         assert!(tp.starts_with("00-") && tp.ends_with("-00"));
+        assert_eq!(get("Content-Type"), None, "no body, no type");
+    }
+
+    /// What a server gets from scripts that send a body with and without its
+    /// type (as a plugin: those reach this computer).
+    #[test]
+    fn a_body_always_has_one_content_type() {
+        use crate::runtime::*;
+        let server = rustudio_account::mock::MockServer::start(std::sync::Arc::new(|_| rustudio_account::mock::MockReply::json(200, "{}"))).unwrap();
+        let mut d = rustudio_core::doc::Document::new_place();
+        let parent = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let source = format!(
+            r#"
+            local http, url = game:GetService("HttpService"), "{}/"
+            local function put(headers) http:RequestAsync({{ Url = url, Method = "PUT", Body = "hello", Headers = headers }}) end
+            put(nil)
+            put({{ ["content-type"] = "text/plain" }})
+            http:PostAsync(url, "hello")
+            http:PostAsync(url, "hello", Enum.HttpContentType.TextXml)
+            http:PostAsync(url, "hello", nil, false, {{ ["content-type"] = "text/plain" }})
+            http:RequestAsync({{ Url = url, Method = "DELETE" }})
+            "#,
+            server.base
+        );
+        let script = d.dom.insert(parent, rbx_dom_weak::InstanceBuilder::new("Script").with_property("Source", source));
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Edit));
+        rt.bind_globals().unwrap();
+        rt.run_script_as(script, security::PLUGIN_IDENT);
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while server.requests().len() < 6 && std::time::Instant::now() < end {
+            rt.step(1.0 / 60.0);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let output = rt.leave().output;
+        let types: Vec<Vec<String>> = server
+            .requests()
+            .iter()
+            .map(|r| r.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.clone()).collect())
+            .collect();
+        let want: [&[&str]; 6] = [&["application/json"], &["text/plain"], &["application/json"], &["text/xml"], &["text/plain"], &[]];
+        assert_eq!(types, want, "{output:?}");
     }
 
     #[test]

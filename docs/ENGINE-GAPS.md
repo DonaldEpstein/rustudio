@@ -531,3 +531,10 @@ DomainType EXPERIENCE / OAUTH and nine ModerationResultLabel items are gone;
 WrapLayer.TargetShaping is writable; HttpService.RequestAccessTokenScopesAsync
 and InstanceRegistryService.GetIdentity need PluginOrOpenCloud;
 InputActionType gains CFrame and KeyCode nine items.
+
+## Web requests and assets by ID (Studio 0.751)
+
+- **HttpService:RequestAsync with a Body and no Content-Type** sends
+  `application/json`; it sent no type, and some servers then ignore the body.
+  An estimate: Roblox documents that type as PostAsync's default, and of
+  RequestAsync only that it doesn't detect the body's format.
