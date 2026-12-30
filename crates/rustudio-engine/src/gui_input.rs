@@ -4928,11 +4928,7 @@ impl Gui {
                 .collect();
             (bp, ts)
         });
-        // Plugin GUIs (dock widgets, CoreGui in the edit view) follow Studio's
-        // edit-mode order: the pointer coming
-        // in is an InputBegan (MouseMovement), MouseButton1Down comes before
-        // InputBegan, MouseButton1Click before MouseButton1Up, Activated's
-        // click count is 0.
+        // Plugin GUIs (dock widgets, CoreGui in the edit view).
         let plugin = self.input_inset.is_some();
         let resp_layer = resp.layer_id;
         let touch_event_pos = if plugin && !raw_touches.is_empty() {
@@ -5047,11 +5043,8 @@ impl Gui {
         self.last_wheel_sunk = false;
         // GUI coordinates: from the view's top-left, below the top bar inset (as InputObject.Position).
         let inset = self.input_inset.unwrap_or(mech::GUI_TOP_INSET);
-        // Plugin GUIs (dock widgets, CoreGui in the edit view) follow Studio's
-        // edit-mode order: the pointer coming
-        // in is an InputBegan (MouseMovement), MouseButton1Down comes before
-        // InputBegan, MouseButton1Click before MouseButton1Up, Activated's
-        // click count is 0.
+        // Plugin GUIs (dock widgets, CoreGui in the edit view): the pointer
+        // coming in is an InputBegan (MouseMovement), Activated's click count is 0.
         let gui_xy = |p: Pos2| (p.x - rect.left(), p.y - rect.top() - inset);
         let now: HashSet<Ref> = under.iter().map(|h| h.r).collect();
         let moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
@@ -5331,6 +5324,7 @@ impl Gui {
                     super::share().pressed = Some(t.r);
                     self.events.push(GuiEvent::GuiStateChanged(t.r));
                     if t.button {
+                        // Down, then InputBegan (as observed in Studio 0.751).
                         let ev = GuiEvent::Fire(
                             t.r,
                             if b == 1 {
@@ -5340,11 +5334,7 @@ impl Gui {
                             },
                             vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)],
                         );
-                        if plugin {
-                            self.events.insert(began_at, ev);
-                        } else {
-                            self.events.push(ev);
-                        }
+                        self.events.insert(began_at, ev);
                     }
                     if t.textbox && b == 1 {
                         let now_s = ui_time(ctx);
@@ -5421,6 +5411,7 @@ impl Gui {
                         super::share().drags.push((d, 2, x, y));
                     }
                 }
+                let ended_at = self.events.len();
                 for h in &under {
                     self.events
                         .push(GuiEvent::Fire(h.r, "InputEnded", vec![input.clone()]));
@@ -5433,16 +5424,6 @@ impl Gui {
                     }
                     took = true;
                     if self.hit_iter().any(|h| h.r == pr && h.button) {
-                        let up_at = self.events.len();
-                        self.events.push(GuiEvent::Fire(
-                            pr,
-                            if b == 1 {
-                                "MouseButton1Up"
-                            } else {
-                                "MouseButton2Up"
-                            },
-                            vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)],
-                        ));
                         let release_on_pressed = top.as_ref().is_some_and(|t| t.r == pr)
                             || (!raw_touches.is_empty()
                                 && top.as_ref().is_none_or(|t| !t.button && !t.textbox)
@@ -5452,33 +5433,21 @@ impl Gui {
                                         && h.clip.is_none_or(|c| Rect::from_points(&c).expand(8.0).contains(p))
                                 }));
                         let block_click = b == 1 && (was_mouse_dragging || cancelled);
-                        if plugin && release_on_pressed && !block_click {
-                            // Click, Up, Activated (count 0)
-                            let up = self.events.remove(up_at);
-                            self.events.push(GuiEvent::Fire(pr, if b == 1 { "MouseButton1Click" } else { "MouseButton2Click" }, vec![]));
-                            self.events.push(up);
+                        let clicked = release_on_pressed && !block_click;
+                        // Click, Up, Activated, then InputEnded (as observed in Studio 0.751).
+                        if clicked {
+                            let click = if b == 1 { "MouseButton1Click" } else { "MouseButton2Click" };
+                            self.events.push(GuiEvent::Fire(pr, click, vec![]));
+                        }
+                        self.events.push(GuiEvent::Fire(
+                            pr,
+                            if b == 1 { "MouseButton1Up" } else { "MouseButton2Up" },
+                            vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)],
+                        ));
+                        if clicked {
                             if b == 1 {
-                                self.events.push(GuiEvent::Fire(pr, "Activated", vec![input.clone(), GuiArg::Num(0.0)]));
-                            } else {
-                                self.events.push(GuiEvent::Fire(pr, "SecondaryActivated", vec![input.clone()]));
-                            }
-                            self.last_click = Some(pr);
-                        } else if release_on_pressed && !block_click {
-                            self.events.push(GuiEvent::Fire(
-                                pr,
-                                if b == 1 {
-                                    "MouseButton1Click"
-                                } else {
-                                    "MouseButton2Click"
-                                },
-                                vec![],
-                            ));
-                            if b == 1 {
-                                self.events.push(GuiEvent::Fire(
-                                    pr,
-                                    "Activated",
-                                    vec![input.clone(), GuiArg::Num(1.0)],
-                                ));
+                                let count = if plugin { 0.0 } else { 1.0 };
+                                self.events.push(GuiEvent::Fire(pr, "Activated", vec![input.clone(), GuiArg::Num(count)]));
                             } else {
                                 // GuiButton.SecondaryActivated: a right-click press-and-release
                                 // on the button; its argument is the release's InputObject.
@@ -5488,6 +5457,7 @@ impl Gui {
                         }
                     }
                 }
+                self.events[ended_at..].rotate_left(under.len());
             }
         }
         if !ctx.input(|i| i.pointer.primary_down()) {

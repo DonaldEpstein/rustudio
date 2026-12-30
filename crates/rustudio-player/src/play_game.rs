@@ -6223,6 +6223,14 @@ script.Parent.SecondaryActivated:Connect(function(input, extra)
     print("gui secondary " .. typeof(input) .. " " .. input.ClassName .. " " .. input.UserInputType.Name .. " " .. input.UserInputState.Name .. " " .. tostring(extra))
 end)
 script.Parent.Activated:Connect(function() print("gui activated") end)
+for _, name in { "MouseButton1Down", "MouseButton1Up", "MouseButton1Click", "Activated" } do
+    script.Parent[name]:Connect(function() print("order " .. name) end)
+end
+for _, name in { "InputBegan", "InputEnded" } do
+    script.Parent[name]:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then print("order " .. name) end
+    end)
+end
 "#
                 .to_string(),
             ),
@@ -6311,9 +6319,14 @@ script.Parent.Activated:Connect(function() print("gui activated") end)
             .output
             .into_iter()
             .map(|(_, t)| t.split("  —  ").next().unwrap_or_default().to_string())
-            .filter(|t| t.starts_with("gui "))
             .collect();
-        assert_eq!(log, ["gui activated", "gui secondary Instance InputObject MouseButton2 End nil"]);
+        let lines = |prefix| log.iter().filter_map(|t| t.strip_prefix(prefix)).collect::<Vec<_>>();
+        assert_eq!(lines("gui "), ["activated", "secondary Instance InputObject MouseButton2 End nil"]);
+        // As observed in Studio 0.751.
+        assert_eq!(
+            lines("order "),
+            ["MouseButton1Down", "InputBegan", "MouseButton1Click", "MouseButton1Up", "Activated", "InputEnded"]
+        );
     }
 }
 
