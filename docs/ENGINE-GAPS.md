@@ -572,6 +572,21 @@ InputActionType gains CFrame and KeyCode nine items.
 - **User.fromId(id)** works in a place that was never published, with DomainId 0,
   as observed in Studio 0.751. It raised "universe ID is not set".
 
+## Purchases in Play (Studio 0.751)
+
+A prompt that a LocalScript opens reaches the server as one from a server script
+does: Buy runs ProcessReceipt, and closing the prompt fires its Finished event on
+the client and on the server, as observed in Studio 0.751. What still differs:
+
+- **The prompt** is rustudio's own window in PlayerGui, without the item's picture
+  or the Roblox Plus price.
+- **Receipts nobody takes.** rustudio keeps the last 50 of each player, and of all
+  who left.
+- **Passes and items.** A pass or item counts as bought on the server only after
+  its player paid in a prompt.
+- **PromptBulkPurchase.** The server doesn't learn what was bought, so
+  PlayerOwnsAsset stays false there. What Studio's server says then isn't known.
+
 ## Physics and characters (Studio 0.751)
 
 What still differs, as observed in Studio 0.751:

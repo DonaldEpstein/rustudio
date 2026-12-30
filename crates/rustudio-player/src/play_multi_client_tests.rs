@@ -3023,31 +3023,136 @@ fn undo_and_redo_in_a_clients_view_stay_there() {
     }
 }
 
-/// A prompt the server opens is its player's alone: the other clients neither
-/// show it nor learn the token that answers it.
-#[test]
-fn a_server_prompt_reaches_only_its_player() {
-    let mut game = Game::new(None);
-    game.fixed_dt = Some(1.0 / 60.0);
-    game.start_play_multi_joined(2);
-    tick(&mut game, 12);
-    let on_client = |game: &mut Game, idx: usize, code: &str| {
-        game.server_front();
-        game.swap_client(idx);
-        let said = game.with_side(Side::Client, |rt, _, _| {
-            let prompts: mlua::Table = rt.lua.named_registry_value("web_social.purchase").unwrap();
-            rt.lua.load(code).call::<Option<String>>(prompts).unwrap()
-        });
-        game.shown_front();
-        said.unwrap()
+/// Notes in `_G.log` what a game hears of its purchases, on either side.
+pub(super) const SHOP: &str = r#"
+    _G.log = {}
+    local market, players = game:GetService("MarketplaceService"), game:GetService("Players")
+    market.PromptProductPurchaseFinished:Connect(function(user, id, bought)
+        table.insert(_G.log, `product {players:GetPlayerByUserId(user).Name} {id} {bought}`)
+    end)
+    market.PromptGamePassPurchaseFinished:Connect(function(player, id, bought)
+        table.insert(_G.log, `pass {player.Name} {id} {bought}`)
+    end)
+    if game:GetService("RunService"):IsServer() then
+        market.ProcessReceipt = function(receipt)
+            local name = players:GetPlayerByUserId(receipt.PlayerId).Name
+            assert(receipt.CurrencyType == Enum.CurrencyType.Robux and receipt.PlaceIdWherePurchased == game.PlaceId)
+            assert(#receipt.PurchaseId == 32 and not receipt.PurchaseId:find("%X"))
+            table.insert(_G.log, `receipt {name} {receipt.ProductId} for {receipt.CurrencySpent}`)
+            return Enum.ProductPurchaseDecision.PurchaseGranted
+        end
+    end
+"#;
+
+/// Reads `SHOP`'s log and empties it.
+pub(super) const SHOP_LOG: &str = "local said = table.concat(_G.log, ', ') table.clear(_G.log) error(`<{said}>`, 0)";
+
+pub(super) fn shop_log(said: Option<String>) -> String {
+    let said = said.unwrap_or_default();
+    said.split_once('<').and_then(|(_, s)| s.rsplit_once('>')).map_or_else(|| format!("no log: {said}"), |(s, _)| s.into())
+}
+
+/// Stands in for what a prompt and the server ask the web about an item.
+pub(super) fn stock_shop(rt: &rustudio_engine::runtime::Runtime) {
+    let stock = "__rs_lua_methods.GetProductInfoAsync = function(_, id) return { Name = `item {id}`, PriceInRobux = 5 } end
+        __rs_lua_methods.UserOwnsGamePassAsync = function() return false end";
+    rt.lua.load(stock).exec().unwrap();
+}
+
+/// Presses a button of the client's open prompt; false: there is none.
+pub(super) fn press_prompt(rt: &rustudio_engine::runtime::Runtime, button: &str) -> bool {
+    let Some(button) = rt.world_mut().and_then(|w| {
+        let d = w.d();
+        d.find_named(d.find_named(d.dom.root_ref(), "PurchasePrompt")?, button)
+    }) else {
+        return false;
     };
-    let stand_in = "local prompts = ... function prompts.receive(_, _, verb, _, player) asked = `{verb} {player.Name}` end";
-    for idx in 0..2 {
-        on_client(&mut game, idx, stand_in);
+    rt.fire(button, "Activated", vec![]);
+    rt.dispatch();
+    true
+}
+
+/// A prompt is its player's alone, whether the server or a LocalScript opens
+/// it. As observed in Studio 0.751: paying runs the server's ProcessReceipt,
+/// closing it fires Finished on that client and on the server, and a prompt
+/// asked for while one is open is dropped.
+#[test]
+fn a_prompt_is_answered_for_its_player_whoever_opens_it() {
+    for clients in [1, 2] {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_multi_joined(clients);
+        tick(&mut game, 12);
+        let on_client = |game: &mut Game, idx: usize, button: Option<&str>| {
+            game.server_front();
+            game.swap_client(idx);
+            let pressed = game.with_side(Side::Client, |rt, _, _| match button {
+                Some(button) => press_prompt(rt, button),
+                None => {
+                    stock_shop(rt);
+                    true
+                }
+            });
+            game.shown_front();
+            tick(game, 4);
+            pressed.unwrap()
+        };
+        game.with_side(Side::Server, |rt, _, _| stock_shop(rt)).unwrap();
+        assert_eq!(game.run_luau(Side::Server, SHOP), None);
+        for idx in 0..clients {
+            on_client(&mut game, idx, None);
+            assert_eq!(game.run_luau_client(idx, SHOP), None);
+        }
+        let logs = |game: &mut Game| {
+            let mut logs = vec![shop_log(game.run_luau(Side::Server, SHOP_LOG))];
+            logs.extend((0..clients).map(|idx| shop_log(game.run_luau_client(idx, SHOP_LOG))));
+            logs
+        };
+        let buyer = clients - 1;
+        let name = eval_server(&mut game, &format!("game.Players:GetPlayers()[{clients}].Name"));
+        let expect = |server: &str, client: &str| {
+            let mut logs = vec![String::new(); clients + 1];
+            logs[0] = server.replace("NAME", &name);
+            logs[clients] = client.replace("NAME", &name);
+            logs
+        };
+        for by_server in [false, true] {
+            let mut open = |game: &mut Game, what: &str| {
+                let code = format!("game:GetService('MarketplaceService'):{what}");
+                let said = if by_server {
+                    game.run_luau(Side::Server, &code.replace("PLAYER", &format!("game.Players:GetPlayers()[{clients}]")))
+                } else {
+                    game.run_luau_client(buyer, &code.replace("PLAYER", "game.Players.LocalPlayer"))
+                };
+                assert_eq!(said, None);
+                tick(game, 4);
+            };
+            let what = format!("{clients} clients, by the server: {by_server}");
+            open(&mut game, "PromptProductPurchase(PLAYER, 42)");
+            open(&mut game, "PromptProductPurchase(PLAYER, 43)");
+            assert_eq!(logs(&mut game), expect("", ""), "{what}: nothing yet");
+            assert!(on_client(&mut game, buyer, Some("Buy")), "{what}");
+            assert_eq!(logs(&mut game), expect("receipt NAME 42 for 0", ""), "{what}: paid");
+            assert!(on_client(&mut game, buyer, Some("Cancel")), "{what}: OK");
+            assert_eq!(logs(&mut game), expect("product NAME 42 true", "product NAME 42 true"), "{what}: closed");
+            for idx in 0..clients {
+                assert!(!on_client(&mut game, idx, Some("Buy")), "{what}: no prompt is left on client {idx}");
+            }
+
+            open(&mut game, "PromptProductPurchase(PLAYER, 44)");
+            assert!(on_client(&mut game, buyer, Some("Cancel")), "{what}");
+            assert_eq!(logs(&mut game), expect("product NAME 44 false", "product NAME 44 false"), "{what}: cancelled");
+
+            let pass = if by_server { 8 } else { 7 };
+            open(&mut game, &format!("PromptGamePassPurchase(PLAYER, {pass})"));
+            assert!(on_client(&mut game, buyer, Some("Buy")) && on_client(&mut game, buyer, Some("Cancel")), "{what}");
+            let bought = format!("pass NAME {pass} true");
+            assert_eq!(logs(&mut game), expect(&bought, &bought), "{what}: a pass");
+            // (a test player owns no pass on the web, so not UserOwnsGamePassAsync)
+            let user = eval_server(&mut game, &format!("game.Players:GetPlayers()[{clients}].UserId"));
+            let owns = format!("return __ws_owned('GamePass', {user}, {pass}) == true");
+            let owns = game.with_side(Side::Server, |rt, _, _| rt.lua.load(owns).eval::<bool>().unwrap());
+            assert_eq!(owns, Some(true), "{what}: the server knows the pass");
+        }
     }
-    let ask = r#"game:GetService("MarketplaceService"):PromptProductPurchase(game.Players.Player2, 42)"#;
-    assert_eq!(game.run_luau(Side::Server, ask), None);
-    tick(&mut game, 3);
-    assert_eq!(on_client(&mut game, 0, "return asked"), None);
-    assert_eq!(on_client(&mut game, 1, "return asked").as_deref(), Some("prompt Player2"));
 }

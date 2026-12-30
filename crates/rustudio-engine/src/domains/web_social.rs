@@ -348,6 +348,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             return Err(rt_err("Can only register ProcessReceipt callback on server"));
         }
         crate::runtime::set_callback(lua, r, key, value.clone())?;
+        state(lua)?.raw_set(key, true)?;
         return Ok(true);
     }
     Ok(false)

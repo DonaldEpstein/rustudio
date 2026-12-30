@@ -38,8 +38,8 @@ Use `--play-host IP:PORT --play-invite NEW_FILE` with a place to start a
 native network playtest. Join from a second process with
 `--play-connect IP:PORT --play-invite FILE`. The invitation grants
 access to the running session. Use the same build on both ends. The host
-and guest use RPL6, which carries voice chat.
-RPL2 to RPL5 builds cannot join. See [Networked Play](../checks/parity/network-play.md)
+and guest use RPL7, which carries voice chat.
+RPL2 to RPL6 builds cannot join. See [Networked Play](../checks/parity/network-play.md)
 for a local example, test commands and limits.
 
 Mostly for automated testing and benchmarking.

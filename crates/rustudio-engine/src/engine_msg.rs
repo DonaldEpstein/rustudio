@@ -36,33 +36,42 @@ impl Reader {
 #[derive(Clone, Copy)]
 enum Arg {
     Flag,
-    /// The server's name for a prompt it opened.
-    Token,
-    /// Robux, or nothing (a subscription).
-    Price,
+    /// An asset's, a pass's, a product's or a bundle's.
+    Id,
+    /// A subscription's or a commerce product's id, such as `EXP-123`.
+    Name,
 }
 
 impl Arg {
     fn fits(self, x: &Xfer) -> bool {
         match (self, x) {
-            (Arg::Flag, Xfer::Bool(_)) | (Arg::Token, Xfer::Str(_)) | (Arg::Price, Xfer::Nil) => true,
-            (Arg::Price, Xfer::Num(n)) => n.is_finite() && *n >= 0.0,
+            (Arg::Flag, Xfer::Bool(_)) => true,
+            (Arg::Id, Xfer::Num(n)) => *n >= 1.0 && *n < i64::MAX as f64 && n.fract() == 0.0,
+            // (MarketplaceService takes no longer one)
+            (Arg::Name, Xfer::Str(s)) => {
+                (1..=25).contains(&s.len()) && s.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+            }
             _ => false,
         }
     }
 }
 
 /// All a client tells the server: the class of the instance it is about, who
-/// reads it, its words and its arguments. A client can send nothing else
-/// (`from_client` checks both ends).
+/// reads it, its words (`|` between those it chooses from) and its arguments.
+/// A client can send nothing else (`from_client` checks both ends).
 const FROM_CLIENT: &[(&str, Reader, &[&str], &[Arg])] = &[
     ("ProximityPrompt", Reader::GuiInput, &["Triggered"], &[]),
     ("ProximityPrompt", Reader::GuiInput, &["TriggerEnded"], &[]),
     ("ProximityPrompt", Reader::GuiInput, &["PromptButtonHoldBegan"], &[]),
     ("ProximityPrompt", Reader::GuiInput, &["PromptButtonHoldEnded"], &[]),
     ("Dialog", Reader::GuiInput, &["SetDialogInUse"], &[Arg::Flag]),
-    ("DataModel", Reader::WebSocial, &["purchase"], &[Arg::Token, Arg::Price]),
-    ("DataModel", Reader::WebSocial, &["complete"], &[Arg::Token, Arg::Flag]),
+    // The player pays in a prompt, and closes it (having paid, or not).
+    ("DataModel", Reader::WebSocial, &["purchase", "Asset|GamePass|Product|Bundle"], &[Arg::Id]),
+    ("DataModel", Reader::WebSocial, &["purchase", "Subscription|Commerce"], &[Arg::Name]),
+    ("DataModel", Reader::WebSocial, &["purchase", "RobloxSubscription"], &[]),
+    ("DataModel", Reader::WebSocial, &["finished", "Asset|GamePass|Product|Bundle"], &[Arg::Flag, Arg::Id]),
+    ("DataModel", Reader::WebSocial, &["finished", "Subscription|Commerce"], &[Arg::Flag, Arg::Name]),
+    ("DataModel", Reader::WebSocial, &["finished", "RobloxSubscription"], &[Arg::Flag]),
     ("DataModel", Reader::WebSocial, &["__social", "closed"], &[]),
 ];
 
@@ -84,7 +93,7 @@ pub fn from_client(class: &str, args: &[Xfer]) -> Option<Reader> {
             *about == class
                 && args.len() == 1 + words.len() + rest.len()
                 && reader.reads(args)
-                && words.iter().zip(&args[1..]).all(|(w, x)| is_word(x, w.as_bytes()))
+                && words.iter().zip(&args[1..]).all(|(w, x)| w.split('|').any(|w| is_word(x, w.as_bytes())))
                 && rest.iter().zip(&args[1 + words.len()..]).all(|(a, x)| a.fits(x))
         })
         .map(|row| row.1)

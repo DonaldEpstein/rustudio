@@ -1907,6 +1907,14 @@ pub const MICROPHONE_RETRY_S: f64 = 1.0;
 /// How often the open microphone is compared with the system's default one.
 pub const MICROPHONE_DEFAULT_CHECK_S: f64 = 2.0;
 
+/// How many purchases the server takes from one player at once, and how many
+/// more each second.
+pub const PURCHASES_BURST: f64 = 10.0;
+pub const PURCHASES_PER_S: f64 = 1.0;
+/// The most receipts kept for a player whose game takes none of them, and for
+/// all who left; the oldest go first (rustudio's own).
+pub const UNHANDLED_RECEIPTS_MAX: usize = 50;
+
 /// How long a headless `--click` holds the button, about as long as a click
 /// sent through Studio's own MCP server.
 pub const HARNESS_CLICK_S: f32 = 0.1;

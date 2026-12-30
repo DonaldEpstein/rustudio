@@ -5992,64 +5992,55 @@ mod parallel_solo_parity_tests {
         );
     }
 
-    /// A server script's purchase prompt opens on the client, and what the
-    /// player answers comes back. (The prompt itself is stood in for: it
-    /// would ask the web about the product.)
+    /// A purchase prompt over the link, opened by the server and by a
+    /// LocalScript: what the player answers comes back.
     #[test]
-    fn a_server_prompt_opens_on_the_client_and_its_answer_comes_back() {
+    fn a_prompts_answer_comes_back_whoever_opens_it() {
+        use crate::play::multi_client_tests::{press_prompt, shop_log, stock_shop, SHOP, SHOP_LOG};
         let mut pair = LocalSoloPair::new(|_| {});
         pair.wait_character();
         let kb = PlayKeyboard::unfocused();
-        let on_client = |pair: &mut LocalSoloPair, code: &str| {
-            pair.guest_game
-                .with_side(Side::Client, |rt, _, _| {
-                    let prompts: mlua::Table = rt.lua.named_registry_value("web_social.purchase").unwrap();
-                    rt.lua.load(code).call::<Option<String>>(prompts).unwrap()
-                })
-                .unwrap()
-        };
-        on_client(&mut pair, r#"
-            local prompts = ...
-            function prompts.receive(service, sender, verb, token, player, kind, id)
-                asked = { service = service, token = token, what = `{verb} {player.Name} {kind} {id}` }
-            end
-        "#);
-        assert_eq!(
-            pair.host.run_luau(
-                Side::Server,
-                r#"
-                _G.log = {}
-                local market, social = game:GetService("MarketplaceService"), game:GetService("SocialService")
-                market.PromptProductPurchaseFinished:Connect(function(user, id, bought)
-                    table.insert(_G.log, `product {id} {bought}`)
-                end)
-                social.GameInvitePromptClosed:Connect(function(player) table.insert(_G.log, `invite {player.Name}`) end)
-                market:PromptProductPurchase(game.Players:GetPlayers()[1], 42)
-                "#,
-            ),
-            None
-        );
-        for _ in 0..4 {
-            pair.step(&kb);
-        }
+        pair.guest_game.with_side(Side::Client, |rt, _, _| stock_shop(rt)).unwrap();
+        pair.host.with_side(Side::Server, |rt, _, _| stock_shop(rt)).unwrap();
+        assert_eq!(pair.host.run_luau(Side::Server, SHOP), None);
+        assert_eq!(pair.guest_game.run_luau(Side::Client, SHOP), None);
         let name = pair.host.player_name();
-        assert_eq!(on_client(&mut pair, "return asked and asked.what"), Some(format!("prompt {name} Product 42")));
-        // The player cancels it, and closes an invite.
-        on_client(&mut pair, r#"
-            __ws_send(asked.service, "complete", asked.token, false)
-            __ws_send(game:GetService("SocialService"), "__social", "closed")
-        "#);
-        for _ in 0..4 {
-            pair.step(&kb);
+        for by_server in [false, true] {
+            for (button, server) in [(Some("Buy"), format!("receipt {name} 42 for 0, ")), (None, String::new())] {
+                let said = if by_server {
+                    let ask = "game:GetService('MarketplaceService'):PromptProductPurchase(game.Players:GetPlayers()[1], 42)";
+                    pair.host.run_luau(Side::Server, ask)
+                } else {
+                    let ask = "game:GetService('MarketplaceService'):PromptProductPurchase(game.Players.LocalPlayer, 42)";
+                    pair.guest_game.run_luau(Side::Client, ask)
+                };
+                assert_eq!(said, None);
+                for button in button.into_iter().chain(["Cancel"]) {
+                    let pressed = (0..60).find(|_| {
+                        pair.step(&kb);
+                        pair.guest_game.server_front();
+                        let pressed = pair.guest_game.with_side(Side::Client, |rt, _, _| press_prompt(rt, button));
+                        pair.guest_game.shown_front();
+                        pressed.unwrap()
+                    });
+                    assert!(pressed.is_some(), "{button}, by the server: {by_server}");
+                }
+                for _ in 0..4 {
+                    pair.step(&kb);
+                }
+                let closed = format!("product {name} 42 {}", button.is_some());
+                assert_eq!(shop_log(pair.host.run_luau(Side::Server, SHOP_LOG)), format!("{server}{closed}"));
+                assert_eq!(shop_log(pair.guest_game.run_luau(Side::Client, SHOP_LOG)), closed);
+            }
         }
-        let log = pair.host.run_luau(Side::Server, "error(`[{table.concat(_G.log, ', ')}]`, 0)").unwrap();
-        assert!(log.contains(&format!("[product 42 false, invite {name}]")), "{log}");
     }
 
     /// A modified client can send any message about any instance: the server
-    /// takes only those its own client sends, and says so once.
+    /// takes only those its own client sends, and says so once. What it takes
+    /// is about the player of the connection, and not without end.
     #[test]
     fn a_client_cannot_forge_an_engines_message() {
+        use crate::play::multi_client_tests::{shop_log, stock_shop, SHOP, SHOP_LOG};
         use rustudio_engine::runtime::{RemoteMsg, Xfer};
         let mut pair = LocalSoloPair::new(|doc| {
             let ws = doc.workspace().unwrap();
@@ -6060,48 +6051,30 @@ mod parallel_solo_parity_tests {
         });
         pair.wait_character();
         let kb = PlayKeyboard::unfocused();
-        // (the prompt itself would ask the web about the product)
-        pair.guest_game
-            .with_side(Side::Client, |rt, _, _| {
-                let prompts: mlua::Table = rt.lua.named_registry_value("web_social.purchase").unwrap();
-                let stand_in = "local prompts = ... function prompts.receive(_, _, _, token) asked = token end";
-                rt.lua.load(stand_in).call::<()>(prompts).unwrap()
-            })
-            .unwrap();
+        pair.host.with_side(Side::Server, |rt, _, _| stock_shop(rt)).unwrap();
+        assert_eq!(pair.host.run_luau(Side::Server, SHOP), None);
         assert_eq!(
             pair.host.run_luau(
                 Side::Server,
                 r#"
-                _G.log = {}
                 local function note(...) table.insert(_G.log, table.concat({ ... }, " ")) end
-                local market = game:GetService("MarketplaceService")
-                market.PromptProductPurchaseFinished:Connect(function(_, id, bought) note("product", id, tostring(bought)) end)
-                market.ProcessReceipt = function(receipt)
-                    note("receipt", receipt.CurrencySpent)
-                    return Enum.ProductPurchaseDecision.PurchaseGranted
-                end
                 game:GetService("SocialService").GameInvitePromptClosed:Connect(function() note("invite") end)
                 workspace.Shop.Prompt.PromptButtonHoldBegan:Connect(function() note("hold") end)
                 game.ReplicatedStorage.Remote.OnServerEvent:Connect(function(_, _, verb) note("remote", verb) end)
-                market:PromptProductPurchase(game.Players:GetPlayers()[1], 42)
                 "#,
             ),
             None
         );
-        for _ in 0..4 {
-            pair.step(&kb);
-        }
-        let (token, root, part, prompt, remote, player) = pair
+        let (root, part, prompt, remote, player) = pair
             .guest_game
             .with_side(Side::Client, |rt, _, _| {
-                let token: String = rt.lua.globals().get("asked").unwrap();
                 let w = rt.world_mut().unwrap();
                 let d = w.d();
                 let root = d.dom.root_ref();
                 let part = d.find_named(d.workspace().unwrap(), "Shop").unwrap();
                 let players = d.find_child(root, "Players").unwrap();
                 let Some(Variant::Ref(player)) = d.prop(players, "LocalPlayer") else { panic!("no LocalPlayer") };
-                (token, root, part, d.find_named(part, "Prompt").unwrap(), d.find_named(root, "Remote").unwrap(), player)
+                (root, part, d.find_named(part, "Prompt").unwrap(), d.find_named(root, "Remote").unwrap(), player)
             })
             .unwrap();
         let text = |s: &str| Xfer::Str(s.as_bytes().into());
@@ -6118,22 +6091,39 @@ mod parallel_solo_parity_tests {
             std::mem::take(refused)
         };
         let warnings = |pair: &LocalSoloPair| pair.host.log.iter().filter(|l| l.text.starts_with("Ignored a message")).count();
-        let answer = |price: f64| [text("purchase"), text(&token), Xfer::Num(price)];
+        let pay = |kind: &str, id: Xfer| vec![text("purchase"), text(kind), id];
+        let close = |bought: Xfer, id: f64| vec![text("finished"), text("Product"), bought, Xfer::Num(id)];
+        let with = |mut args: Vec<Xfer>, more: Xfer| {
+            args.push(more);
+            args
+        };
+        let product = |id: f64| pay("Product", Xfer::Num(id));
         let forged: &[(&str, Ref, &str, Vec<Xfer>)] = &[
-            ("another instance", part, social, answer(0.0).to_vec()),
+            ("another instance", part, social, product(42.0)),
             ("another instance", part, gui, vec![text("Triggered")]),
-            ("the other domain's words", prompt, social, answer(0.0).to_vec()),
+            ("the other domain's words", prompt, social, product(42.0)),
             ("the other domain's words", root, gui, vec![text("Triggered")]),
-            ("the server's words", root, social, vec![text("prompt"), text(&token), Xfer::Inst(player), text("Product"), Xfer::Num(42.0)]),
+            ("the server's words", root, social, vec![text("prompt"), Xfer::Inst(player), text("Product"), Xfer::Num(42.0)]),
             ("the server's words", root, social, vec![text("__teleport"), text("refused"), Xfer::Inst(player), Xfer::Num(1.0)]),
             ("the server's words", root, social, vec![text("__shop"), Xfer::Inst(player)]),
             ("an unknown event", prompt, gui, vec![text("PromptShown")]),
             ("a player", root, social, vec![text("__social"), text("closed"), Xfer::Inst(player)]),
             ("a player", prompt, gui, vec![text("PromptButtonHoldBegan"), Xfer::Inst(player)]),
-            ("a price below zero", root, social, answer(-5.0).to_vec()),
-            ("a price that is no number", root, social, answer(f64::NAN).to_vec()),
-            ("an answer of the wrong type", root, social, vec![text("complete"), text(&token), text("yes")]),
-            ("too few arguments", root, social, vec![text("complete")]),
+            ("a player", root, social, with(product(42.0), Xfer::Inst(player))),
+            ("a player", root, social, pay("Product", Xfer::Inst(player))),
+            ("a price", root, social, with(product(42.0), Xfer::Num(-5.0))),
+            ("an unknown kind", root, social, pay("Gift", Xfer::Num(42.0))),
+            ("a kind of several", root, social, pay("Asset|GamePass|Product|Bundle", Xfer::Num(42.0))),
+            ("no id", root, social, pay("Product", Xfer::Nil)),
+            ("an id below one", root, social, product(-42.0)),
+            ("an id that is no number", root, social, product(f64::NAN)),
+            ("an id without end", root, social, product(f64::INFINITY)),
+            ("part of an id", root, social, product(42.5)),
+            ("a name for an id", root, social, pay("Product", text("42"))),
+            ("an id for a name", root, social, pay("Subscription", Xfer::Num(42.0))),
+            ("a name too long", root, social, pay("Subscription", text(&"9".repeat(26)))),
+            ("an answer of the wrong type", root, social, close(text("yes"), 42.0)),
+            ("too few arguments", root, social, vec![text("finished"), text("Product")]),
             ("no words", root, social, vec![]),
         ];
         for (n, (what, inst, mark, rest)) in forged.iter().enumerate() {
@@ -6142,22 +6132,39 @@ mod parallel_solo_parity_tests {
         }
         // The next ones are dropped without a warning.
         pair.host.client_world().unwrap().refused_message = true;
-        assert!(send(&mut pair, part, social, &answer(0.0)));
+        assert!(send(&mut pair, part, social, &product(42.0)));
         assert_eq!(warnings(&pair), forged.len());
+        let log = |pair: &mut LocalSoloPair| shop_log(pair.host.run_luau(Side::Server, SHOP_LOG));
         // A RemoteEvent's arguments are the game's, whatever they are.
-        assert!(!send(&mut pair, remote, social, &[text("complete"), text(&token), Xfer::Bool(false)]));
-        // Not the server's prompt: a client's own has a token the server doesn't know.
-        assert!(!send(&mut pair, root, social, &[text("purchase"), text("mine"), Xfer::Num(7.0)]));
-        let log = pair.host.run_luau(Side::Server, "error(`[{table.concat(_G.log, ', ')}]`, 0)").unwrap();
-        assert!(log.contains("[remote complete]"), "{log}");
-        // What the client does send.
-        assert!(!send(&mut pair, root, social, &answer(7.0)));
-        assert!(!send(&mut pair, root, social, &[text("complete"), text(&token), Xfer::Bool(true)]));
+        assert!(!send(&mut pair, remote, social, &product(42.0)));
+        assert_eq!(log(&mut pair), "remote purchase");
+        // Nothing was bought without paying, and it is paid once.
+        let name = pair.host.player_name();
+        assert!(!send(&mut pair, root, social, &close(Xfer::Bool(true), 42.0)));
+        assert_eq!(log(&mut pair), format!("product {name} 42 false"));
+        assert!(!send(&mut pair, root, social, &product(42.0)));
+        assert!(!send(&mut pair, root, social, &product(42.0)));
+        assert!(!send(&mut pair, root, social, &close(Xfer::Bool(true), 42.0)));
+        assert!(!send(&mut pair, root, social, &close(Xfer::Bool(true), 42.0)));
+        assert_eq!(log(&mut pair), format!("receipt {name} 42 for 0, product {name} 42 true, product {name} 42 false"));
+        // The rest of what the client does send.
         assert!(!send(&mut pair, root, social, &[text("__social"), text("closed")]));
         assert!(!send(&mut pair, prompt, gui, &[text("PromptButtonHoldBegan")]));
-        let log = pair.host.run_luau(Side::Server, "error(`[{table.concat(_G.log, ', ')}]`, 0)").unwrap();
-        assert!(log.contains("[remote complete, receipt 7, product 42 true, invite, hold]"), "{log}");
+        assert_eq!(log(&mut pair), "invite, hold");
         assert_eq!(warnings(&pair), forged.len());
+        // Of hundreds at once the game hears of ten, and one more a second.
+        for _ in 0..300 {
+            for rest in [product(42.0), close(Xfer::Bool(true), 42.0)] {
+                let args = std::iter::once(text(social)).chain(rest).collect();
+                let world = pair.guest_game.client_world().unwrap();
+                world.outbox.push(RemoteMsg { inst: root, target: None, kind: RemoteKind::Event, args });
+            }
+        }
+        for _ in 0..12 {
+            pair.step(&kb);
+        }
+        let receipts = log(&mut pair).matches("receipt").count();
+        assert!((8..=11).contains(&receipts), "{receipts} receipts");
     }
 
     #[test]
