@@ -5285,6 +5285,38 @@ mod tests {
         assert!(d.find_child(own, "ScreenGui").is_some(), "the server's children came into it");
     }
 
+    /// The collision groups a server script registers reach the clients, whose own
+    /// parts collide by them. Two solid parts whose groups don't collide are listed
+    /// by GetTouchingParts only if a script hears one of them (Studio 0.751).
+    #[test]
+    fn collision_groups_set_by_a_script_reach_the_clients() {
+        let (s, c, mut map) = pair();
+        s.lua.load(r#"
+            local P = game:GetService("PhysicsService")
+            P:RegisterCollisionGroup("One") P:RegisterCollisionGroup("Two")
+            P:CollisionGroupSetCollidable("One", "Two", false)
+        "#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        let apart = |c: &Runtime| !c.world_mut().unwrap().groups.lock().unwrap().collidable("One", "Two");
+        assert!(apart(&c));
+        c.lua.load(r#"
+            local function part(group)
+                local p = Instance.new("Part") p.Anchored, p.CFrame, p.CollisionGroup = true, CFrame.new(0, 50, 0), group
+                p.Parent = workspace
+                return p
+            end
+            a, b = part("One"), part("Two")
+            assert(#a:GetTouchingParts() == 0, "unheard")
+            local h = b.Touched:Connect(function() end)
+            assert(#a:GetTouchingParts() == 1, "heard")
+            h:Disconnect()
+        "#).exec().unwrap();
+        s.lua.load(r#"game:GetService("PhysicsService"):CollisionGroupSetCollidable("One", "Two", true)"#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        assert!(!apart(&c));
+        c.lua.load(r#"assert(#a:GetTouchingParts() == 1, "they collide")"#).exec().unwrap();
+    }
+
     /// Attributes replicate one name at a time: client-local attributes
     /// survive server sets and clears, a server write to the same name wins,
     /// and a newly replicated instance still arrives with all its attributes.

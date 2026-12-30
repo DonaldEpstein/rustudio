@@ -3131,6 +3131,7 @@ impl Physics {
                 if own.contains(&hd) {
                     continue;
                 }
+                let sensor = sensor || !c.collision_groups().test(other.collision_groups());
                 let poses = [pose_bits(c.position()), pose_bits(other.position())];
                 let memo = touch_memo.get_mut(&(p.collider, hd)).filter(|m| {
                     m.poses == poses

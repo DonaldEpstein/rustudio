@@ -11872,6 +11872,16 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 let d = w.d();
                 let is_ws = d.workspace() == Some(root);
                 let cache = lua.app_data_ref::<QueryCache>();
+                let groups = w.groups.lock().unwrap_or_else(|e| e.into_inner());
+                let bits = |r: Ref| match d.prop(r, "CollisionGroup") {
+                    Some(Variant::String(s)) if !s.is_empty() => groups.bits(&s),
+                    _ => groups.bits(rustudio_core::collision_groups::DEFAULT),
+                };
+                let mine = bits(this);
+                let groups_collide = |r: Ref| {
+                    let other = bits(r);
+                    mine.0 & other.1 != 0 && other.0 & mine.1 != 0
+                };
                 refs.into_iter()
                     .filter(|&r| {
                         if r == this {
@@ -11887,7 +11897,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                         let Some(q) = q else { return false };
                         // Two parts that collide count, and any two that CanTouch
                         // lets touch if a script hears one of them.
-                        if !(this_collide && q.collide || can_touch(d, this) && can_touch(d, r) && (has_ti || tests_touch(&w, r))) {
+                        if !(this_collide && q.collide && groups_collide(r) || can_touch(d, this) && can_touch(d, r) && (has_ti || tests_touch(&w, r))) {
                             return false;
                         }
                         if let Some(q_pieces) = &q.cvx {

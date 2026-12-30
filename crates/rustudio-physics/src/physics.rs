@@ -7559,10 +7559,12 @@ impl Physics {
         self.groups_seen = v;
         let all: Vec<(Ref, rp::ColliderHandle)> =
             self.parts.iter().map(|(r, p)| (*r, p.collider)).collect();
+        let mut old: HashMap<Ref, rp::InteractionGroups> = HashMap::default();
         for (r, c) in all {
             let g = self.part_groups(doc, r);
             if let Some(col) = self.world.colliders.get_mut(c) {
                 if col.collision_groups() != g {
+                    old.insert(r, col.collision_groups());
                     col.set_collision_groups(g);
                     self.broadphase_dirty = true;
                     if let Some(sv) = self.studio.as_mut() {
@@ -7571,6 +7573,7 @@ impl Physics {
                 }
             }
         }
+        self.wake_regrouped(&old);
     }
 
     /// The solid terrain material under a point (the first solid voxel at

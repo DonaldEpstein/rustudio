@@ -38,6 +38,10 @@ struct Touch {
 #[derive(Default)]
 pub(super) struct Touches {
     open: HashMap<Colliders, Pair>,
+    /// Those of them reported to begin once more: two parts that stop colliding by
+    /// their groups overlap before the solver lets go of their contact. The end that
+    /// follows starts the touch anew.
+    again: HashSet<Colliders>,
     pairs: HashMap<Pair, Touch>,
     renewed: Vec<Pair>,
     fresh: Vec<Pair>,
@@ -55,6 +59,7 @@ impl Touches {
     /// The world is made anew: its first contacts are the old touches going on.
     pub(super) fn new_world(&mut self) {
         self.open.clear();
+        self.again.clear();
         self.renewed.clear();
         for (&pair, t) in &mut self.pairs {
             t.colliders = 0;
@@ -63,9 +68,14 @@ impl Touches {
         }
     }
 
-    fn began(&mut self, at: Colliders, a: Ref, b: Ref, can_touch: bool) -> Option<Pair> {
+    /// `senses`: the colliders overlap without colliding. (A contact can be reported
+    /// to begin twice, by a sweep and by the pass after it.)
+    fn began(&mut self, at: Colliders, a: Ref, b: Ref, can_touch: bool, senses: bool) -> Option<Pair> {
         let pair = self.key(a, b);
         if self.open.insert(at, pair).is_some() {
+            if senses {
+                self.again.insert(at);
+            }
             return None;
         }
         let t = self.pairs.entry(pair).or_default();
@@ -116,6 +126,8 @@ impl Physics {
         let mut touches = std::mem::take(&mut self.touches);
         let can_touch = |r: Ref| !matches!(doc.prop(r, "CanTouch"), Some(Variant::Bool(false)));
         let mut out = Vec::new();
+        // A touch that ends and begins at once starts anew, whether awake or not.
+        let mut ended: HashSet<Pair> = HashSet::default();
         let has_proxies = !self.link.proxy_colliders.is_empty();
         let is_player = |h: rp::ColliderHandle| {
             self.link.player.is_some()
@@ -125,7 +137,15 @@ impl Physics {
             let at = if c1.into_raw_parts() <= c2.into_raw_parts() { (c1, c2) } else { (c2, c1) };
             if !started {
                 let removed = [c1, c2].into_iter().any(|c| self.world.colliders.get(c).is_none());
-                out.extend(touches.ended(at, removed).map(|(a, b)| (a, b, false)));
+                let again = touches.again.remove(&at) && !removed;
+                let pair = touches.open.get(&at).copied().filter(|_| again);
+                if let Some((a, b)) = touches.ended(at, removed) {
+                    out.push((a, b, false));
+                    ended.insert((a, b));
+                }
+                if let Some((a, b)) = pair {
+                    out.extend(touches.began(at, a, b, can_touch(a) && can_touch(b), true).map(|(a, b)| (a, b, true)));
+                }
                 continue;
             }
             if has_proxies {
@@ -136,8 +156,9 @@ impl Physics {
                 }
             }
             let (Some(&a), Some(&b)) = (self.by_collider.get(&c1), self.by_collider.get(&c2)) else { continue };
-            if let Some((a, b)) = touches.began(at, a, b, can_touch(a) && can_touch(b)) {
-                if self.contact_awake(at) {
+            let senses = self.world.colliders.get(c1).zip(self.world.colliders.get(c2)).is_some_and(|(x, y)| x.only_senses(y));
+            if let Some((a, b)) = touches.began(at, a, b, can_touch(a) && can_touch(b), senses) {
+                if self.contact_awake(at) || ended.contains(&(a, b)) || ended.contains(&(b, a)) {
                     out.push((a, b, true));
                 }
             }
@@ -191,6 +212,27 @@ impl Physics {
         let restarted = &self.touches.restarted;
         let pairs: Vec<Pair> = self.touches.pairs.keys().copied()
             .filter(|(a, b)| restarted.contains(a) || restarted.contains(b))
+            .collect();
+        for (a, b) in pairs {
+            self.wake_part(a);
+            self.wake_part(b);
+        }
+    }
+
+    /// Wakes the touching parts that collide only now, or no longer, after their
+    /// groups changed (`old`: what they were).
+    pub(super) fn wake_regrouped(&mut self, old: &HashMap<Ref, rp::InteractionGroups>) {
+        if old.is_empty() {
+            return;
+        }
+        let now = |r: Ref| self.parts.get(&r).and_then(|p| self.world.colliders.get(p.collider)).map(|c| c.collision_groups());
+        let pairs: Vec<Pair> = self.touches.pairs.keys().copied()
+            .filter(|(a, b)| old.contains_key(a) || old.contains_key(b))
+            .filter(|&(a, b)| {
+                let (Some(na), Some(nb)) = (now(a), now(b)) else { return false };
+                let was = |r: Ref, n| old.get(&r).copied().unwrap_or(n);
+                was(a, na).test(was(b, nb)) != na.test(nb)
+            })
             .collect();
         for (a, b) in pairs {
             self.wake_part(a);
@@ -458,6 +500,49 @@ mod tests {
         assert_eq!(Scene::apart((LOOSE, false), (ANCHORED, true), 3.99).frames(5), "+");
     }
 
+    /// Collision groups that don't collide only keep the parts from pushing each
+    /// other. Letting them collide, or not any more, starts the touch anew.
+    #[test]
+    fn parts_kept_apart_by_their_groups_touch() {
+        for a_solid in [true, false] {
+            let mut s = Scene::new((LOOSE, a_solid), (ANCHORED, true));
+            {
+                let mut groups = s.p.groups.lock().unwrap();
+                groups.register("One").unwrap();
+                groups.register("Two").unwrap();
+                groups.set_collidable("One", "Two", false);
+            }
+            let (a, b) = (s.a, s.b);
+            s.set(a, "CollisionGroup", "One".to_string());
+            s.set(b, "CollisionGroup", "Two".to_string());
+            assert_eq!(s.frames(30), "+", "solid: {a_solid}");
+            let y = |s: &Scene| match s.doc.prop(s.a, "CFrame") {
+                Some(Variant::CFrame(c)) => c.position.y,
+                _ => f32::NAN,
+            };
+            assert!((y(&s) - 202.).abs() < 0.01, "pushed to {}", y(&s));
+            if a_solid {
+                s.p.groups.lock().unwrap().set_collidable("One", "Two", true);
+                assert_eq!(s.frame(), "-+");
+                s.frames(3);
+                assert!(y(&s) > 202.05, "not pushed: {}", y(&s));
+                // Apart again while the loose one sleeps on the other, and back.
+                s.set(a, "CFrame", Scene::at(203.95));
+                s.sleep();
+                s.p.groups.lock().unwrap().set_collidable("One", "Two", false);
+                assert_eq!(s.frames(3), "-+", "apart, asleep");
+                s.set(a, "CFrame", Scene::at(202.));
+                s.sleep();
+                s.p.groups.lock().unwrap().set_collidable("One", "Two", true);
+                assert_eq!(s.frame(), "-+", "colliding, asleep");
+                s.frames(3);
+                assert!(y(&s) > 202.05, "not pushed out of its sleep: {}", y(&s));
+            }
+            s.set(a, "CFrame", Scene::at(300.));
+            assert!(s.frames(3).ends_with('-'));
+        }
+    }
+
     /// A part too fast for one step's overlap is stopped by a sweep, which reports the
     /// contact as well: it is one touch, and it ends, also when the part bounces off.
     #[test]
@@ -472,6 +557,30 @@ mod tests {
         s.set(a, "CFrame", Scene::at(400.));
         let all = hit + &s.frames(5);
         assert_eq!(all, "+-");
+    }
+
+    /// Parts that can't collide and that nobody hears cost no overlap test.
+    #[test]
+    fn unheard_groups_apart_make_no_pair() {
+        let mut s = Scene::new((LOOSE, true), (ANCHORED, true));
+        {
+            let mut groups = s.p.groups.lock().unwrap();
+            groups.register("One").unwrap();
+            groups.set_collidable("One", "One", false);
+        }
+        let (a, b) = (s.a, s.b);
+        for r in [a, b] {
+            s.set(r, "CollisionGroup", "One".to_string());
+        }
+        s.p.set_touch_interest(Default::default());
+        assert_eq!(s.frames(3), "");
+        let (ca, cb) = (s.p.parts[&a].collider, s.p.parts[&b].collider);
+        let pairs = &s.p.world.narrow_phase;
+        assert!(pairs.contact_pair(ca, cb).is_none());
+        assert_ne!(pairs.intersection_pair(ca, cb), Some(true));
+        s.p.note_heard([a]);
+        s.p.set_touch_interest([a].into_iter().collect());
+        assert_eq!(s.frames(3), "+");
     }
 
     /// CanCollide on an anchored part wakes the sleeping one inside it: it is
