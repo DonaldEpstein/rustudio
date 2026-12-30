@@ -561,3 +561,7 @@ InputActionType gains CFrame and KeyCode nine items.
   Roblox says it will; Studio's own per-minute limit (`RetryAfter`; Roblox
   doesn't give its size); side assets for data derived from a tree (union
   geometry, texture packs, layered clothing); and the browser.
+- **User.fromId(id)** raises "universe ID is not set" in a place without a
+  universe (never published). Open: Roblox's reference only says that it uses
+  the current experience, not what Studio does without one. With all three
+  arguments, or User.fromString, it works everywhere.
