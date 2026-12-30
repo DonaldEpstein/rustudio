@@ -2986,7 +2986,9 @@ impl Gui {
                     } else {
                         None
                     };
-                    let [n_items, n_hits, n_boxes] = self.walk_sizes.get(&g).copied().unwrap_or_default();
+                    let last_walk = self.walk_sizes.get(&g).copied();
+                    let [n_items, n_hits, n_boxes] = last_walk.map(|(counts, _)| counts).unwrap_or_default();
+                    self.memo_hold = last_walk.is_some_and(|(_, size)| size != canvas_rect.size());
                     let mut w = Walk {
                         gui: self,
                         ctx,
@@ -3033,7 +3035,8 @@ impl Gui {
                     if self.walk_sizes.len() > 1024 {
                         self.walk_sizes.clear();
                     }
-                    self.walk_sizes.insert(g, [items.len(), hits.len(), boxes.len()]);
+                    self.memo_hold = false;
+                    self.walk_sizes.insert(g, ([items.len(), hits.len(), boxes.len()], canvas_rect.size()));
                     if verify {
                         // The same walk without memos must give the same.
                         let saved = (self.no_cache, self.walk_reads.len(), self.walk_kids.len(), self.walk_vfs.len(), self.walk_vf_meta.len());
@@ -9199,6 +9202,55 @@ mod device_screen_tests {
         assert_eq!(got, Some(hit), "Global: the ZIndex 1000 close button is on top");
         let (got, bar, _) = hit_at(1);
         assert_eq!(got, Some(bar), "Sibling: the ZIndex 500 title bar button is on top");
+    }
+
+    /// A GUI being resized is laid out right at every size, without writing
+    /// its objects' memos again for a size no later frame has; once the size
+    /// stays they are written as before.
+    #[test]
+    fn resizing_a_gui_does_not_rewrite_its_memos() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let starter = d.find_child(root, "StarterGui").expect("StarterGui");
+        let screen = d.insert(starter, InstanceBuilder::new("ScreenGui"));
+        let scale = |x: f32, y: f32| UDim2::new(UDim::new(x, 0), UDim::new(y, 0));
+        let list = d.insert(screen, InstanceBuilder::new("Frame").with_property("Size", scale(1.0, 0.5)));
+        d.insert(list, InstanceBuilder::new("UIListLayout"));
+        let rows: Vec<Ref> = (0..4)
+            .map(|_| {
+                let row = d.insert(list, InstanceBuilder::new("Frame").with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 20))));
+                d.insert(row, InstanceBuilder::new("Frame").with_property("Size", scale(0.5, 1.0)))
+            })
+            .collect();
+        let ctx = egui::Context::default();
+        let (mut store, cam) = (AssetStore::default(), Camera::default());
+        let mut show = |gui: &mut Gui, d: &mut Document, width: f32| {
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 600.0));
+            gui.sync_roots(d);
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let painter = ui.painter().with_clip_rect(rect);
+                let input = DrawIn { render_state: None, doc: d, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Roots::View };
+                gui.draw(ui.ctx(), &painter, input);
+            });
+            out.textures_delta.clear();
+        };
+        let mut gui = Gui::default();
+        show(&mut gui, &mut d, 800.0);
+        let memo = |gui: &Gui, r: Ref| Arc::as_ptr(gui.memo.get(&r).expect("a memo"));
+        let first = memo(&gui, list);
+        for width in [810.0, 820.0, 830.0] {
+            show(&mut gui, &mut d, width);
+            assert_eq!(memo(&gui, list), first, "written again at {width}");
+            let mut fresh = Gui::default();
+            show(&mut fresh, &mut d, width);
+            assert_eq!(gui.layout, fresh.layout, "laid out at {width}");
+            assert_eq!(gui.layout[&rows[3]].size, [width * 0.5, 20.0]);
+        }
+        // The size stays; something in it changes.
+        d.set_prop_live(rows[0], "Size".into(), scale(0.25, 1.0).into());
+        show(&mut gui, &mut d, 830.0);
+        assert_ne!(memo(&gui, list), first);
+        assert_eq!(gui.layout[&rows[0]].size, [207.5, 20.0]);
     }
 
     /// A UILayout in a Folder lays out that Folder's own children, in the

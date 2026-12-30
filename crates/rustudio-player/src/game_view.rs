@@ -4439,17 +4439,12 @@ impl Game {
         };
         if self.view_render_size.is_none() && self.fixed_dt.is_none() && !bg_server && self.viewport_drawn {
             let cur_size = self.renderer.as_ref().and_then(|r| r.target_size());
-            let settle = if cfg!(target_os = "windows") {
-                std::time::Duration::from_millis(100)
-            } else {
-                std::time::Duration::from_millis(75)
-            };
             let (render_size, repaint_after) = debounce_viewport_resize(
                 cur_size,
                 size,
                 &mut self.viewport_resize_pending,
                 rustudio_core::time::Instant::now(),
-                settle,
+                viewport_resize_settle(ctx.dragged_id().is_some()),
             );
             size = render_size;
             if let Some(delay) = repaint_after {
@@ -9384,6 +9379,19 @@ fn coalesce_touch_moves(
     out
 }
 
+/// How long the viewport's size stands still before its render targets follow
+/// it. A divider held still for a moment while it is `dragging` moves again:
+/// remaking the targets at every such pause made the drag stutter.
+fn viewport_resize_settle(dragging: bool) -> std::time::Duration {
+    std::time::Duration::from_millis(if dragging {
+        mech::VIEW_RESIZE_DRAG_SETTLE_MS
+    } else if cfg!(target_os = "windows") {
+        100
+    } else {
+        75
+    })
+}
+
 /// Coalesces rapid viewport pixel size changes during interactive window/dock
 /// resizing so the 3D renderer keeps using its existing GPU render targets
 /// while dragging, then reallocates once when the size settles for `settle`.
@@ -9741,6 +9749,22 @@ mod decal_tests {
             game.vf_scene.get(part).is_none(),
             "Main viewport vf_scene must stay isolated from ClientWindow ViewportFrames"
         );
+    }
+
+    /// The render targets stay through a drag's short pauses, and follow the
+    /// size as soon as the button is let go.
+    #[test]
+    fn a_pause_in_a_drag_keeps_the_viewport_targets() {
+        let ms = std::time::Duration::from_millis;
+        let (cur, dragged) = ([1000, 600], [900, 600]);
+        let t0 = rustudio_core::time::Instant::now();
+        let mut pending = None;
+        let mut size = |at: u64, dragging: bool| {
+            super::debounce_viewport_resize(Some(cur), dragged, &mut pending, t0 + ms(at), super::viewport_resize_settle(dragging)).0
+        };
+        assert_eq!(size(0, true), cur);
+        assert_eq!(size(200, true), cur, "remade in a pause of the drag");
+        assert_eq!(size(216, false), dragged, "not remade once let go");
     }
 
     #[test]

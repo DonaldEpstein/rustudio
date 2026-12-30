@@ -4760,6 +4760,21 @@ impl Walk<'_, '_> {
         if let Some(m) = hit_memo {
             let delta = origin - m.origin;
             self.replay_memo_shifted(k, origin, delta, dn.clip, &m);
+        } else if self.gui.memo_hold && self.rec.is_empty() && self.gui.memo.contains_key(&k) {
+            // Laid out anew because its GUI is being resized: the next frame
+            // has another size again, so a memo of this one would never be
+            // used, and writing them all was 30 % of the walk. (One inside
+            // an object that has none is written with it.)
+            let replaying = std::mem::replace(&mut self.replaying, 0);
+            let no_cache = self.gui.no_cache.take();
+            let cur = std::mem::replace(&mut self.cur, k);
+            let waiting = std::mem::replace(&mut self.gui.walk_cur, Some(k));
+            self.object(k, parent, laid, dn, canvas);
+            self.gui.walk_cur = waiting;
+            self.cur = cur;
+            self.gui.no_cache = no_cache.or(self.gui.no_cache);
+            self.replaying = replaying;
+            self.gui.memo_walks += 1;
         } else {
             let replaying = std::mem::replace(&mut self.replaying, 0);
             let lens = self.lens();

@@ -651,6 +651,7 @@ pub const PLAY_STEP_WAIT_MS: f32 = 1000.0 / 15.0; // each display frame waits at
 // ~0.5 ms after the vblank and frames of 5 ms ran every other refresh with
 // winit's 1 (103 fps against 201 offscreen).
 pub const PRESENT_FRAMES_IN_FLIGHT: u8 = 2; // frame callbacks a window may wait on before its next redraw (winit upstream: 1)
+pub const VIEW_RESIZE_DRAG_SETTLE_MS: u64 = 500; // while a panel's edge is dragged, the 3D view keeps its render targets (stretched over the new size) until the size has stood still this long, or the drag ends (rustudio's own: remaking them took 12-14 ms of a frame, at every pause of 75 ms)
 // Child windows (panels, Play clients) while the main window is hidden: how
 // soon after the last frame one's redraw may start the next, and when a redraw
 // that came sooner starts it. In refreshes.

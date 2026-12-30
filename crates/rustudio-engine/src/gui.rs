@@ -1691,8 +1691,9 @@ pub struct Gui {
     walk_kids: Vec<Ref>,
     /// Each root's last walk's item, hit and box counts: its next walk's
     /// lists start that large (a lobby GUI walked every frame grew its
-    /// replayed items by doubling, copying them about twice more).
-    walk_sizes: rustc_hash::FxHashMap<Ref, [usize; 3]>,
+    /// replayed items by doubling, copying them about twice more). And the
+    /// canvas size it was laid out in.
+    walk_sizes: rustc_hash::FxHashMap<Ref, ([usize; 3], egui::Vec2)>,
     /// Active rotated clip half-planes (`[nx, ny, d]`, canvas space) while walking
     /// inside a rotated `ClipsDescendants` / `CanvasGroup` / `ScrollingFrame`.
     rot_clips: Vec<[f32; 3]>,
@@ -1724,6 +1725,10 @@ pub struct Gui {
     memo_frames: u32,
     /// RUSTUDIO_GUI_CACHE_VERIFY's second walk: no memo is used.
     memo_off: bool,
+    /// The root being walked has another canvas size than at its last walk (a
+    /// dock widget being resized): objects laid out anew keep the memo they
+    /// have (`Walk::object_memo`).
+    memo_hold: bool,
     /// This frame's objects drawn from memos / walked (bench).
     memo_hits: u64,
     memo_walks: u64,
