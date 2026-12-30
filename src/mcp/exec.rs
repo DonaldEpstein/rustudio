@@ -752,7 +752,12 @@ impl Editor {
                     if self.place_loading() {
                         return Err("A place is still loading; try again when it has opened.".into());
                     }
-                    let identity = rustudio_engine::runtime::security::COMMAND;
+                    // (uploading assets is in a tool group of its own)
+                    let identity = if self.mcp.settings.groups.allows(super::settings::Group::Places) {
+                        rustudio_engine::runtime::security::COMMAND
+                    } else {
+                        rustudio_engine::runtime::security::PROGRAM
+                    };
                     self.edit_audio_tick();
                     let ea_len = self.game.edit_audio.lengths.clone();
                     let sync_done = self.plugins.with_edit_vm(&mut self.game.doc, |rt| -> R<Option<J>> {

@@ -9756,7 +9756,7 @@ fn newindex_routed(
     }
     // A Player's writes need WritePlayer (or RobloxScript), which neither a game script nor the
     // command bar (identity 4) holds (REE tools/parity/expected/refused_writes_four.txt).
-    let lacks_write_player = matches!(security::current(lua), security::GAME | security::COMMAND) && !security::internal(lua);
+    let lacks_write_player = matches!(security::current(lua), security::GAME | security::COMMAND | security::PROGRAM) && !security::internal(lua);
     if class == "Player" && matches!(key, "UserId" | "userId") && lacks_write_player {
         let cur = match world(lua)?.d().prop(r, "UserId") {
             Some(Variant::Int64(n)) => n,

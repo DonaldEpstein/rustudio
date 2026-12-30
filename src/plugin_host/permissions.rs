@@ -13,6 +13,7 @@ use mlua::Lua;
 /// What a permission check decides (the engine's type: services.rs reads
 /// it for a request that waits).
 pub use rustudio_engine::runtime::domains::plugin_api::Decision;
+use rustudio_engine::runtime::domains::plugin_api::CreateRefusal;
 
 pub type HttpCheck = fn(plugin: &str, url: &str) -> Decision;
 pub type InjectionCheck = fn(plugin: &str) -> Decision;
@@ -123,6 +124,29 @@ pub fn check_http(lua: &Lua, url: &str) -> mlua::Result<()> {
 pub fn http_decision(plugin: &str, url: &str) -> Option<Decision> {
     let f = HTTP.read().ok().and_then(|h| *h)?;
     Some(f(plugin, url))
+}
+
+/// Whether the running code may create assets on Roblox, as Studio decides it
+/// (Roblox's reference for CreatePlatformContentAsync): a local plugin with a
+/// Studio setting that is off by default, an installed one once the person has
+/// allowed it, and everything that isn't a plugin. Unlike the checks above this
+/// one never waits: the call that brings the prompt up fails, and so do those
+/// made while it is up.
+pub fn create_assets(lua: &Lua) -> Result<(), CreateRefusal> {
+    use crate::plugin_store::permissions::{self as store, Access};
+    if rustudio_engine::runtime::security::current(lua) != rustudio_engine::runtime::security::PLUGIN_IDENT {
+        return Ok(());
+    }
+    let refused = |reason, message: String| Err(CreateRefusal { reason, message });
+    match running_plugin(lua).filter(|p| store::is_installed(p)) {
+        Some(plugin) => match store::check_create_assets(&plugin, &plugin) {
+            Access::Allowed => Ok(()),
+            Access::Pending => refused("Prompted", format!("{plugin} needs your permission to create assets: answer the prompt, then try again")),
+            Access::Denied => refused("Declined", format!("{plugin} is not allowed to create assets (Plugins > Manage Plugins)")),
+        },
+        None if crate::studio_settings::flag("Studio", "Allow Local Plugins To Create Assets", false) => Ok(()),
+        None => refused("SettingOff", "Local plugins can't create assets: turn on Studio Settings > Allow Local Plugins To Create Assets".into()),
+    }
 }
 
 /// Before a plugin writes a script's Source or makes a script.

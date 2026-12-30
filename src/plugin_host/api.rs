@@ -428,6 +428,7 @@ pub static DOMAIN: rustudio_engine::runtime::domains::Domain = rustudio_engine::
     check_http: crate::plugin_host::permissions::check_http,
     running_plugin: crate::plugin_host::permissions::running_plugin,
     http_decision: crate::plugin_host::permissions::http_decision,
+    create_assets: crate::plugin_host::permissions::create_assets,
     theme_get: theme::studio_theme,
     theme_set: theme::set_theme,
     theme_note: theme::note_theme,

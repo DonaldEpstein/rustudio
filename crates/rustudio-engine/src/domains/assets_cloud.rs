@@ -41,7 +41,7 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
 
     ("CreateDataModelContentAsync","AssetService"),
     ("CreateDecalAsync","AssetService"),("CreateTextureAsync","AssetService"),
-    ("CreateAssetAsync","AssetService"),("CreateAssetVersionAsync","AssetService"),("PromptImportAnimationClipFromVideoAsync","AssetService"),
+    ("CreateAssetAsync","AssetService"),("CreateAssetVersionAsync","AssetService"),("CreatePlatformContentAsync","AssetService"),("PromptImportAnimationClipFromVideoAsync","AssetService"),
     ("CreateSessionAsync","MLService"),("LoadPostProcessModelAsync","MLService"),
     ("SetPostProcessEnabled","MLService"),("IsPostProcessReady","MLService"),("ForwardAsync","MLSession"),
     ("GetCollisionGeometryMemoryAsync","SceneAnalysisService"),("GetInstanceCompositionAsync","SceneAnalysisService"),("GetScriptMemoryAsync","SceneAnalysisService"),("GetUnparentedInstancesAsync","SceneAnalysisService"),

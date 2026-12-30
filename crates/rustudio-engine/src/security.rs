@@ -35,6 +35,10 @@ use std::sync::OnceLock;
 pub const GAME: u8 = 2;
 /// The command bar (rustudio's harness).
 pub const COMMAND: u8 = 1;
+/// Luau that a program (an MCP client) runs without the person's permission to
+/// upload: the command bar's rights, but it can't create assets on Roblox. An
+/// identity, so that handlers and callbacks the code leaves behind have it too.
+pub const PROGRAM: u8 = 3;
 /// Roblox's own CoreScripts (the in-game menu's Settings writing
 /// UserGameSettings: MasterVolume and friends are RobloxScript members).
 pub const CORE: u8 = 4;
@@ -79,7 +83,7 @@ fn legacy_granted(id: u8) -> u8 {
         // The command bar holds no WritePlayer (REE identity_four "new Player
         // error The current thread cannot create 'Player' (lacking capability
         // WritePlayer)").
-        COMMAND => PLUGIN | LOCAL_USER,
+        COMMAND | PROGRAM => PLUGIN | LOCAL_USER,
         CORE | BUILTIN_PLUGIN => PLUGIN | LOCAL_USER | WRITE_PLAYER | ROBLOX_SCRIPT,
         // Measured for a plugin: settings(), PluginManager, CoreGui,
         // StudioService, RobloxLocked, GetDebugId (Plugin) are granted;
@@ -102,7 +106,7 @@ fn sandbox_denied(id: u8) -> u8 {
     match id {
         // (A plugin reads RunService.RunState: measured; CoreScripts call RunService:IsEdit().)
         // InternalTest and RemoteCommand remain denied even to identity 1/4/5/6 (Studio 0.747).
-        COMMAND | CORE | PLUGIN_IDENT | BUILTIN_PLUGIN => SB_INTERNAL_TEST | SB_REMOTE_COMMAND,
+        COMMAND | PROGRAM | CORE | PLUGIN_IDENT | BUILTIN_PLUGIN => SB_INTERNAL_TEST | SB_REMOTE_COMMAND,
         _ => SB_PLUGIN_OR_OPEN_CLOUD | SB_INTERNAL_TEST | SB_REMOTE_COMMAND,
     }
 }
@@ -1850,7 +1854,8 @@ pub fn install_globals(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "__rs_print_identity",
         lua.create_function(|lua, ()| {
-            let id = current(lua);
+            // (a program's code is the command bar's to a script)
+            let id = if current(lua) == PROGRAM { COMMAND } else { current(lua) };
             if id == COMMAND
                 && lua
                     .app_data_ref::<crate::runtime::World>()

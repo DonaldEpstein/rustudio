@@ -32,6 +32,9 @@ pub enum Access {
 pub struct PluginPerms {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script_injection: Option<bool>,
+    /// Creating and updating assets on Roblox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_assets: Option<bool>,
     /// Domain (lower case, no scheme / path) → allowed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub http: BTreeMap<String, bool>,
@@ -42,6 +45,7 @@ pub struct PluginPerms {
 pub enum Ask {
     Http(String),
     ScriptInjection,
+    CreateAssets,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +141,23 @@ impl Permissions {
         }
     }
 
+    /// Asks to create assets: the stored answer, else Pending as the prompt is
+    /// queued, and Denied for as long as it is up.
+    pub fn request_create_assets(&mut self, plugin_id: &str, plugin_name: &str) -> Access {
+        match self.plugins.get(plugin_id).and_then(|p| p.create_assets) {
+            Some(true) => Access::Allowed,
+            Some(false) => Access::Denied,
+            None => {
+                let prompt = Prompt { plugin_id: plugin_id.into(), plugin_name: plugin_name.into(), ask: Ask::CreateAssets };
+                if self.prompts.contains(&prompt) {
+                    return Access::Denied;
+                }
+                self.queue(prompt);
+                Access::Pending
+            }
+        }
+    }
+
     fn queue(&mut self, p: Prompt) {
         if !self.prompts.contains(&p) {
             self.prompts.push(p);
@@ -156,11 +177,18 @@ impl Permissions {
         self.save();
     }
 
+    pub fn set_create_assets(&mut self, plugin_id: &str, allowed: bool) {
+        self.plugins.entry(plugin_id.into()).or_default().create_assets = Some(allowed);
+        self.prompts.retain(|p| !(p.plugin_id == plugin_id && p.ask == Ask::CreateAssets));
+        self.save();
+    }
+
     /// Answers a prompt.
     pub fn answer(&mut self, p: &Prompt, allowed: bool) {
         match &p.ask {
             Ask::Http(d) => self.set_http(&p.plugin_id, d, allowed),
             Ask::ScriptInjection => self.set_script_injection(&p.plugin_id, allowed),
+            Ask::CreateAssets => self.set_create_assets(&p.plugin_id, allowed),
         }
     }
 
@@ -214,6 +242,18 @@ pub fn init(file: PathBuf) {
     }
 }
 
+/// Whether a plugin's id is that of an installed one (`cloud_…`): those need
+/// the person's permission, local ones (`user_…`) don't.
+pub fn is_installed(plugin_id: &str) -> bool {
+    plugin_id.starts_with("cloud_")
+}
+
+/// For AssetService:CreatePlatformContentAsync: may the installed plugin
+/// `plugin_id` create assets? See [`Permissions::request_create_assets`].
+pub fn check_create_assets(plugin_id: &str, plugin_name: &str) -> Access {
+    global().lock().map(|mut g| g.request_create_assets(plugin_id, plugin_name)).unwrap_or(Access::Denied)
+}
+
 /// For the host's HttpService: may `plugin_id` reach `url`? Pending means a
 /// prompt was queued; the host keeps the request waiting and asks again
 /// (every frame / resume) until it is Allowed or Denied.
@@ -222,7 +262,7 @@ pub fn init(file: PathBuf) {
 /// with no prompt; permissions are an installed-plugin
 /// (`cloud_…`) thing.
 pub fn check_http(plugin_id: &str, plugin_name: &str, url: &str) -> Access {
-    if !plugin_id.starts_with("cloud_") {
+    if !is_installed(plugin_id) {
         return Access::Allowed;
     }
     global().lock().map(|mut g| g.request_http(plugin_id, plugin_name, url)).unwrap_or(Access::Denied)
@@ -231,7 +271,7 @@ pub fn check_http(plugin_id: &str, plugin_name: &str, url: &str) -> Access {
 /// For the host's script-source paths: may `plugin_id` inject scripts?
 /// Local plugins are not gated (as HTTP, F49).
 pub fn check_script_injection(plugin_id: &str, plugin_name: &str) -> Access {
-    if !plugin_id.starts_with("cloud_") {
+    if !is_installed(plugin_id) {
         return Access::Allowed;
     }
     global().lock().map(|mut g| g.request_script_injection(plugin_id, plugin_name)).unwrap_or(Access::Denied)
@@ -254,6 +294,25 @@ mod tests {
         assert_eq!(domain_of("127.0.0.1:8791"), "127.0.0.1:8791");
         assert_eq!(domain_of("example.com"), "example.com");
         assert_eq!(domain_of("http://user@host.io/p"), "host.io");
+    }
+
+    /// The call that asks and those made while the prompt is up are refused;
+    /// the answer is kept.
+    #[test]
+    fn creating_assets_is_asked_for_once() {
+        let f = super::super::tests::tmp("perms-assets").join("PluginPermissions.json");
+        let mut p = Permissions::load(f.clone());
+        assert_eq!(p.request_create_assets("cloud_1", "One"), Access::Pending);
+        assert_eq!(p.request_create_assets("cloud_1", "One"), Access::Denied);
+        assert_eq!(p.prompts.len(), 1);
+        let prompt = p.prompts[0].clone();
+        p.answer(&prompt, true);
+        assert!(p.prompts.is_empty());
+        let mut p = Permissions::load(f);
+        assert_eq!(p.request_create_assets("cloud_1", "One"), Access::Allowed);
+        assert_eq!(p.request_create_assets("cloud_2", "Two"), Access::Pending, "each plugin on its own");
+        p.set_create_assets("cloud_1", false);
+        assert_eq!(p.request_create_assets("cloud_1", "One"), Access::Denied);
     }
 
     #[test]

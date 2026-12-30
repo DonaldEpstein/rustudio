@@ -503,7 +503,8 @@ a collision pair does not deliver a notification to game scripts.
 
 `api-dump.json` is the public Roblox `API-Dump.json` for 0.750.0.7502041,
 the Studio users run; it was 0.744's with hand-added members. 970 classes,
-3909 properties, 3725 functions, 871 events, 670 enums.
+3909 properties, 3725 functions, 871 events, 670 enums. (Two members of
+0.751 were added since: see the end of this page.)
 `tools/gen_stubs.py` regenerated `api_stubs.rs` (7458 members); its
 `KNOWN_DEFAULTS` keeps the defaults that differ from the typed empty value
 (the tracker's Full-API-Dump "Default"), and a `Content` stub reads
@@ -549,3 +550,14 @@ InputActionType gains CFrame and KeyCode nine items.
 - **InsertService:LoadAsset, AssetService:LoadAssetAsync and game:GetObjects**
   get an asset's newest version; the first one stayed in the cache for good.
   Open: in the browser it still does until the page is loaded again.
+- **AssetService:CreatePlatformContentAsync** is there on desktop, after
+  Roblox's reference: options, Structured Errors, `UpdateTarget`, images and
+  meshes of a tree as assets of their own, and who may call it (local plugins
+  with Studio Settings > Allow Local Plugins To Create Assets, installed ones
+  after a prompt, MCP clients with the tool group that uploads assets). Both
+  members are 0.751's, added to the 0.750 dump by hand. CreateAssetAsync and
+  CreateAssetVersionAsync go by the same answers for installed plugins and MCP
+  clients. Open: the setting for local plugins doesn't stop those two, which
+  Roblox says it will; Studio's own per-minute limit (`RetryAfter`; Roblox
+  doesn't give its size); side assets for data derived from a tree (union
+  geometry, texture packs, layered clothing); and the browser.
