@@ -542,3 +542,7 @@ InputActionType gains CFrame and KeyCode nine items.
   computer, its network) and get Studio's error. Plugins, the command bar and
   rustudio's own services can. Open: game scripts go around a proxy set in the
   environment (`HTTP_PROXY`), which would look names up by itself.
+- **InsertService:LoadAssetVersion** follows asset delivery to
+  `contentdelivery.roblox.com` as well as `*.rbxcdn.com`; several calls at once
+  could fail with "invalid asset redirect". When Roblox names which host isn't
+  known.
