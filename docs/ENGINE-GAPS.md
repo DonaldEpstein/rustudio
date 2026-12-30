@@ -582,3 +582,7 @@ What still differs, as observed in Studio 0.751:
   in Studio it stays down. Jump set in the air goes false at once in Studio, and
   later here. With a jump height of 0, Studio's goes to Freefall and clears Jump;
   here it stays Running, and Jump stays true.
+- **Motor6D.Transform.** A loose (unanchored) model made by the server isn't moved on
+  a client by the Transform that client sets; in Studio it is. A Transform the
+  server sets on a model without a Humanoid or an AnimationController moves the
+  part in Studio, not here.
