@@ -1305,7 +1305,7 @@ impl Editor {
 
     /// Whose view the person has in front in Play. The desktop's docked client
     /// is in front while `datamodel` (what get_tree reads) stays the server's.
-    pub(super) fn mcp_view(&self) -> Option<&'static str> {
+    pub(crate) fn mcp_view(&self) -> Option<&'static str> {
         self.game.play.as_ref()?;
         Some(if self.game.focused_play_client().is_some() { "client" } else { "server" })
     }
@@ -2431,7 +2431,7 @@ impl Editor {
     /// The client in front in Play when each has a view of its own (a tab or
     /// a window): the focused one, or the one shown in place of the server
     /// while the window itself has no focus.
-    pub(super) fn mcp_front_client(&self) -> Option<&rustudio_player::play::ClientWindowState> {
+    pub(crate) fn mcp_front_client(&self) -> Option<&rustudio_player::play::ClientWindowState> {
         let play = self.game.play.as_ref().filter(|p| p.multi_window)?;
         let shown = || self.ui.play_client_main_drawn.first().copied().filter(|_| !self.ui.play_server_drawn);
         play.client_windows.get(self.game.focused_play_client().or_else(shown)?)

@@ -7245,6 +7245,7 @@ impl RustudioApp {
             ed.user_screenshot_tick(&ctx);
             ed.game.show_microphone(&ctx);
             rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, ed.game.viewport_rect);
+            ed.plugin_capture_tick(&ctx);
             ed.confirm_ui(&ctx);
             ed.autosave_windows(&ctx);
             ed.account_window(&ctx);
@@ -7723,6 +7724,7 @@ impl RustudioApp {
         ed.user_screenshot_tick(&ctx);
         ed.game.show_microphone(&ctx);
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, ed.game.viewport_rect);
+        ed.plugin_capture_tick(&ctx);
         ed.confirm_ui(&ctx);
         ed.autosave_windows(&ctx);
         ed.account_window(&ctx);
@@ -8399,6 +8401,7 @@ impl RustudioApp {
         ed.user_screenshot_tick(ctx);
         ed.game.show_microphone(ctx);
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(ctx, ed.game.viewport_rect);
+        ed.plugin_capture_tick(ctx);
         self.watchdog.stage("fullscreen viewport", "harness and screenshot readback");
         self.finish_frame(ctx, frame_start, dt);
     }
@@ -8470,6 +8473,7 @@ impl RustudioApp {
         ed.user_screenshot_tick(ctx);
         ed.game.show_microphone(ctx);
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(ctx, ed.game.viewport_rect);
+        ed.plugin_capture_tick(ctx);
         self.watchdog.stage("3D view", "harness and screenshot readback");
         self.finish_frame(ctx, frame_start, dt);
     }

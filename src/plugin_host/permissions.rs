@@ -18,8 +18,12 @@ use rustudio_engine::runtime::domains::plugin_api::CreateRefusal;
 pub type HttpCheck = fn(plugin: &str, url: &str) -> Decision;
 pub type InjectionCheck = fn(plugin: &str) -> Decision;
 
+/// `ask`: queue the prompt when nobody answered it yet.
+pub type ScreenshotCheck = fn(plugin: &str, ask: bool) -> Decision;
+
 static HTTP: RwLock<Option<HttpCheck>> = RwLock::new(None);
 static INJECTION: RwLock<Option<InjectionCheck>> = RwLock::new(None);
+static SCREENSHOT: RwLock<Option<ScreenshotCheck>> = RwLock::new(None);
 
 pub fn set_http_check(f: HttpCheck) {
     if let Ok(mut h) = HTTP.write() {
@@ -30,6 +34,22 @@ pub fn set_http_check(f: HttpCheck) {
 pub fn set_injection_check(f: InjectionCheck) {
     if let Ok(mut h) = INJECTION.write() {
         *h = Some(f);
+    }
+}
+
+pub fn set_screenshot_check(f: ScreenshotCheck) {
+    if let Ok(mut h) = SCREENSHOT.write() {
+        *h = Some(f);
+    }
+}
+
+/// Whether the running code may see the 3D view (StudioCaptureService). Unlike
+/// the other permissions this is refused when no check is registered.
+pub fn check_screenshot(lua: &Lua, ask: bool) -> Decision {
+    let who = running_plugin(lua).unwrap_or_else(|| crate::plugin_store::permissions::COMMAND.into());
+    match SCREENSHOT.read().ok().and_then(|h| *h) {
+        Some(f) => f(&who, ask),
+        None => Decision::Deny("rustudio: screenshots aren't available in this run".into()),
     }
 }
 
@@ -108,6 +128,10 @@ pub fn use_store_checks() {
     });
     set_injection_check(|plugin| {
         map(store::check_script_injection(plugin, plugin), format!("{plugin} is not allowed to inject scripts"))
+    });
+    set_screenshot_check(|plugin, ask| match store::check_screenshot(plugin, plugin, ask) {
+        Access::Pending if !ask => Decision::Pending,
+        a => map(a, format!("{plugin} is not allowed to capture screenshots")),
     });
 }
 

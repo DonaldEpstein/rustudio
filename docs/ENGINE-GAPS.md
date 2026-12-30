@@ -470,6 +470,14 @@ Orientation / Resolution / PixelDensity / ScalingMode `…Async`,
 Create/Remove/UpdateDeviceAsync, StopSimulationAsync, ConfigurationChanged),
 not implemented.
 
+StudioCaptureService (CaptureScreenshot, CanCaptureScreenshot,
+RequestScreenshotPermissionAsync) and StudioScreenshotCapture (GetBuffer,
+GetErrors, ScaleAsync) are **done** (`src/plugin_host/api_capture.rs`): the
+person is asked once per plugin, and the answer is in Manage Plugins. Not
+measured in Studio: the error texts, CaptureSize when left out (the rest of
+the view here), the largest image (8192 on a side here), and whether
+`UICaptureMode.All` has the editor's own overlays (it does here).
+
 ## Next (open, by how much they block real games)
 
 1. **Soft spot lights** (render): Studio spreads a SpotLight's light well

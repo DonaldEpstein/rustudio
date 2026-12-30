@@ -5,6 +5,9 @@
 //! ScriptInjection) and shows each as a row under the plugin in Manage
 //! Plugins; the first time a plugin needs one, Studio asks with a prompt.
 //!
+//! Screenshots of the 3D view (StudioCaptureService) are asked for the same
+//! way, local plugins' too.
+//!
 //! rustudio keeps them per account in
 //! `<root>/<userId>/InstalledPlugins/PluginPermissions.json`, seeded from
 //! the account's rows for installed plugins, and edited by the prompts and
@@ -35,6 +38,8 @@ pub struct PluginPerms {
     /// Creating and updating assets on Roblox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub create_assets: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot: Option<bool>,
     /// Domain (lower case, no scheme / path) → allowed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub http: BTreeMap<String, bool>,
@@ -46,7 +51,12 @@ pub enum Ask {
     Http(String),
     ScriptInjection,
     CreateAssets,
+    Screenshot,
 }
+
+/// Who asks when command code does (the Command Bar, an MCP client). It is no
+/// plugin Manage Plugins could show, so its answer lasts for this run only.
+pub const COMMAND: &str = "The Command Bar or a program using it";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prompt {
@@ -88,11 +98,12 @@ impl Permissions {
     }
 
     fn save(&self) {
+        let kept: BTreeMap<_, _> = self.plugins.iter().filter(|(id, _)| id.as_str() != COMMAND).collect();
         if let Some(f) = &self.file {
             #[cfg(target_arch = "wasm32")]
             {
                 let key = format!("rustudio.plugin_perms.v1.{}", super::web_fs::norm(f));
-                if let Ok(s) = serde_json::to_string(&self.plugins) {
+                if let Ok(s) = serde_json::to_string(&kept) {
                     let _ = super::web_fs::local_storage_set(&key, &s);
                 }
             }
@@ -101,7 +112,7 @@ impl Permissions {
                 if let Some(d) = f.parent() {
                     let _ = std::fs::create_dir_all(d);
                 }
-                if let Ok(b) = serde_json::to_vec_pretty(&self.plugins) {
+                if let Ok(b) = serde_json::to_vec_pretty(&kept) {
                     let _ = std::fs::write(f, b);
                 }
             }
@@ -158,6 +169,27 @@ impl Permissions {
         }
     }
 
+    pub fn screenshot(&self, plugin_id: &str) -> Option<bool> {
+        self.plugins.get(plugin_id).and_then(|p| p.screenshot)
+    }
+
+    pub fn request_screenshot(&mut self, plugin_id: &str, plugin_name: &str) -> Access {
+        match self.screenshot(plugin_id) {
+            Some(true) => Access::Allowed,
+            Some(false) => Access::Denied,
+            None => {
+                self.queue(Prompt { plugin_id: plugin_id.into(), plugin_name: plugin_name.into(), ask: Ask::Screenshot });
+                Access::Pending
+            }
+        }
+    }
+
+    pub fn set_screenshot(&mut self, plugin_id: &str, allowed: bool) {
+        self.plugins.entry(plugin_id.into()).or_default().screenshot = Some(allowed);
+        self.prompts.retain(|p| !(p.plugin_id == plugin_id && p.ask == Ask::Screenshot));
+        self.save();
+    }
+
     fn queue(&mut self, p: Prompt) {
         if !self.prompts.contains(&p) {
             self.prompts.push(p);
@@ -189,6 +221,7 @@ impl Permissions {
             Ask::Http(d) => self.set_http(&p.plugin_id, d, allowed),
             Ask::ScriptInjection => self.set_script_injection(&p.plugin_id, allowed),
             Ask::CreateAssets => self.set_create_assets(&p.plugin_id, allowed),
+            Ask::Screenshot => self.set_screenshot(&p.plugin_id, allowed),
         }
     }
 
@@ -277,6 +310,17 @@ pub fn check_script_injection(plugin_id: &str, plugin_name: &str) -> Access {
     global().lock().map(|mut g| g.request_script_injection(plugin_id, plugin_name)).unwrap_or(Access::Denied)
 }
 
+/// For StudioCaptureService: may `plugin_id` see the 3D view? Asked for every
+/// plugin: Roblox's docs give local ones no exception. `ask` queues the
+/// prompt; without it an unanswered permission is just Pending.
+pub fn check_screenshot(plugin_id: &str, plugin_name: &str, ask: bool) -> Access {
+    let Ok(mut g) = global().lock() else { return Access::Denied };
+    match g.screenshot(plugin_id) {
+        None if !ask => Access::Pending,
+        _ => g.request_screenshot(plugin_id, plugin_name),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,6 +379,11 @@ mod tests {
         assert_eq!(q.request_script_injection("user_x.lua", "x"), Access::Denied);
         q.merge_cloud(&[rustudio_account::plugins::CloudPermission { plugin_id: 1, kind: "ScriptInjection".into(), allowed: true, domain: None }]);
         assert_eq!(q.script_injection("cloud_1"), Some(true));
+        assert_eq!(q.request_screenshot("user_x.lua", "x"), Access::Pending);
+        q.set_screenshot("user_x.lua", true);
+        q.set_screenshot(COMMAND, true);
+        let r = Permissions::load(d.join("PluginPermissions.json"));
+        assert_eq!((r.screenshot("user_x.lua"), r.screenshot(COMMAND)), (Some(true), None));
         q.forget("cloud_1");
         assert_eq!(q.http("cloud_1", "a.com"), None);
     }
