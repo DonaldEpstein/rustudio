@@ -4552,7 +4552,7 @@ impl Game {
         });
         self.shown_front();
         if let Some(s) = self.play.as_mut() {
-            s.closing = Some(rustudio_core::time::Instant::now());
+            s.closing = Some(rustudio_core::sim_clock::now());
         }
         self.update_close_state();
         if !self.close_finished() {
@@ -4569,7 +4569,7 @@ impl Game {
         let pending = self
             .with_play_side(Side::Server, |rt, _, _| rustudio_engine::runtime::close_pending(&rt.lua))
             .unwrap_or(false);
-        let late = since.elapsed() >= Self::CLOSE_DEADLINE;
+        let late = rustudio_core::sim_clock::since(since) >= Self::CLOSE_DEADLINE;
         if pending && late {
             self.warn("Cancelling remaining scheduled operations due to shutdown deadline being reached");
         }
@@ -4593,13 +4593,15 @@ impl Game {
         rustudio_core::load_trace::mark("session: Stop asked");
         // (BindToClose may take a while: not with the microphone or speech on)
         self.silence();
-        if self.is_closing() || self.teleport_to.is_some() || self.fixed_dt.is_some() {
+        // (a fixed step on the wall clock is a test's, which stops at once)
+        let stepped = self.fixed_dt.is_some() && !rustudio_core::sim_clock::on();
+        if self.is_closing() || self.teleport_to.is_some() || stepped {
             return self.stop_play_now(host);
         }
         if self.play_thread.is_some() {
             self.begin_close_worker();
             if let Some(s) = self.play.as_mut() {
-                s.closing = Some(rustudio_core::time::Instant::now());
+                s.closing = Some(rustudio_core::sim_clock::now());
             }
         } else {
             self.begin_close(host);

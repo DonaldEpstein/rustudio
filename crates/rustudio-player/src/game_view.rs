@@ -4329,7 +4329,7 @@ impl Game {
         let rustudio_auto = rs::performance_value("quality") == "automatic";
         let auto_level = self.automatic_quality.profile().level();
         let platform_cap = rustudio_render::quality::max_auto_level();
-        if self.is_playing() {
+        let mut chosen = if self.is_playing() {
             rustudio_render::quality::resolve_play_quality(
                 rustudio_engine::gui::share().saved_quality,
                 frm,
@@ -4352,7 +4352,14 @@ impl Game {
                 auto_level,
                 platform_cap,
             )
+        };
+        // Simulated time: how long frames take must not change the pictures,
+        // so what would follow it is at full quality.
+        if chosen.observe_auto && rustudio_core::sim_clock::on() {
+            chosen.observe_auto = false;
+            chosen.profile = None;
         }
+        chosen
     }
 
     pub(crate) fn quality_profile(&self) -> Option<rustudio_render::quality::Profile> {
