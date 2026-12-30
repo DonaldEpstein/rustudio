@@ -5784,11 +5784,11 @@ impl Game {
             .filter_map(|k| {
                 if let Some(peer) = peer {
                     let v = match k.1 {
-                        "MoveDirection" => Variant::Vector3(rbx_dom_weak::types::Vector3::new(
-                            peer.direction.x,
-                            peer.direction.y,
-                            peer.direction.z,
-                        )),
+                        // (sent with the length it walks at: `World::scaled_move`)
+                        "MoveDirection" => {
+                            let dir = peer.direction.normalize_or_zero();
+                            Variant::Vector3(rbx_dom_weak::types::Vector3::new(dir.x, dir.y, dir.z))
+                        }
                         "Jump" => Variant::Bool(jumped),
                         "Sit" => Variant::Bool(peer.humanoid.as_ref().is_some_and(|h| h.sit)),
                         "GameplayPaused" => Variant::Bool(peer.gameplay_paused),
@@ -5826,6 +5826,11 @@ impl Game {
         }
         self.with_side(Side::Server, |rt, _, _| {
             for ((r, name), v) in sends {
+                if name == "MoveDirection" {
+                    if let Some(mut w) = rt.world_mut() {
+                        w.move_scale.remove(&r);
+                    }
+                }
                 rt.apply_prop_from_client(r, name, v);
             }
             rt.dispatch();
@@ -8360,18 +8365,19 @@ impl Game {
         // Server Authority or explicit SetNetworkOwner(nil): read the server's
         // Humanoid (which still receives client WASD MoveDirection via
         // `replicate_owner_props` in classic networking).
-        let (cd, h) = if s.character_server_owned(&self.doc) {
-            (&self.doc, humanoid)
+        let (cd, h, side) = if s.character_server_owned(&self.doc) {
+            (&self.doc, humanoid, s.server.as_ref())
         } else {
             let Some((cd, h)) = s.other_doc.as_ref().zip(s.map.s2c.get(&humanoid).copied()) else {
                 return (Vec3::ZERO, true);
             };
-            (cd, h)
+            (cd, h, s.client.as_ref())
         };
         let dir = match cd.prop(h, "MoveDirection") {
             Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
             _ => Vec3::ZERO,
         };
+        let dir = side.and_then(|side| side.with_world(|w| w.scaled_move(h, dir))).unwrap_or(dir);
         let dir = if dir.length() > 1.0 {
             dir.normalize()
         } else {

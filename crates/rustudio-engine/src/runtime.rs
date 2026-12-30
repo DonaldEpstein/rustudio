@@ -801,6 +801,10 @@ side {
     pub touch_unheard: rustc_hash::FxHashSet<Ref>,
     /// Bumped when `touch_refs` or `touch_unheard` changes.
     pub touch_rev: u64,
+    /// How fast Humanoid:Move asked each Humanoid to walk, as a share of its
+    /// WalkSpeed: the length of a vector shorter than 1 (MoveDirection itself has
+    /// length 1). Not listed: 1.
+    pub move_scale: rustc_hash::FxHashMap<Ref, f32>,
     /// Something connected to (or waits on) game.ItemChanged: every
     /// property change then becomes a Changed fire and an ItemChanged
     /// (services' `on_fire`). Set on connect, recomputed once a frame
@@ -2762,6 +2766,7 @@ impl World {
             dyn_sigs: Default::default(),
             touch_refs: Default::default(),
             touch_unheard: Default::default(),
+            move_scale: Default::default(),
             touch_rev: 0,
             item_changed: false,
             class_watches: Vec::new(),
@@ -3096,6 +3101,23 @@ impl World {
                 ids.push(r);
             }
         }
+    }
+
+    /// A Humanoid's MoveDirection with the length it walks at.
+    pub fn scaled_move(&self, humanoid: Ref, dir: Vec3) -> Vec3 {
+        self.move_scale.get(&humanoid).map_or(dir, |k| dir * *k)
+    }
+
+    fn set_move_scale(&mut self, humanoid: Ref, scale: f32) {
+        if scale >= 1.0 {
+            self.move_scale.remove(&humanoid);
+            return;
+        }
+        if self.move_scale.len() == self.move_scale.capacity() {
+            let doc = self.doc.as_ref();
+            self.move_scale.retain(|h, _| doc.is_some_and(|d| d.exists(*h)));
+        }
+        self.move_scale.insert(humanoid, scale);
     }
 
     /// `r`'s last listener went away.
@@ -16900,6 +16922,17 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 };
                 let v = lua_to_variant_for(&class, &key, &value, ty, en.as_deref(), existing.as_ref())?;
                 store_prop(lua, inst.0, canon, v)
+            })?,
+        )?;
+        // The length Humanoid:Move was given (`World::move_scale`): set when passed.
+        g.set(
+            "__rs_move_scale",
+            lua.create_function(|lua, (inst, scale): (LInst, Option<f32>)| {
+                let mut w = world(lua)?;
+                if let Some(k) = scale {
+                    w.set_move_scale(inst.0, k);
+                }
+                Ok(w.move_scale.get(&inst.0).copied().unwrap_or(1.0))
             })?,
         )?;
         g.set(

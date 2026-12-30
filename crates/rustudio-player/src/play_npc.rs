@@ -1071,6 +1071,8 @@ impl Game {
                 Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
                 _ => Vec3::ZERO,
             };
+            let scaled = |w: &World| w.scaled_move(humanoid, move_dir);
+            let move_dir = self.play.as_ref().and_then(|s| s.server.as_ref()?.with_world(scaled)).unwrap_or(move_dir);
             let move_dir = if move_dir.is_finite() { move_dir.clamp_length_max(1.0) } else { Vec3::ZERO };
             let (is_off_seated, had_seat, seat_jump) = {
                 let s = self.play.as_ref().expect("playing");
@@ -1751,6 +1753,69 @@ fn npc_view(doc: &Document, npcs: &mut Npcs, model: Ref) {
 mod tests {
     use crate::game::Game;
     use rustudio_engine::runtime::{RunMode, Side};
+
+    /// A server's Humanoid:Move with a short vector walks its NPC slower, and its own
+    /// client's a player on a single thread (Studio 0.751: 8 of 16 studs/s at 0.5).
+    #[test]
+    fn a_short_move_walks_slower() {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        let ws = game.doc.workspace().unwrap();
+        game.doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part")
+            .with_property("Size", rbx_dom_weak::types::Vector3::new(400.0, 2.0, 400.0))
+            .with_property("Anchored", true));
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let mut tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 30);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local m = Instance.new("Model")
+            local root = Instance.new("Part")
+            root.Name, root.Size, root.CFrame = "HumanoidRootPart", Vector3.new(2, 2, 1), CFrame.new(0, 5, 60)
+            root.Parent = m
+            local h = Instance.new("Humanoid")
+            h.HipHeight = 2
+            h.Parent = m
+            m.PrimaryPart = root
+            m.Parent = workspace
+            _G.h, _G.root = h, root
+        "#), None);
+        tick(&mut game, 60);
+        for len in [1.0, 0.5, 0.3] {
+            assert_eq!(game.run_luau(Side::Server, &format!("_G.h:Move(Vector3.new({len}, 0, 0))")), None);
+            assert_eq!(game.run_luau(Side::Client, &format!(r#"
+                local h = game.Players.LocalPlayer.Character.Humanoid
+                if _G.move then _G.move:Disconnect() end
+                _G.move = game:GetService("RunService").RenderStepped:Connect(function() h:Move(Vector3.new({len}, 0, 0)) end)
+            "#)), None);
+            tick(&mut game, 60);
+            let check = |who: &str, h: &str, root: &str| format!(r#"
+                local v = {root}.AssemblyLinearVelocity.X
+                assert(math.abs(v - 16 * {len}) < 0.3, `{who}: {{v}} studs/s at {len}`)
+                assert(math.abs({h}.MoveDirection.X - 1) < 1e-3, "{who}: MoveDirection")
+            "#);
+            assert_eq!(game.run_luau(Side::Server, &check("npc", "_G.h", "_G.root")), None);
+            let ch = "game.Players:GetPlayers()[1].Character";
+            assert_eq!(game.run_luau(Side::Server, &check("player", &format!("{ch}.Humanoid"), &format!("{ch}.HumanoidRootPart"))), None);
+        }
+        // MoveTo takes over from the short vector at full speed.
+        assert_eq!(game.run_luau(Side::Server, "_G.h:MoveTo(Vector3.new(-150, 5, 60))"), None);
+        assert_eq!(game.run_luau(Side::Client, r#"
+            _G.move:Disconnect()
+            game.Players.LocalPlayer.Character.Humanoid:MoveTo(Vector3.new(-150, 5, 0))
+        "#), None);
+        tick(&mut game, 60);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            for who, root in { npc = _G.root, player = game.Players:GetPlayers()[1].Character.HumanoidRootPart } do
+                local v = root.AssemblyLinearVelocity * Vector3.new(1, 0, 1)
+                assert(v.X < 0 and math.abs(v.Magnitude - 16) < 0.3, `{who}: {v} studs/s after MoveTo`)
+            end
+        "#), None);
+    }
 
     /// Humanoid.Jump on a server NPC is a latch (Studio 0.747, server NPC on
     /// a Baseplate): set once it jumps once and reads false from the jump on;

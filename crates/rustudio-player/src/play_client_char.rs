@@ -844,6 +844,9 @@ impl ClientCharSim {
         if !dir.is_finite() {
             dir = Vec3::ZERO;
         }
+        if let Some(scaled) = s.client.as_ref().and_then(|c| c.with_world(|w| w.scaled_move(humanoid, dir))) {
+            dir = scaled;
+        }
         if dir == Vec3::ZERO && !has_player_module && fallback_dir != Vec3::ZERO {
             dir = fallback_dir;
         }

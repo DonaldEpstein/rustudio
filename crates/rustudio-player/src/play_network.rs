@@ -775,7 +775,7 @@ fn character_control_is_urgent(
         .as_ref()
         .map(|h| Vec3::from_array(h.move_direction))
         .unwrap_or(Vec3::ZERO);
-    (next_dir - prev_dir).length_squared() > 0.0025
+    (next_dir - prev_dir).length_squared() > 0.0025 || (next_dir == Vec3::ZERO) != (prev_dir == Vec3::ZERO)
 }
 
 /// Host-timestamped playout-buffer pose interpolation state for one replicated
@@ -3647,6 +3647,9 @@ impl Guest {
                         }
                         _ => Vec3::ZERO,
                     };
+                    if let Some(scaled) = s.client.as_ref().and_then(|c| c.with_world(|w| w.scaled_move(h, move_dir))) {
+                        move_dir = scaled;
+                    }
                     if move_dir == Vec3::ZERO && !has_player_module && direction != Vec3::ZERO {
                         move_dir = direction;
                     }
@@ -6491,6 +6494,54 @@ mod parallel_solo_parity_tests {
             ),
             None
         );
+    }
+
+    /// Humanoid:Move with a vector shorter than 1 walks slower, though MoveDirection
+    /// has length 1, on the client and the server (as measured in Studio 0.751).
+    #[test]
+    fn a_short_move_walks_the_players_character_slower() {
+        let mut pair = LocalSoloPair::without_idle();
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+        for (len, want) in [(1.0, 16.0), (0.5, 8.0), (0.3, 4.8), (2.0, 16.0)] {
+            let code = format!(r#"
+                local h = game.Players.LocalPlayer.Character.Humanoid
+                if _G.move then _G.move:Disconnect() end
+                _G.move = game:GetService("RunService").RenderStepped:Connect(function() h:Move(Vector3.new({len}, 0, 0)) end)
+            "#);
+            assert_eq!(pair.guest_game.run_luau(Side::Client, &code), None);
+            for _ in 0..60 {
+                pair.step(&kb);
+            }
+            for client in [true, false] {
+                let character = if client { "game.Players.LocalPlayer.Character" } else { "game.Players:GetPlayers()[1].Character" };
+                let v = |pair: &mut LocalSoloPair, what: &str| {
+                    let expr = format!("{character}.{what}");
+                    if client { pair.guest_vec(&expr).x } else { pair.host_vec(&expr).x }
+                };
+                let dir = v(&mut pair, "Humanoid.MoveDirection");
+                assert!((dir - 1.0).abs() < 1e-3, "MoveDirection {dir} at {len}, client: {client}");
+                let speed = v(&mut pair, "HumanoidRootPart.AssemblyLinearVelocity");
+                assert!((speed - want).abs() < 0.3, "{speed} studs/s at {len}, client: {client}");
+            }
+            let told = pair.guest_vec("game.Players.LocalPlayer.Character.Humanoid:GetMoveVelocity()").x;
+            assert!((told - want).abs() < 1e-3, "GetMoveVelocity {told} at {len}");
+        }
+        // MoveTo takes over from a short vector at full speed.
+        assert_eq!(pair.guest_game.run_luau(Side::Client, r#"
+            local h = game.Players.LocalPlayer.Character.Humanoid
+            _G.move:Disconnect()
+            h:Move(Vector3.new(0.3, 0, 0))
+            h:MoveTo(h.Parent.HumanoidRootPart.Position - Vector3.new(100, 0, 0))
+        "#), None);
+        for _ in 0..60 {
+            pair.step(&kb);
+        }
+        let speeds = [
+            pair.guest_vec("game.Players.LocalPlayer.Character.HumanoidRootPart.AssemblyLinearVelocity").x,
+            pair.host_vec("game.Players:GetPlayers()[1].Character.HumanoidRootPart.AssemblyLinearVelocity").x,
+        ];
+        assert!(speeds.iter().all(|v| (v + 16.0).abs() < 0.3), "{speeds:?} studs/s after MoveTo");
     }
 
     /// A loose part without collisions that is inside an anchored one from the
