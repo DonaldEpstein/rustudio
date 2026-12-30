@@ -2283,7 +2283,7 @@ fn http_start_inner(lua: &Lua, (hs, method, url, headers, body): (LInst, String,
         url,
         headers: http::studio_headers(hv, place_id, body.is_some()),
         body: body.map(|b| b.as_bytes().to_vec()),
-    }, crate::runtime::security::current(lua) == crate::runtime::security::PLUGIN_IDENT))
+    }, http::Caller::of(lua)))
 }
 
 /// `__svc_http_internal_start(method, url, headers, body)` → request id (CoreScript / built-in plugin only).
@@ -2479,7 +2479,7 @@ fn create_stream(lua: &Lua, hs: Ref, args: &MultiValue) -> mlua::Result<MultiVal
     if let Some(Decision::Deny(m)) = &decision {
         return Err(rt_err(m.clone()));
     }
-    let req = stream::Request { kind, method, url, headers: http::studio_headers(hv, place_id(lua)?, body.is_some()), body };
+    let req = stream::Request { kind, method, url, headers: http::studio_headers(hv, place_id(lua)?, body.is_some()), body, caller: http::Caller::of(lua) };
     let r = ext::create_any(lua, "WebStreamClient")?;
     if let Some(i) = world(lua)?.dm().dom.get_by_ref_mut(r) {
         i.name = "WebStreamClient".to_string();

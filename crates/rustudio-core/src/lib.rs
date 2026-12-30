@@ -86,6 +86,7 @@ pub mod attachment;
 pub mod authority;
 pub mod game_settings;
 pub mod experience_security;
+pub mod public_net;
 pub mod mobile_layout;
 pub mod replace_file;
 pub mod rustudio_settings;

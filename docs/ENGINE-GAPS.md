@@ -538,3 +538,7 @@ InputActionType gains CFrame and KeyCode nine items.
   `application/json`; it sent no type, and some servers then ignore the body.
   An estimate: Roblox documents that type as PostAsync's default, and of
   RequestAsync only that it doesn't detect the body's format.
+- **Game scripts can't request private and reserved addresses** (this
+  computer, its network) and get Studio's error. Plugins, the command bar and
+  rustudio's own services can. Open: game scripts go around a proxy set in the
+  environment (`HTTP_PROXY`), which would look names up by itself.
