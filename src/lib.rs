@@ -203,8 +203,11 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
                        cursor, the Esc menu); every key goes to the game, F1–F12
                        and Escape included (Escape opens the menu and reaches
                        UserInputService as gameProcessedEvent true); no editor
-                       shortcut (F5, Shift+F5, F8, …) and no --action.
-                       --click/--move/--ldrag/--wheel X,Y are window pixels.
+                       shortcut (F5, Shift+F5, F8, …), and of --action only the
+                       ones that need no panel (device…, controller_emulator,
+                       toolbox:…, plugin-…, undo, redo, delete, …).
+                       --click/--move/--ldrag/--wheel X,Y are window pixels
+                       (with --device: that device's screen, see --click).
                        --shots writes one picture per time, FILE-<t>s.png, the
                        view at the window's size (no FILE-<t>s.view.png; the
                        .frames.json / .cursor.json beside it as in the editor)
@@ -286,6 +289,11 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
   --luau server|client[:N] FILE@S  run the Luau in FILE on that side of Play at S
                        seconds (with --play; see --from-play)
   --action NAME@S      run a Studio menu action by id at S seconds (e.g. panel_output)
+  --action device_controller@S  turn the Controller Emulator on (or off) at S
+                       seconds, also with --no-ui: from then on --key presses a
+                       gamepad's buttons. 9 A, 0 B, 8 X, 7 Y; 1/2/3/4 d-pad up,
+                       left, down, right; W/A/S/D left stick, I/J/K/L right stick,
+                       F L3, H R3; R L1, O R1, E L2, P R2; Q Select, U Start
   --move X,Y@S         move the pointer to view position X,Y (hover)
   --wheel N@S[:X,Y]    turn the mouse wheel N notches over the 3D view's centre
                        (or at view position X,Y)

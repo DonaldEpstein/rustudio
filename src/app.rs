@@ -8443,6 +8443,9 @@ impl RustudioApp {
             } else if a.starts_with("device") {
                 // (the Device Simulator lives in the view: no panel needed)
                 ed.run_action(&a);
+            } else if a == "controller_emulator" {
+                // (keys press its buttons: no panel needed)
+                ed.run_action("device_controller");
             } else {
                 eprintln!("--action {a}: no editor in --no-ui");
             }
@@ -8986,6 +8989,23 @@ mod insert_gui_tests {
         );
         assert!(!ed.live_session_open(), "must not start Team Create join before confirmation");
         assert!(ed.game.doc.dom.get_by_ref(part).is_some(), "unsaved edit must remain intact");
+    }
+
+    /// A run without the editor turns the controller on by either name, and
+    /// the game's keys are a gamepad's buttons then.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_controller_emulator_works_without_the_editor() {
+        for action in ["device_controller", "controller_emulator"] {
+            let ctx = egui::Context::default();
+            rustudio_engine::ti::install(&ctx);
+            let mut app = super::RustudioApp::new_in(&ctx, None, None, None, super::Harness::test_empty(), false);
+            app.ed.harness.ui_due.push(action.into());
+            ctx.run_ui(Default::default(), |ui| app.no_ui_frame(ui, &ctx, rustudio_core::time::Instant::now(), 1.0 / 60.0))
+                .textures_delta
+                .clear();
+            assert!(app.ed.device_sim.controller && app.ed.game.controller_on, "{action}");
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
