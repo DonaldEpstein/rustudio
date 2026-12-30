@@ -978,7 +978,7 @@ impl crate::app::Editor {
             s.info = info.clone();
         }
         let text = info.to_string();
-        if text == self.mcp.session_json {
+        if text == self.mcp.session_json && self.mcp.session_file.as_ref().is_some_and(|f| f.exists()) {
             return;
         }
         if let Some(dir) = sessions::dir() {
