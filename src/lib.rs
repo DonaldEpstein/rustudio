@@ -559,6 +559,19 @@ fn restore_parent_fds() {
 #[cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))]
 fn restore_parent_fds() {}
 
+/// Opens a project for a command (`--build`, `--sourcemap`): with the
+/// person's saved options, as in the editor (whether paths may leave the
+/// repository), and what couldn't be read said on stderr.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_project(command: &str, file: &std::path::Path) -> Result<(rustudio_core::doc::Document, project_sync::ProjectState), String> {
+    rustudio_core::rustudio_settings::init(true);
+    let (doc, state) = project_sync::open(file)?;
+    for w in &state.warnings {
+        eprintln!("{command}: warning: {w}");
+    }
+    Ok((doc, state))
+}
+
 /// A harness run that ends by itself (pictures, a self-test, a benchmark,
 /// a CI result, or a --no-ui run with --seconds): no window on screen.
 #[cfg(not(target_arch = "wasm32"))]
@@ -812,7 +825,7 @@ pub fn run() -> eframe::Result<()> {
         let all = argv.iter().any(|a| a == "--include-non-scripts");
         let res = file
             .ok_or_else(|| format!("no *.project.json in {}", src.display()))
-            .and_then(|f| project_sync::open(&f))
+            .and_then(|f| open_project("sourcemap", &f))
             .map(|(doc, st)| st.sourcemap_bytes(&doc, all));
         match res {
             Ok(bytes) => {
@@ -851,7 +864,7 @@ pub fn run() -> eframe::Result<()> {
         };
         let res = file
             .ok_or_else(|| format!("no *.project.json in {}", src.display()))
-            .and_then(|f| project_sync::open(&f))
+            .and_then(|f| open_project("build", &f))
             .and_then(|(mut doc, _)| doc.save_to(std::path::Path::new(out)));
         match res {
             Ok(()) => std::process::exit(0),

@@ -831,6 +831,27 @@ mod tests {
         assert!(named(&doc2, named(&doc2, server2, "Sub").unwrap(), "Box").is_some());
     }
 
+    #[test]
+    fn every_path_that_gives_nothing_is_warned_about() {
+        let dir = std::env::temp_dir().join(format!("rustudio-test-warn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in ["notes.md", "skip.luau", "fine.luau"] {
+            std::fs::write(dir.join(file), "return 1").unwrap();
+        }
+        std::fs::write(
+            dir.join("default.project.json"),
+            r#"{"name":"T","globIgnorePaths":["skip.luau"],"tree":{"$className":"DataModel","ReplicatedStorage":{
+                "Kind":{"$path":"notes.md"},"Ignored":{"$path":"skip.luau"},"Missing":{"$path":"nope.luau"},
+                "Optional":{"$path":{"optional":"nope.luau"}},"Fine":{"$path":"fine.luau"}}}}"#,
+        )
+        .unwrap();
+        let (_, st) = open(&dir.join("default.project.json")).unwrap();
+        for (node, warned) in [("Kind", true), ("Ignored", true), ("Missing", true), ("Optional", false), ("Fine", false)] {
+            assert_eq!(st.warnings.iter().any(|w| w.contains(&format!("{node:?} is empty"))), warned, "{node}: {:?}", st.warnings);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A `$path` that leaves the project folder (`..`, an absolute path, or a
     /// symlink) is neither read nor writable.
     #[test]
