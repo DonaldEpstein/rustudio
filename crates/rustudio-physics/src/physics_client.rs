@@ -1822,7 +1822,9 @@ mod tests {
             (d, floor, part)
         };
         for (teleport, initial) in [(true, false), (false, false), (false, true)] {
-            let (x, y) = if teleport { (30., 19.1) } else { (0., 27.) };
+            // (From exactly 27 at 120 studs/s the part touches the floor at depth 0 and is
+            // next centred in it: Studio 0.751 lets it through in half the launches too.)
+            let (x, y) = if teleport { (30., 19.1) } else { (0., 26.75) };
             let (mut mirror, floor, part) = scene(x, y);
             let (mut client, cf, cp) = scene(x, y);
             let s2c = [(floor, cf), (part, cp)].into_iter().collect();

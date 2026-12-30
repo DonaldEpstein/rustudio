@@ -68,8 +68,7 @@ impl Touches {
         }
     }
 
-    /// `senses`: the colliders overlap without colliding. (A contact can be reported
-    /// to begin twice, by a sweep and by the pass after it.)
+    /// `senses`: the colliders overlap without colliding.
     fn began(&mut self, at: Colliders, a: Ref, b: Ref, can_touch: bool, senses: bool) -> Option<Pair> {
         let pair = self.key(a, b);
         if self.open.insert(at, pair).is_some() {
@@ -543,12 +542,11 @@ mod tests {
         }
     }
 
-    /// A part too fast for one step's overlap is stopped by a sweep, which reports the
-    /// contact as well: it is one touch, and it ends, also when the part bounces off.
+    /// A fast part that ends a step deep inside a wall touches it once, and leaves it.
     #[test]
     fn a_fast_part_touches_a_wall_once_and_leaves_it() {
         let mut s = Scene::apart((LOOSE, true), (ANCHORED, true), 60.);
-        s.set(s.b, "Size", Vector3::new(40., 0.5, 40.));
+        s.set(s.b, "Size", Vector3::new(40., 20., 40.));
         let a = s.a;
         s.frame();
         s.p.set_velocity(a, Vec3::new(0., -900., 0.));

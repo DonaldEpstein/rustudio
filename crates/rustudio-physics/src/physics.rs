@@ -13581,34 +13581,29 @@ mod tests {
         assert!(y_after > y_before + 1.5, "expected jump lift, before={y_before} after={y_after}");
     }
 
+    /// A part moves a step at a time and only then meets what it is in: a
+    /// fast one goes through a thin wall without a touch, a slow one or a
+    /// thick wall stops it.
     #[test]
-    fn ccd_prevents_fast_part_tunneling_through_thin_wall() {
-        let mut doc = Document::new_place();
-        let ws = doc.workspace().unwrap();
-        let wall = doc.dom.insert(
-            ws,
-            part("ThinWall", Vec3::new(10.0, 20.0, 0.0), true)
-                .with_property("Size", Vector3::new(0.2, 20.0, 20.0)),
-        );
-        let bullet = doc.dom.insert(
-            ws,
-            part("Bullet", Vec3::new(4.0, 20.0, 0.0), false)
-                .with_property("Size", Vector3::new(0.5, 0.5, 0.5)),
-        );
-        doc.mark_all();
-        let mut phys = Physics::new(&mut doc);
-        phys.set_velocity(bullet, Vec3::new(600.0, 0.0, 0.0));
-        let mut saw_touch = false;
-        for _ in 0..10 {
-            phys.sync(&mut doc);
-            let res = phys.step(&mut doc, 1.0 / 60.0);
-            if res.touches.iter().any(|&(a, b, started)| started && ((a == bullet && b == wall) || (a == wall && b == bullet))) {
-                saw_touch = true;
+    fn a_fast_part_passes_a_thin_wall() {
+        for (speed, size, thick, passes) in [(600.0f32, 0.5f32, 0.2f32, true), (60.0, 2.0, 0.2, false), (600.0, 0.5, 8.0, false)] {
+            let mut doc = Document::new_place();
+            let ws = doc.workspace().unwrap();
+            let wall = doc.dom.insert(ws, part("Wall", Vec3::new(10.0 + thick * 0.5, 20.0, 0.0), true).with_property("Size", Vector3::new(thick, 40.0, 20.0)));
+            // (between two steps: 1.2 studs short of the wall, 1.3 past it)
+            let bullet = doc.dom.insert(ws, part("Bullet", Vec3::new(3.75, 20.0, 0.0), false).with_property("Size", Vector3::new(size, size, size)));
+            doc.mark_all();
+            let mut phys = Physics::new(&mut doc);
+            phys.set_velocity(bullet, Vec3::new(speed, 0.0, 0.0));
+            let mut touched = false;
+            for _ in 0..12 {
+                phys.sync(&mut doc);
+                let res = phys.step(&mut doc, 1.0 / 60.0);
+                touched |= res.touches.iter().any(|&(a, b, started)| started && ((a, b) == (bullet, wall) || (a, b) == (wall, bullet)));
             }
+            let x = xform_of(&doc, bullet).unwrap().pos.x;
+            assert_eq!((x > 10.0, touched), (passes, !passes), "{size} studs at {speed} studs/s, a wall {thick} thick: at x = {x}");
         }
-        let pos = xform_of(&doc, bullet).unwrap().pos;
-        assert!(pos.x < 10.0, "fast bullet tunneled past thin wall at x=10: pos={pos:?}");
-        assert!(saw_touch, "expected Touched event on CCD wall impact");
     }
 
     /// A part that has rested and is thrown at a floor 1 thick lands on it, as in
@@ -13644,7 +13639,7 @@ mod tests {
     }
 
     #[test]
-    fn ccd_grazing_slide_preserves_tangential_motion_at_high_speed() {
+    fn grazing_slide_preserves_tangential_motion_at_high_speed() {
         let mut doc = Document::new_place();
         let ws = doc.workspace().unwrap();
         doc.set_prop_live(ws, "Gravity".into(), Variant::Float32(0.0));
