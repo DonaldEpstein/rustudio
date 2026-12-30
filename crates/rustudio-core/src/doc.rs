@@ -3066,10 +3066,18 @@ impl Document {
     /// Notes a tree move that stayed entirely outside the DataModel (unparented
     /// to unparented, non-Camera): bumps document revisions without flooding
     /// `RenderSnapshot`, `Scene`, `Query`, or `Styles` with invisible marks.
-    pub fn mark_tree_detached(&mut self) {
+    pub fn mark_tree_detached(&mut self, r: Ref) {
         self.revision += 1;
         self.tree_revision += 1;
         self.structure_revision += 1;
+        let mark = Mark::Tree(r);
+        if let Some(marks) = self.journal.filtered[2].as_mut() {
+            if marks.len() >= mech::JOURNAL_READER_LAG {
+                self.journal.filtered[2] = None;
+            } else {
+                marks.push(mark);
+            }
+        }
     }
 
     /// Everything may have changed: readers rebuild.

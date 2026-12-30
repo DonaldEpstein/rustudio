@@ -7268,7 +7268,7 @@ fn set_parent_opts(
             && !new_walk.plugin
             && !matches!(class_str, "Camera" | "Plugin")
         {
-            w.dm().mark_tree_detached();
+            w.dm().mark_tree_detached(r);
         } else if new_parent.is_none() && !matches!(class_str, "Camera" | "Plugin") {
             w.dm().mark_tree_orphan(r, !flags.has_non_pure_gui);
         } else {
@@ -23225,6 +23225,35 @@ mod tests {
         "#);
         assert!(
             out.iter().any(|(level, line)| *level == Level::Info && line.starts_with("model part lists ok")),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn model_pivot_to_moves_parts_added_outside_workspace_after_bounding_box() {
+        let out = run(r#"
+            local function near(v, w) return (v - w).Magnitude < 1e-4 end
+            local m = Instance.new("Model")
+            local a = Instance.new("Part")
+            a.Anchored = true
+            a.Size = Vector3.new(2, 2, 2)
+            a.Position = Vector3.new(0, 0, 0)
+            a.Parent = m
+            m:GetBoundingBox()
+
+            local b = Instance.new("Part")
+            b.Anchored = true
+            b.Size = Vector3.new(2, 2, 2)
+            b.Position = Vector3.new(0, 0, 8)
+            b.Parent = m
+
+            m:PivotTo(CFrame.new(0, 10, 0))
+            assert(near(a.Position, Vector3.new(0, 10, -4)), "a " .. tostring(a.Position))
+            assert(near(b.Position, Vector3.new(0, 10, 4)), "b " .. tostring(b.Position))
+            print("detached model part list ok")
+        "#);
+        assert!(
+            out.iter().any(|(level, line)| *level == Level::Info && line.starts_with("detached model part list ok")),
             "{out:?}"
         );
     }
