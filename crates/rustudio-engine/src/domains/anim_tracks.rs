@@ -1081,6 +1081,9 @@ fn load(lua: &Lua, id: &str) -> mlua::Result<(Option<Rc<Seq>>, bool)> {
         match t.first_asked.get(id) {
             None => {
                 t.first_asked.insert(id.to_string(), steps);
+                if let Some(n) = asset {
+                    rustudio_core::assets::fetch_ahead(n);
+                }
                 return Ok((None, true));
             }
             Some(&at) if at == steps => return Ok((None, true)),

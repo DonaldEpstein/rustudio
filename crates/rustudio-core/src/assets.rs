@@ -3398,6 +3398,19 @@ pub fn public_prefetch(id: u64) -> Fetch {
     if !matches!(&result,Fetch::Pending){track_fetch(&key,&result);}
     result
 }
+
+/// `--fixed-dt` fetches an asset in the frame that needs it. For one known to
+/// be needed a frame later, this starts the download now: the Animate script's
+/// 25 clips then come together, not each after the one before (4 s to 18 s of
+/// a first Play).
+pub fn fetch_ahead(id: u64) {
+    if crate::sim_clock::on() && !offline() && !cache_path(AssetRef { id, version: None }).exists() {
+        schedule(Priority::Needed, move || {
+            let _ = fetch_cached(id, true);
+        });
+    }
+}
+
 fn public_prefetch_inner(id: u64) -> Fetch {
     sync_place_context();
     if offline() {
