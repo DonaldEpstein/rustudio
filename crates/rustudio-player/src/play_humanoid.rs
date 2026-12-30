@@ -525,12 +525,8 @@ impl HumDyn {
             accel_scale: 1.0,
             ceiling,
         };
-        let state_after = self.hum.state;
         let ctl = HumCtl { hum: self.hum.clone(), step, floor_part: self.floor_part, hrp: root, last: Default::default(), level };
         physics.set_humanoid_ctl(model, Some(ctl));
-        // Freefall's contact friction rule: Head and RootPart.
-        let air_parts: Vec<Ref> = [doc.find_named(model, "Head"), Some(root)].into_iter().flatten().collect();
-        physics.humanoid_air_friction(model, &air_parts, state_after == State::Freefall);
         change
     }
 }
@@ -1678,8 +1674,6 @@ impl Game {
                 // Classic Humanoid forces are off; `physics::Physics::controllers`
                 // steps any `ControllerManager` on this character at 240 Hz.
                 s.physics.set_humanoid_ctl(model, None);
-                let air_parts: Vec<Ref> = [self.doc.find_named(model, "Head"), Some(root)].into_iter().flatten().collect();
-                s.physics.humanoid_air_friction(model, &air_parts, false);
             }
             self.sync_client_controller_manager(model);
             self.hum_state_limbs(model, root, state_after, false, out.limbs_off);

@@ -1012,11 +1012,6 @@ impl ClientCharSim {
             ch
         } else {
             p.set_humanoid_ctl(model, None);
-            let air_parts: Vec<Ref> = [cd.find_named(model, "Head"), Some(root)]
-                .into_iter()
-                .flatten()
-                .collect();
-            p.humanoid_air_friction(model, &air_parts, false);
             let forced = forced_req.and_then(|n| State::from_name(&n));
             if health <= 0.0 && self.state != State::Dead {
                 Some((self.state, State::Dead))

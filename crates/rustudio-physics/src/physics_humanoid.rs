@@ -26,8 +26,6 @@ use crate::physics::part_mass;
 pub struct HumPart {
     pub part: Ref,
     pub collider: rp::ColliderHandle,
-    /// The part's own friction (restored after Freefall).
-    friction: f32,
     /// The shape's own offset inside the part (cylinders, off-centre unions).
     offset: rp::Pose,
     /// The part's mass, centre and inertia in the collider's frame. The
@@ -856,7 +854,7 @@ impl Physics {
             self.hums.of_part.insert(*r, model);
             let size = sig.size.max(Vec3::splat(0.05));
             let volume = if props.density > 1e-6 { pm.mass / props.density } else { 0.0 };
-            list.push(HumPart { part: *r, collider: c, offset, friction: props.friction, mp, size, volume });
+            list.push(HumPart { part: *r, collider: c, offset, mp, size, volume });
         }
         if let Some(ov) = client {
             for &(cr, local_xf) in ov.extra_parts {
@@ -888,7 +886,7 @@ impl Physics {
                 self.hums.of_part.insert(cr, model);
                 let size = sig.size.max(Vec3::splat(0.05));
                 let volume = if props.density > 1e-6 { pm.mass / props.density } else { 0.0 };
-                list.push(HumPart { part: cr, collider: c, offset, friction: props.friction, mp, size, volume });
+                list.push(HumPart { part: cr, collider: c, offset, mp, size, volume });
             }
         }
         let total = list
@@ -1349,24 +1347,6 @@ impl Physics {
                 let have = c.position_wrt_parent().copied().unwrap_or(rp::Pose::IDENTITY);
                 if (local.translation - have.translation).length() > 1e-6 || local.rotation.angle_between(have.rotation) > 1e-6 {
                     c.set_position_wrt_parent(local);
-                }
-            }
-        }
-    }
-
-    /// Freefall (enter Studio) zeroes the friction (primitive,
-    /// setter Studio) of the Head and the RootPart and restores it
-    /// on leaving: `zero` = in Freefall.
-    pub fn humanoid_air_friction(&mut self, model: Ref, parts: &[Ref], zero: bool) {
-        let Some(h) = self.hums.by_model.get(&model) else { return };
-        for p in &h.parts {
-            if !parts.contains(&p.part) {
-                continue;
-            }
-            if let Some(c) = self.world.colliders.get_mut(p.collider) {
-                let f = if zero { 0.0 } else { p.friction };
-                if c.friction() != f {
-                    c.set_friction(f);
                 }
             }
         }
