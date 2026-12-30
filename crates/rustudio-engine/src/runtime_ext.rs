@@ -7935,11 +7935,15 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
             csize = [(x2 - x1).abs(), (y2 - y1).abs()];
             basis = csize.map(|v| v / scale);
         }
-        let placed = if d.dom.get_by_ref(x).is_some_and(|i| i.parent() == cur_ref) {
-            parent_layout.resolve(d, cur_ref, csize, scale);
-            parent_layout.slots.get(&x).map(|&rect| (rect, parent_layout.grid))
+        // (a Folder's own layout places what is in it, in the content box of
+        // the GUI object the Folder is in: the walk's `place_folders`)
+        let parent = d.dom.get_by_ref(x).map_or_else(Ref::none, |i| i.parent());
+        let (placed, drawn_only) = if parent == cur_ref || d.class_of(parent).as_deref() == Some("Folder") {
+            let laid_by = ReadLayout::entry(&mut w.read_layout, d, parent);
+            laid_by.resolve(d, parent, cur_ref, csize, scale);
+            (laid_by.slots.get(&x).map(|&rect| (rect, laid_by.grid)), laid_by.drawn_only)
         } else {
-            None
+            (None, false)
         };
         let child_layout = ReadLayout::entry(&mut w.read_layout, d, x);
         if class == "ScrollingFrame" {
@@ -7950,7 +7954,7 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
         }
         let own = child_layout.own_scale;
         // Page and table placement still comes from their drawn boxes.
-        if placed.is_none() && w.read_layout[&cur_ref].drawn_only {
+        if placed.is_none() && drawn_only {
             if let Some(rec) = rec.as_deref_mut() {
                 rec.deps.push((x, drawn(x), w.layout_dirty.contains(&x)));
             }
@@ -8787,11 +8791,13 @@ impl ReadLayout {
         self.extents.clear();
     }
 
-    fn resolve(&mut self, d: &Document, parent: Ref, size: [f32; 2], scale: f32) {
+    /// `holder`: the GUI object whose content box `parent`'s children lay out
+    /// in, `size` big (`parent` itself, or the one above it when it is a Folder).
+    fn resolve(&mut self, d: &Document, parent: Ref, holder: Ref, size: [f32; 2], scale: f32) {
         if self.basis == Some((size, scale)) || !(self.grid || self.list && !self.drawn_only) {
             return;
         }
-        (self.slots, self.extents) = crate::gui::layout_slots(d, parent, size, scale);
+        (self.slots, self.extents) = crate::gui::layout_slots(d, parent, holder, size, scale);
         self.basis = Some((size, scale));
     }
 }
@@ -9472,16 +9478,21 @@ pub(crate) fn layout_box_now(w: &mut World, r: Ref) -> Option<crate::gui::GuiBox
             return Some(*b);
         }
     }
-    let mut size = abs_now(w, parent).size;
-    let scale = layout_scale(w, parent);
-    if w.d().class_of(parent).as_deref() == Some("ScrollingFrame") {
-        size = scroll_geometry_now(w, parent, size, scale).content;
+    // (a layout in a Folder lays out in the GUI object the Folder is in)
+    let mut holder = parent;
+    while let Some(i) = w.d().dom.get_by_ref(holder).filter(|i| i.class == "Folder" && i.parent().is_some()) {
+        holder = i.parent();
+    }
+    let mut size = abs_now(w, holder).size;
+    let scale = layout_scale(w, holder);
+    if w.d().class_of(holder).as_deref() == Some("ScrollingFrame") {
+        size = scroll_geometry_now(w, holder, size, scale).content;
     }
     let d = w.doc.as_ref().expect("checked by World::d");
     let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0], size[1]));
-    let padded = crate::gui::read_padding(d, parent, rect, scale);
+    let padded = crate::gui::read_padding(d, holder, rect, scale);
     let slots = ReadLayout::entry(&mut w.read_layout, d, parent);
-    slots.resolve(d, parent, [padded.width(), padded.height()], scale);
+    slots.resolve(d, parent, holder, [padded.width(), padded.height()], scale);
     Some(slots.extents.iter().find(|(lay, _)| *lay == r).map_or_else(Default::default, |(_, b)| *b))
 }
 
@@ -15115,6 +15126,52 @@ mod tests {
         "#);
         assert_eq!(got[0], "Typesetting is not enabled in this DataModel false");
         assert_eq!(got[1], "true true");
+    }
+
+    /// A script reads what a UILayout in a Folder lays out before the frame
+    /// draws it: the Folder's children in the box of the frame above.
+    #[test]
+    fn a_folders_layout_is_in_the_next_read() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(place_with_player(), RunMode::Play);
+        w.side = crate::runtime::Side::Client;
+        w.input.view_size = [1000.0, 600.0];
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua
+            .load(
+                r#"
+                local screen = Instance.new("ScreenGui", game:GetService("Players"):FindFirstChildOfClass("Player").PlayerGui)
+                local frame = Instance.new("Frame", screen)
+                frame.Size = UDim2.fromOffset(200, 100)
+                local own = Instance.new("Frame", frame)
+                own.Position = UDim2.fromOffset(7, 5)
+                local pad = Instance.new("UIPadding", frame)
+                pad.PaddingTop = UDim.new(0, 8)
+                local folder = Instance.new("Folder", frame)
+                local layout = Instance.new("UIListLayout", folder)
+                layout.SortOrder = Enum.SortOrder.LayoutOrder
+                local items = {}
+                for i = 1, 3 do
+                    items[i] = Instance.new("Frame", folder)
+                    items[i].Size = UDim2.new(0.5, 0, 0, 20)
+                    items[i].LayoutOrder = i
+                end
+                local function y(o) return o.AbsolutePosition.Y - frame.AbsolutePosition.Y end
+                assert(y(items[1]) == 8 and y(items[2]) == 28 and y(items[3]) == 48, y(items[3]))
+                assert(items[2].AbsoluteSize == Vector2.new(100, 20), tostring(items[2].AbsoluteSize))
+                assert(y(own) == 13, y(own))
+                assert(layout.AbsoluteContentSize == Vector2.new(100, 60), tostring(layout.AbsoluteContentSize))
+                items[1].Size = UDim2.new(0.5, 0, 0, 30)
+                assert(y(items[3]) == 58, y(items[3]))
+                layout.Padding = UDim.new(0, 2)
+                assert(y(items[3]) == 62, y(items[3]))
+                items[2].Parent = nil
+                assert(y(items[3]) == 40, y(items[3]))
+                "#,
+            )
+            .exec()
+            .unwrap();
     }
 
     /// Box reads and TextBounds of undrawn objects are kept across frames

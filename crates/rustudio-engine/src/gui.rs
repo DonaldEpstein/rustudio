@@ -8031,10 +8031,12 @@ impl walk::AutoText for FaceText {
     }
 }
 
-/// Slots in a single list or grid, in coordinates relative to the parent content origin.
+/// Slots in a single list or grid, in coordinates relative to the content
+/// origin of `holder`: `parent`, or the GUI object the Folder `parent` is in.
 pub(crate) fn layout_slots(
     d: &Document,
     parent: Ref,
+    holder: Ref,
     size: [f32; 2],
     scale: f32,
 ) -> (rustc_hash::FxHashMap<Ref, Rect>, Vec<(Ref, GuiBox)>) {
@@ -8057,7 +8059,7 @@ pub(crate) fn layout_slots(
     // (the content's local size, as the walk carries it, where the document
     // gives it; else at scale 1 the content's size: lists and grids are laid
     // out in float32 in it as the walk lays them out, `place_children`)
-    let basis = walk::read_content_basis(d, parent).or_else(|| (scale == 1.0).then_some(rect.size()));
+    let basis = walk::read_content_basis(d, holder).or_else(|| (scale == 1.0).then_some(rect.size()));
     let slots = walk.place_children(parent, rect, scale, true, basis);
     (slots, walk.boxes)
 }

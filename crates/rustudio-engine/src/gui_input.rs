@@ -9201,6 +9201,72 @@ mod device_screen_tests {
         assert_eq!(got, Some(bar), "Sibling: the ZIndex 500 title bar button is on top");
     }
 
+    /// A UILayout in a Folder lays out that Folder's own children, in the
+    /// box of the frame the Folder is in, and leaves the frame's children
+    /// alone (Roblox's Folder reference, "Usage in UI Hierarchies"; Studio
+    /// 0.751 for a UIListLayout); a UIPadding there moves nothing. A change
+    /// in the Folder is in the next frame.
+    #[test]
+    fn a_layout_in_a_folder_lays_out_the_folders_children() {
+        let px = |x: i32, y: i32| UDim2::new(UDim::new(0.0, x), UDim::new(0.0, y));
+        // (where the frame's own child and the Folder's two sit in the frame)
+        let laid = |class: &str, props: &[(&str, Variant)], then: Option<(&str, Variant)>| {
+            let mut d = Document::new_place();
+            let root = d.dom.root_ref();
+            let starter = d.find_child(root, "StarterGui").unwrap_or_else(|| d.insert(root, InstanceBuilder::new("StarterGui").with_name("StarterGui")));
+            let screen = d.insert(starter, InstanceBuilder::new("ScreenGui"));
+            let frame = d.insert(screen, InstanceBuilder::new("Frame").with_property("Position", px(100, 50)).with_property("Size", px(200, 100)));
+            let item = |x: i32, order: i32| InstanceBuilder::new("Frame").with_property("Position", px(x, 5)).with_property("Size", px(30, 20)).with_property("LayoutOrder", order);
+            let own = d.insert(frame, item(7, 0));
+            let folder = d.insert(frame, InstanceBuilder::new("Folder"));
+            let second = d.insert(folder, item(0, 2));
+            let first = d.insert(folder, item(0, 1));
+            let mut lay = InstanceBuilder::new(class).with_property("SortOrder", Enum::from_u32(2));
+            for (name, value) in props {
+                lay = lay.with_property(*name, value.clone());
+            }
+            let lay = d.insert(folder, lay);
+            let ctx = egui::Context::default();
+            let (mut gui, mut store, cam) = (Gui::default(), AssetStore::default(), Camera::default());
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+            let mut shown = |d: &mut Document| {
+                gui.sync_roots(d);
+                let mut out = ctx.run_ui(Default::default(), |ui| {
+                    let painter = ui.painter().with_clip_rect(rect);
+                    let input = DrawIn { render_state: None, doc: d, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Roots::View };
+                    gui.draw(ui.ctx(), &painter, input);
+                });
+                out.textures_delta.clear();
+                let at = |r: Ref| gui.layout.get(&r).expect("laid out").pos;
+                let origin = at(frame);
+                [own, first, second].map(|r| [at(r)[0] - origin[0], at(r)[1] - origin[1]])
+            };
+            let mut places = shown(&mut d);
+            if let Some((name, value)) = then {
+                d.set_prop_live(lay, name.into(), value);
+                places = shown(&mut d);
+            }
+            places
+        };
+        let own = [7.0, 5.0];
+        let gap = |px: i32| Variant::UDim(UDim::new(0.0, px));
+        assert_eq!(laid("UIListLayout", &[("Padding", gap(4))], None), [own, [0.0, 0.0], [0.0, 24.0]]);
+        assert_eq!(
+            laid("UIListLayout", &[("Padding", gap(4)), ("HorizontalAlignment", Enum::from_u32(2).into())], Some(("Padding", gap(10)))),
+            [own, [170.0, 0.0], [170.0, 30.0]],
+            "aligned in the frame, and laid out again when the layout changes"
+        );
+        let cells = [("CellSize", px(50, 40).into()), ("CellPadding", px(5, 5).into()), ("FillDirection", Enum::from_u32(0).into())];
+        assert_eq!(laid("UIGridLayout", &cells, None), [own, [0.0, 0.0], [55.0, 0.0]]);
+        // (a page is as wide as the frame)
+        assert_eq!(laid("UIPageLayout", &[], None), [own, [0.0, 0.0], [200.0, 0.0]]);
+        let table = [("MajorAxis", Enum::from_u32(0).into()), ("Padding", px(0, 6).into())];
+        let [table_own, _, row] = laid("UITableLayout", &table, None);
+        assert_eq!((table_own, row[0]), (own, 0.0));
+        assert_ne!(row[1], 5.0, "a table's rows leave their own Position");
+        assert_eq!(laid("UIPadding", &[("PaddingLeft", gap(30))], None), [own, [0.0, 5.0], [0.0, 5.0]]);
+    }
+
     #[test]
     fn humanoid_overhead_nameplate_draws_and_skips_local_player() {
         let mut d = Document::new_place();
