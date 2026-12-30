@@ -11052,6 +11052,123 @@ mod tests {
         assert_eq!(pos_of(&doc, block).y, 200.0, "the environment is held");
     }
 
+    fn turned(class: &str, pos: Vec3, rot: Quat, size: Vec3) -> InstanceBuilder {
+        InstanceBuilder::new(class)
+            .with_property("Anchored", true)
+            .with_property("Size", Vector3::new(size.x, size.y, size.z))
+            .with_property("CFrame", Xform { pos, rot: Mat3::from_quat(rot) }.to_cframe())
+    }
+
+    /// The floor under a character that runs off the top of a ramp is the
+    /// ramp until no floor ray is over it, wherever the last frame puts the
+    /// root: a ray just past the edge finds nothing. One that hit there, with
+    /// a flat normal, turned the last floor's normal halfway up, and the
+    /// character left at half the ramp's angle or so.
+    #[test]
+    fn a_ramps_floor_keeps_its_slope_up_to_the_edge() {
+        let sh = hum_shape_r15();
+        let own: HashSet<Ref> = HashSet::default();
+        let reach = sh.root_size.z.max(mech::FLOOR_RAY_MIN_SIZE) * mech::FLOOR_RAY_SPREAD;
+        for deg in [15.0f32, 20.0, 25.0, 37.0, 45.0, 60.0] {
+            for (high, yaw) in [(6.0f32, 0.0f32), (20.0, 0.0), (8.0, 0.6)] {
+                let size = Vec3::new(16.0, high, high / deg.to_radians().tan());
+                let rot = Quat::from_rotation_y(yaw);
+                // Well above the ground, its top edge over the origin.
+                let edge = Vec3::Y * 100.0;
+                let at = edge + rot * Vec3::new(0.0, -high * 0.5, -size.z * 0.5);
+                let (_doc, p) = hum_world(vec![turned("WedgePart", at, rot, size)]);
+                let slope = rot * Vec3::new(0.0, deg.to_radians().cos(), -deg.to_radians().sin());
+                for k in -200..=300 {
+                    let z = k as f32 * 0.005;
+                    let root = edge + rot * Vec3::new(0.3, sh.hip + sh.root_size.y * 0.5, z);
+                    let floor = p.find_floor(root, rot, &sh, true, &own);
+                    let case = format!("{deg} degrees, {high} high, {z:+.3} from the edge");
+                    match floor {
+                        Some(f) => {
+                            assert!(f.normal.dot(slope) > 0.99999, "{case}: {:?}, not {slope:?}", f.normal);
+                            assert!(z < reach + 1e-3, "{case}: a floor past the edge");
+                        }
+                        None => assert!(z > reach - 1e-3, "{case}: no floor"),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rays on convex colliders against the exact shapes: near every edge of
+    /// a wedge and a corner wedge, from all around.
+    #[test]
+    fn rays_near_a_hulls_edges_hit_what_is_there() {
+        let size = Vec3::new(6.0, 4.0, 10.0);
+        for (class, kind) in [("WedgePart", crate::query_shapes::WEDGE), ("CornerWedgePart", crate::query_shapes::CORNER_WEDGE)] {
+            let rot = Quat::from_euler(glam::EulerRot::YXZ, 0.7, 0.3, -0.2);
+            let at = Vec3::new(3.0, 60.0, -7.0);
+            let (_doc, p) = hum_world(vec![turned(class, at, rot, size)]);
+            let qp = p.world.query_pipeline_with_filter(rp::QueryFilter::default());
+            let xf = Xform { pos: at, rot: Mat3::from_quat(rot) };
+            let (mut hits, mut misses) = (0, 0);
+            for i in 0..20_000u32 {
+                // Points and directions spread evenly over the box around it.
+                let r = |j: u32| (i as f32 * [0.754_877_7, 0.569_840_3, 0.618_034, 0.414_213_56, 0.302_775_64][j as usize]).fract() * 2.0 - 1.0;
+                let target = Vec3::new(r(0), r(1), r(2)) * size * 0.51;
+                let turn = r(3) * std::f32::consts::PI;
+                let flat = (1.0 - r(4) * r(4)).sqrt();
+                let dir = rot * Vec3::new(flat * turn.cos(), r(4), flat * turn.sin());
+                let from = at + rot * target - dir * 15.0;
+                let exact = |o: Vec3| crate::query_shapes::ray_part(&xf, size, kind, o, dir);
+                let want = exact(from);
+                // Leave out rays within a rounding of an edge.
+                let (u, v) = dir.any_orthonormal_pair();
+                let steady = [u, -u, v, -v].iter().all(|o| match (exact(from + *o * 2e-4), want) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => a.1 == b.1,
+                    _ => false,
+                });
+                if !steady {
+                    continue;
+                }
+                let got = qp.cast_ray_and_get_normal(&rp::Ray::new(rv(from), rv(dir)), 30.0, true).map(|(_, h)| (h.time_of_impact, gv(h.normal)));
+                match (got, want) {
+                    (None, None) => misses += 1,
+                    (Some(g), Some(w)) => {
+                        hits += 1;
+                        assert!((g.0 - w.0).abs() < 1e-2 && g.1.dot(w.1) > 0.9999, "{class} ray {i}: {g:?}, not {w:?}");
+                    }
+                    _ => panic!("{class} ray {i}: {got:?}, not {want:?}"),
+                }
+            }
+            assert!(hits > 5_000 && misses > 1_000, "{class}: {hits} hits, {misses} misses");
+        }
+    }
+
+    /// A ray that starts inside a convex collider: stopped at once when it is
+    /// solid, else at the face it leaves by. And one that points away, or
+    /// ends before it.
+    #[test]
+    fn rays_from_inside_a_hull() {
+        let shape = rp::SharedShape::convex_hull(&[
+            rp::Vector::new(1.0, 1.0, 1.0),
+            rp::Vector::new(1.0, -1.0, 1.0),
+            rp::Vector::new(1.0, -1.0, -1.0),
+            rp::Vector::new(-1.0, 1.0, 1.0),
+            rp::Vector::new(-1.0, -1.0, 1.0),
+            rp::Vector::new(-1.0, -1.0, -1.0),
+        ]).unwrap();
+        let cast = |o: [f32; 3], d: [f32; 3], max: f32, solid: bool| {
+            shape.cast_local_ray_and_get_normal(&rp::Ray::new(rp::Vector::from(o), rp::Vector::from(d)), max, solid)
+                .map(|h| (h.time_of_impact, gv(h.normal)))
+        };
+        let inside = [0.2, -0.5, 0.3];
+        assert_eq!(cast(inside, [0.0, -2.0, 0.0], 9.0, true), Some((0.0, Vec3::Y)));
+        assert_eq!(cast(inside, [0.0, -2.0, 0.0], 9.0, false), Some((0.25, Vec3::Y)));
+        assert_eq!(cast(inside, [0.0, -2.0, 0.0], 0.2, false), None);
+        assert_eq!(cast([0.2, 3.0, 0.3], [0.0, 1.0, 0.0], 9.0, true), None);
+        let (t, n) = cast([0.2, 3.0, 0.5], [0.0, -2.0, 0.0], 9.0, true).unwrap();
+        assert!((t - 1.25).abs() < 1e-6 && (n - Vec3::new(0.0, 1.0, -1.0).normalize()).length() < 1e-6, "{t} {n:?}");
+        assert_eq!(cast([0.2, 3.0, 0.5], [0.0, -2.0, 0.0], 1.2, true), None);
+        assert_eq!(cast(inside, [0.0; 3], 9.0, true), None);
+    }
+
     /// A Plane LinearVelocity's walk (Place A's pmove) goes up a ramp at exactly
     /// its horizontal velocity, sideways part included: turned into the
     /// ramp's plane it came back slower with the sideways part grown, which

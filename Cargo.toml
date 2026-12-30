@@ -173,9 +173,11 @@ rustls = { path = "vendor/rustls" }
 # through the environment the chunk is loaded with, as Roblox's do.
 luau0-src = { path = "vendor/luau0-src" }
 mlua-sys = { path = "vendor/mlua-sys" }
-# parry3d 0.31.1 with one change (shape/convex_polyhedron.rs,
-# local_support_feature_toward): a hull face of more than 4 corners gives the
+# parry3d 0.31.1 with changes marked rustudio. shape/convex_polyhedron.rs,
+# local_support_feature_toward: a hull face of more than 4 corners gives the
 # 4 around the contact, not its first 4 (stones rocking on union ground).
+# query/ray/ray_support_map.rs: a ray on a hull is tested against the hull's
+# triangles, not by GJK, which hit past its edges with a normal of its own.
 parry3d = { path = "vendor/parry3d" }
 # mlua 0.12.2 + Lua::with_current_state (src/state.rs, marked rustudio):
 # the direct Instance bridge (runtime_routes.rs) calls Rust from raw C

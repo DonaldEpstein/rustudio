@@ -589,3 +589,6 @@ What still differs, as observed in Studio 0.751:
 - **CanCollide of a character's parts.** Jumping turns the torso's off for one step
   in Studio, not here. Another player's client doesn't get the CanCollide that a
   state gives the arms and legs of a character it doesn't own.
+- **Jumps off an edge at high frame rates.** At about 240 fps, launches off the edge
+  of a block or a corner wedge land up to about 0.6 studs shorter than in Studio. At
+  60 fps they match.
