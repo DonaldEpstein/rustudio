@@ -542,6 +542,9 @@ side {
     pub session: rustudio_core::play_session::Session,
     /// True when a separate client exists (Play); remotes are delivered.
     pub has_peer: bool,
+    /// The server had this client's first message that rustudio never sends
+    /// (engine_msg.rs): the others are dropped without a word.
+    pub refused_message: bool,
     /// Only Play clients wait for initial replication. Scripts outside
     /// ReplicatedFirst cannot start until DataModel.Loaded.
     pub loading_scripts: Option<Vec<Ref>>,
@@ -2665,6 +2668,7 @@ impl World {
             mode,
             side: Side::Server,
             has_peer: false,
+            refused_message: false,
             loading_scripts: None,
             core_starting: false,
             rep: Vec::new(),

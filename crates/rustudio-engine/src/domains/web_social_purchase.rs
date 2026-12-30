@@ -3,6 +3,7 @@
 //! Bytecode: PurchasePrompt.{Thunks.completeRequest,Thunks.completePurchase,
 //! Utils.isMockingPurchases,Network.getBalanceInfo} in DataModelPatch.rbxm.
 use super::*;
+use crate::engine_msg::{from_client, Reader};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 #[derive(Clone)]
@@ -49,15 +50,8 @@ pub(super) fn connection(lua: &Lua, disconnect: mlua::Function) -> mlua::Result<
     lua.app_data_mut::<Disconnects>().expect("disconnect queue installed").0.push((live.clone(), disconnect));
     lua.create_userdata(HandlerConnection(live))
 }
-const MARKER: &[u8] = b"\x01rustudio.web_social";
-pub fn is_engine_msg(args: &[Xfer]) -> bool {
-    matches!(args.first(), Some(Xfer::Str(s)) if s.as_ref() == MARKER)
-}
-/// The server's word that this client's player can't teleport.
-pub fn is_teleport_refusal(args: &[Xfer]) -> bool {
-    let says = |i: usize, what: &[u8]| matches!(args.get(i), Some(Xfer::Str(s)) if s.as_ref() == what);
-    is_engine_msg(args) && says(1, b"__teleport") && says(2, b"refused")
-}
+/// Hands a message of the other side to its module: on the server one that
+/// `engine_msg::from_client` let through, with the player that sent it.
 pub fn engine_message(
     rt: &Runtime,
     inst: Ref,
@@ -232,18 +226,24 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     ctx.set(
         "send",
         lua.create_function(|lua, args: MultiValue| {
-            let _inst = args
-                .front()
-                .and_then(opt_inst)
-                .ok_or_else(|| rt_err("Instance expected"))?;
-            let mut xs = vec![Xfer::Str(MARKER.into())];
+            let mut xs = Reader::WebSocial.message();
             for v in args.iter().skip(1) {
                 xs.push(export(v)?);
             }
-            let inst = world(lua)?.d().dom.root_ref();
-            world(lua)?.outbox.push(RemoteMsg {
+            let mut w = world(lua)?;
+            // The server's messages are for the one player they name.
+            let target = if w.side == Side::Server {
+                Some(args.iter().skip(1).find_map(opt_inst).ok_or_else(|| rt_err("Player expected"))?)
+            } else {
+                if from_client("DataModel", &xs).is_none() {
+                    return Err(rt_err("the server doesn't take this message"));
+                }
+                None
+            };
+            let inst = w.d().dom.root_ref();
+            w.outbox.push(RemoteMsg {
                 inst,
-                target: None,
+                target,
                 kind: RemoteKind::Event,
                 args: xs,
             });

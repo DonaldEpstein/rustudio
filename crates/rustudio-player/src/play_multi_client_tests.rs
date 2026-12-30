@@ -3022,3 +3022,32 @@ fn undo_and_redo_in_a_clients_view_stay_there() {
         }
     }
 }
+
+/// A prompt the server opens is its player's alone: the other clients neither
+/// show it nor learn the token that answers it.
+#[test]
+fn a_server_prompt_reaches_only_its_player() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(2);
+    tick(&mut game, 12);
+    let on_client = |game: &mut Game, idx: usize, code: &str| {
+        game.server_front();
+        game.swap_client(idx);
+        let said = game.with_side(Side::Client, |rt, _, _| {
+            let prompts: mlua::Table = rt.lua.named_registry_value("web_social.purchase").unwrap();
+            rt.lua.load(code).call::<Option<String>>(prompts).unwrap()
+        });
+        game.shown_front();
+        said.unwrap()
+    };
+    let stand_in = "local prompts = ... function prompts.receive(_, _, verb, _, player) asked = `{verb} {player.Name}` end";
+    for idx in 0..2 {
+        on_client(&mut game, idx, stand_in);
+    }
+    let ask = r#"game:GetService("MarketplaceService"):PromptProductPurchase(game.Players.Player2, 42)"#;
+    assert_eq!(game.run_luau(Side::Server, ask), None);
+    tick(&mut game, 3);
+    assert_eq!(on_client(&mut game, 0, "return asked"), None);
+    assert_eq!(on_client(&mut game, 1, "return asked").as_deref(), Some("prompt Player2"));
+}

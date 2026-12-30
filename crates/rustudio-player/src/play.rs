@@ -6030,7 +6030,8 @@ impl Game {
                 }
             }
             if !to_server.is_empty() {
-                self.with_side(Side::Server, |rt, _, map| {
+                let refused = self.with_side(Side::Server, |rt, _, map| {
+                    let mut refused = false;
                     let mut adopted = Vec::new();
                     let m: &RepMap = map;
                     let c2s = |c: Ref| m.remote_server_ref(c);
@@ -6062,13 +6063,22 @@ impl Game {
                         let Some(remote) = m.c2s.get(&msg.inst).copied() else {
                             continue;
                         };
+                        // Not a RemoteEvent's: from the client's engine, or forged.
+                        let engine = Some(&msg.kind)
+                            .filter(|k| matches!(k, RemoteKind::Event))
+                            .and_then(|_| rt.world_mut()?.d().class_of(remote))
+                            .filter(|c| *c != "RemoteEvent");
+                        if let Some(class) = engine {
+                            use rustudio_engine::engine_msg::{from_client, Reader};
+                            use rustudio_engine::runtime::domains::{gui_input, web_social};
+                            match from_client(&class, &msg.args) {
+                                Some(Reader::GuiInput) => gui_input::engine_message(rt, remote, player, &msg.args, &c2s),
+                                Some(Reader::WebSocial) => web_social::engine_message(rt, remote, player, &msg.args, &c2s),
+                                None => refused = true,
+                            }
+                            continue;
+                        }
                         match msg.kind {
-                            RemoteKind::Event if rustudio_engine::runtime::domains::web_social::is_engine_msg(&msg.args) => {
-                                rustudio_engine::runtime::domains::web_social::engine_message(rt, remote, player, &msg.args, &c2s)
-                            }
-                            RemoteKind::Event if rustudio_engine::runtime::domains::gui_input::is_engine_msg(&msg.args) => {
-                                rustudio_engine::runtime::domains::gui_input::engine_message(rt, remote, player, &msg.args, &c2s)
-                            }
                             RemoteKind::Event | RemoteKind::UnreliableEvent => rt.deliver_event(
                                 remote,
                                 "OnServerEvent",
@@ -6099,7 +6109,14 @@ impl Game {
                     for (made, grip) in adopted {
                         map.adopt(made, grip);
                     }
+                    refused
                 });
+                if refused == Some(true)
+                    && self.client_world().is_some_and(|w| !std::mem::replace(&mut w.refused_message, true))
+                {
+                    let name = self.player_name();
+                    self.warn(format!("Ignored a message from {name} that rustudio's client never sends"));
+                }
             }
         }
         self.swap_client(prev_active);
@@ -6158,10 +6175,11 @@ impl Game {
                     for mut msg in to_client {
                         replicate::wire_xfer(&mut msg.args);
                         match msg.kind {
-                            RemoteKind::Event if rustudio_engine::runtime::domains::web_social::is_engine_msg(&msg.args) => {
-                                if let Some(remote) = m.s2c.get(&msg.inst).copied() {
-                                    rustudio_engine::runtime::domains::web_social::engine_message(rt, remote, Ref::none(), &msg.args, &s2c);
-                                }
+                            RemoteKind::Event
+                                if m.s2c.get(&msg.inst).is_some_and(|&r| rustudio_engine::engine_msg::is_from_server(rt, r, &msg.args)) =>
+                            {
+                                let to = m.s2c[&msg.inst];
+                                rustudio_engine::runtime::domains::web_social::engine_message(rt, to, Ref::none(), &msg.args, &s2c);
                             }
                             RemoteKind::Event | RemoteKind::UnreliableEvent => {
                                 let target = if matches!(msg.kind, RemoteKind::Event) {
