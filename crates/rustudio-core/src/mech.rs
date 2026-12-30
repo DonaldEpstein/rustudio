@@ -1888,6 +1888,10 @@ pub const VOICE_GATE_HOLD_FRAMES: u32 = 20;
 /// distances in studs (Roblox's API reference).
 pub const VOICE_LEGACY_BOUNDS: (f32, f32) = (7.0, 80.0);
 
+/// How long InsertService:LoadAsset waits to hear which version of an asset is
+/// the newest before it takes the cached one (rustudio's own).
+pub const ASSET_VERSION_CHECK_S: f32 = 5.0;
+
 /// How often the microphone's thread collects what it recorded.
 pub const MICROPHONE_POLL_S: f64 = 0.005;
 /// The microphone closes when the game that uses it hasn't run for this long

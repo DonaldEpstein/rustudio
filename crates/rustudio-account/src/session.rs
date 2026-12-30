@@ -1098,7 +1098,19 @@ impl Session {
         url: &str,
         with_cookie: bool,
     ) -> Result<ureq::http::Response<ureq::Body>> {
+        self.get_bytes_response_within(url, with_cookie, None)
+    }
+
+    pub(crate) fn get_bytes_response_within(
+        &self,
+        url: &str,
+        with_cookie: bool,
+        timeout: Option<Duration>,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
         let mut req = self.agent.get(url).header("Accept-Encoding", "gzip");
+        if timeout.is_some() {
+            req = req.config().timeout_global(timeout).build();
+        }
         if with_cookie {
             req = req.header("Cookie", &self.held().header());
             let place = PLACE_CONTEXT.load(std::sync::atomic::Ordering::Relaxed);

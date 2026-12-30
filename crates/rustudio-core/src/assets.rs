@@ -2223,6 +2223,71 @@ pub fn remote_cached(id: u64) -> Result<Arc<Vec<u8>>, String> {
     result
 }
 
+/// [`remote_cached`] in its newest version, for scripts that load an asset by
+/// its id (InsertService:LoadAsset). Roblox is asked which version that is, and
+/// the file is downloaded only if the disk cache holds another one. Without an
+/// answer (no network, signed out) the cached copy has to do.
+pub fn newest_cached(id: u64) -> Result<Arc<Vec<u8>>, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if !offline() && crate::studio_vfs::read_rbx_asset(id).is_none() && refused(id).is_none() {
+        let key = format!("rbxassetid://{id}");
+        content_track(&key, 1);
+        let a = AssetRef { id, version: None };
+        let newest = download_shared(a, || {
+            let limit = Duration::from_secs_f32(crate::mech::ASSET_VERSION_CHECK_S);
+            wait_for_session(limit);
+            let session = session_client().and_then(|c| c.lock().ok().and_then(|g| g.as_ref().map(|c| c.session.downloader())));
+            newest_into(
+                &cache_path(a),
+                || rustudio_account::api::newest_asset(session.as_ref(), id, limit),
+                |location| {
+                    CDN_DOWNLOADS.retry(|| match &session {
+                        Some(s) => s.download_asset_location(id, location),
+                        None => public_download_location(id, location),
+                    })
+                },
+            )
+            .map_err(|e| e.to_string())
+        });
+        if newest.is_ok() {
+            content_track(&key, 2);
+            return newest;
+        }
+    }
+    // (the cached copy, else the ordinary download with its retries and errors)
+    remote_cached(id)
+}
+
+/// The bytes of an asset's newest version: those in the cache `file` if a note
+/// beside it says that they are, else a download, which leaves both.
+#[cfg(not(target_arch = "wasm32"))]
+fn newest_into(
+    file: &Path,
+    ask: impl FnOnce() -> Result<rustudio_account::api::NewestAsset, AssetDownloadError>,
+    download: impl FnOnce(&str) -> DownloadResult,
+) -> DownloadResult {
+    // The note names the bytes it is about: others write the file too.
+    fn note(version: u64, bytes: &[u8]) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut h);
+        format!("{version} {:016x}", h.finish())
+    }
+    let note_file = file.with_extension("version");
+    let newest = ask()?;
+    if let (Some(version), Ok(noted)) = (newest.version, std::fs::read_to_string(&note_file)) {
+        if let Some(cached) = read_cache_file(file).filter(|b| noted == note(version, b)) {
+            return Ok(cached);
+        }
+    }
+    let bytes = download(&newest.location)?;
+    let _ = write_cache_file(file, &bytes);
+    if let Some(version) = newest.version {
+        let _ = write_cache_file(&note_file, note(version, &bytes).as_bytes());
+    }
+    Ok(bytes)
+}
+
 fn fetch_cached(id: u64, local: bool) -> Result<Arc<Vec<u8>>, String> {
     if let Some(b) = crate::studio_vfs::read_rbx_asset(id) {
         return Ok(b);
@@ -7974,6 +8039,47 @@ mod tests {
         std::env::remove_var("RUSTUDIO_LOCAL_ASSETS");
         std::env::remove_var("RUSTUDIO_CACHE_DIR");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// LoadAsset sees an asset's new version, downloads each version once, and
+    /// has the cached one when Roblox doesn't answer.
+    #[test]
+    fn the_newest_version_is_downloaded_once() {
+        use rustudio_account::api::NewestAsset;
+        let dir = std::env::temp_dir().join(format!("rustudio-newest-{}", std::process::id()));
+        let file = dir.join("7_vlatest.bin");
+        let downloads = std::cell::Cell::new(0);
+        let load = |version: Option<u64>, content: &str| {
+            newest_into(
+                &file,
+                || Ok(NewestAsset { version, location: format!("cdn/{content}") }),
+                |location| {
+                    downloads.set(downloads.get() + 1);
+                    Ok(location.strip_prefix("cdn/").unwrap().as_bytes().to_vec())
+                },
+            )
+            .unwrap()
+        };
+        // A copy from before versions were noted may be of any version.
+        write_cache_file(&file, b"old").unwrap();
+        assert_eq!(load(Some(1), "one"), b"one");
+        assert_eq!(load(Some(1), "one"), b"one");
+        assert_eq!(downloads.get(), 1, "the same version comes from the cache");
+        assert_eq!(load(Some(2), "two"), b"two");
+        assert_eq!(load(Some(2), "two"), b"two");
+        assert_eq!(downloads.get(), 2);
+        // Something else wrote the file: its version isn't the noted one.
+        write_cache_file(&file, b"uploaded").unwrap();
+        assert_eq!(load(Some(2), "two"), b"two");
+        assert_eq!(load(None, "unknown"), b"unknown");
+        assert_eq!(downloads.get(), 4);
+        // No answer, or no file: the cached copy stays as it is.
+        let gone = || AssetDownloadError::Other(rustudio_account::Error::new("no network"));
+        assert!(newest_into(&file, || Err(gone()), |_| unreachable!()).is_err());
+        let newer = NewestAsset { version: Some(3), location: String::new() };
+        assert!(newest_into(&file, || Ok(newer), |_| Err(gone())).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"unknown");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

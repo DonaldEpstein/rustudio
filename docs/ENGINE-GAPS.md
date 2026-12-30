@@ -546,3 +546,6 @@ InputActionType gains CFrame and KeyCode nine items.
   `contentdelivery.roblox.com` as well as `*.rbxcdn.com`; several calls at once
   could fail with "invalid asset redirect". When Roblox names which host isn't
   known.
+- **InsertService:LoadAsset, AssetService:LoadAssetAsync and game:GetObjects**
+  get an asset's newest version; the first one stayed in the cache for good.
+  Open: in the browser it still does until the page is loaded again.
