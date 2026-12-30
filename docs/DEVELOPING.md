@@ -74,7 +74,8 @@ rustudio place.rbxl --play --from-play --shots 5 --screenshot t.png \
   --click 120,95@2 --type "hello"@2.5 --key Enter@3 --wheel -3@4:400,250
 # The Device Simulator on one of Studio's devices (ids in
 # crates/rustudio-core/src/devices.rs), upright; with a device, --click and
-# --ldrag positions are the device screen's points; --action switches it
+# --ldrag positions are the device screen's points (--ui-click's stay the
+# window's pixels); --action switches it
 # mid-run (device:ID, device:none, device_rotate, device_simulator,
 # device_form:mobile|desktop|console|headset, device_scaling:fit|actual|physical,
 # device_popup:devices|scaling|lan|quality|touch, device_calibrate, device_manage,

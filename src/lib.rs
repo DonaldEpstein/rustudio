@@ -302,9 +302,13 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
   --rhold S:HOLD       hold the right mouse button from S seconds for HOLD seconds
   --ldrag X1,Y1>X2,Y2@S  left-drag in the 3D view between view positions
   --lhold X,Y@S:HOLD   press the left button at X,Y at S seconds, let go HOLD seconds later
-  --click X,Y@S        click the 3D view at X,Y (pixels) S seconds after start
+  --click X,Y@S        click the 3D view at X,Y (pixels) S seconds after start,
+                       held for 0.1 s. View positions (--click, --move, --wheel,
+                       --ldrag, --lhold, --rdrag) count from the 3D view's corner;
+                       with --device, in the points of the device's screen
   --ui-click X,Y@S     click anywhere in the window (panels, menus) at window
-                       pixels X,Y S seconds after start (hover, press, release)
+                       pixels X,Y S seconds after start (hover, press, release);
+                       window pixels with --device too
   --key NAME@S         press a key (egui name, e.g. Enter, B) S seconds after start
   --window WxH         window size for test runs
   --device ID          show the Device Simulator on that device (Studio's ids:
@@ -346,6 +350,8 @@ tools (no window; each exits when done):
   --stats PLACE        counts of what is in a place
   --script PLACE PATTERN  print the scripts whose full name contains PATTERN
   --fetch-assets DIR ID…  download public assets by id into DIR
+  --toolbox-get URL [--out FILE]  read a Toolbox web address as the signed-in
+                       account and print the answer (or write it to FILE)
   --install-studio-content  download Studio's built-in content from Roblox's CDN
   --list-plugins [--json]   the local and installed plugins rustudio would load
   --install-plugin ID       Get (free) + download a Creator Store plugin; --update-plugin ID
