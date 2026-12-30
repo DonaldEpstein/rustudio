@@ -300,6 +300,7 @@ impl Editor {
         #[cfg(target_arch = "wasm32")]
         let device_guest = false;
         self.with_game_host(|game, host| game.stop_play(host));
+        self.scripts.follow_document(&self.game.doc);
         self.sync_play_tools();
         self.flush_pending_asset_retries_for_play();
         self.weld_place = None;

@@ -372,6 +372,9 @@ pub struct Mcp {
     /// server the frame the document changes, so this is when the last one
     /// was sent.
     pub(crate) doc_rev: (u64, u64, Instant),
+    /// A call works on the edit place while Play runs (exec.rs
+    /// `mcp_in_edit_place`): `game.doc` is that place until it returns.
+    in_edit_place: bool,
 }
 
 impl Default for Mcp {
@@ -407,6 +410,7 @@ impl Default for Mcp {
             #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
             session_t: None,
             doc_rev: (0, 0, Instant::now()),
+            in_edit_place: false,
         }
     }
 }
@@ -929,7 +933,7 @@ impl crate::app::Editor {
     }
 
     fn mcp_is_live(&self) -> bool {
-        self.live_team_create_ids().is_some() || self.mcp_live_activity().is_some_and(|l| l.joined)
+        self.live_team_create_ids().is_some() || self.mcp_live_activity().is_some_and(|l| l.joined) || self.mcp_live_aside()
     }
 
     /// Whether a call may run: Err(why not), Ok(needs the person's OK).
@@ -1242,4 +1246,59 @@ mod tests {
         assert_ne!(doc.prop(p, "Reflectance"), Some(Variant::Float32(0.5)));
     }
 
+    #[test]
+    fn the_edit_place_can_be_changed_during_play() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let ed = &mut app.ed;
+        part(ed, "P");
+        part(ed, "Gone");
+        let sss = ed.game.doc.find_child(ed.game.doc.dom.root_ref(), "ServerStorage").unwrap();
+        ed.game.doc.insert(sss, rbx_dom_weak::InstanceBuilder::new("ModuleScript").with_name("M").with_property("Source", "return 1".to_string()));
+        let edit_id = ed.game.doc.id;
+        let steps = ed.game.doc.undo_len();
+        ed.start_play(rustudio_engine::runtime::RunMode::Run);
+        assert!(ed.game.is_playing());
+
+        // Unasked, nothing changes, neither the game nor the place.
+        let half = json!({ "path": "Workspace.P", "properties": { "Transparency": 0.5 } });
+        for (tool, args) in [("set_properties", half.clone()), ("undo", json!({})), ("run_luau", json!({ "code": "workspace.P.Transparency = 0.5" }))] {
+            let refused = call(ed, &ctx, tool, args).unwrap_err();
+            assert!(refused.contains("Play is running") && refused.contains("\"edit\""), "{tool}: {refused}");
+        }
+        assert!(call(ed, &ctx, "set_properties", json!({ "path": "Workspace.P", "target": "server" })).is_err());
+        assert_eq!(ed.game.edit_doc().undo_len(), steps);
+
+        let edit = |mut args: J| {
+            args["target"] = json!("edit");
+            args
+        };
+        call(ed, &ctx, "set_properties", edit(half)).unwrap();
+        call(ed, &ctx, "create_instance", edit(json!({ "parent": "Workspace", "class": "Folder", "name": "New" }))).unwrap();
+        call(ed, &ctx, "delete_instances", edit(json!({ "paths": ["Workspace.Gone"] }))).unwrap();
+        call(ed, &ctx, "set_source", edit(json!({ "path": "ServerStorage.M", "source": "return 2" }))).unwrap();
+        call(ed, &ctx, "run_luau", edit(json!({ "code": "task.wait() workspace.New.Name = 'Newer'" }))).unwrap();
+        assert_eq!(ed.game.edit_doc().undo_len(), steps + 5);
+        call(ed, &ctx, "undo", edit(json!({}))).unwrap();
+        call(ed, &ctx, "redo", edit(json!({}))).unwrap();
+
+        // Reads: the running game, or the edit place when asked.
+        let read = json!({ "path": "Workspace.P", "properties": ["Transparency"] });
+        assert_eq!(call(ed, &ctx, "get_properties", read.clone()).unwrap()["properties"]["Transparency"], 0);
+        assert_eq!(call(ed, &ctx, "get_properties", edit(read)).unwrap()["properties"]["Transparency"], 0.5);
+        let game = "return workspace.P.Transparency, workspace:FindFirstChild('Newer') == nil, workspace:FindFirstChild('Gone') ~= nil, require(game.ServerStorage.M)";
+        let seen = call(ed, &ctx, "run_luau", json!({ "code": game, "target": "server" })).unwrap();
+        assert_eq!(seen["returned"], json!([0, true, true, 1]), "the running game got an edit");
+
+        ed.stop_play();
+        assert_eq!(ed.game.doc.id, edit_id);
+        let kept = "return workspace.P.Transparency, workspace:FindFirstChild('Newer') ~= nil, workspace:FindFirstChild('Gone') == nil, game.ServerStorage.M.Source";
+        let seen = call(ed, &ctx, "run_luau", json!({ "code": kept })).unwrap();
+        assert_eq!(seen["returned"], json!([0.5, true, true, "return 2"]));
+        for _ in 0..5 {
+            call(ed, &ctx, "undo", json!({})).unwrap();
+        }
+        let seen = call(ed, &ctx, "run_luau", json!({ "code": kept })).unwrap();
+        assert_eq!(seen["returned"], json!([0, false, false, "return 1"]));
+    }
 }

@@ -13,7 +13,7 @@ use serde_json::{json, Value as J};
 use super::server::ToolResult;
 #[cfg(not(target_arch = "wasm32"))]
 use super::{project_apply, sessions, BatchUploadEntry, BatchUploadOutcome, UploadMeta};
-use super::{clip_text, tree, Op, ProfileGuard, Step};
+use super::{clip_text, tools, tree, Op, ProfileGuard, Step};
 use crate::app::Editor;
 
 type R<T> = Result<T, String>;
@@ -97,6 +97,41 @@ impl DrawnViews {
 
 impl Editor {
     pub(crate) fn mcp_call(&mut self, ctx: &egui::Context, tool: &str, a: &J) -> Step {
+        if tools::find(tool).is_some_and(|t| t.takes_edit_target()) {
+            match s(a, "target") {
+                None => {}
+                Some("edit") if self.game.play.is_none() => {}
+                Some("edit") => {
+                    let step = self.mcp_in_edit_place(|ed| ed.mcp_tool(ctx, tool, a));
+                    return step.unwrap_or_else(|e| Step::Done(ToolResult::error(e)));
+                }
+                Some(t) => return Step::Done(ToolResult::error(format!("target can only be \"edit\" for {tool} (not {t:?})"))),
+            }
+        }
+        self.mcp_tool(ctx, tool, a)
+    }
+
+    /// Runs `f` during Play with the edit place kept aside in the shown Play
+    /// document's stead. Nothing of the session runs until it is back, so
+    /// what `f` changes is the edit place's alone.
+    fn mcp_in_edit_place<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> R<T> {
+        self.mcp_edit_place_ready()?;
+        self.game.swap_edit_doc();
+        self.mcp.in_edit_place = true;
+        let out = f(self);
+        self.mcp.in_edit_place = false;
+        self.game.swap_edit_doc();
+        Ok(out)
+    }
+
+    fn mcp_edit_place_ready(&self) -> R<()> {
+        if self.game.edit_doc_on_disk() {
+            return Err("On this device the edit place is kept on disk while Play runs, to save memory. Call stop first.".into());
+        }
+        Ok(())
+    }
+
+    fn mcp_tool(&mut self, ctx: &egui::Context, tool: &str, a: &J) -> Step {
         let r: R<Step> = match tool {
             "bee_inspect" | "bee_open" | "bee_edit" | "bee_sample" | "bee_seek" | "bee_clip" =>
                 self.mcp_writable().and_then(|_| self.mcp_bee(tool, a)).map(|j| ToolResult::text(j.to_string()).into()),
@@ -251,10 +286,10 @@ impl Editor {
         r.unwrap_or_else(|e| Step::Done(ToolResult::error(e)))
     }
 
-    /// Edit-DataModel writes need edit mode.
+    /// Edit-DataModel writes need edit mode, or the edit place asked for.
     pub(super) fn mcp_writable(&self) -> R<()> {
-        if self.game.play.is_some() {
-            return Err("Play is running: an edit now would land in the Play DataModel and be lost at Stop. Call stop first, or use run_luau with target \"server\" / \"client\" to change the running game.".into());
+        if self.game.play.is_some() && !self.mcp.in_edit_place {
+            return Err("Nothing was changed: Play is running, so say which place is meant. target \"edit\" (on the tools that take it) changes the edit place, which stays changed after Stop; the running game doesn't get it. run_luau with target \"server\" / \"client\" changes the running game, until Stop. Or call stop first.".into());
         }
         if self.place_loading() {
             return Err("A place is still loading; try again when it has opened.".into());
@@ -267,7 +302,7 @@ impl Editor {
     }
 
     fn mcp_datamodel(&self) -> String {
-        match self.game.play.as_ref() {
+        match self.game.play.as_ref().filter(|_| !self.mcp.in_edit_place) {
             None => "edit".into(),
             Some(p) => format!("{} ({:?} shown)", self.mcp_mode(), p.showing).to_lowercase(),
         }
@@ -319,8 +354,8 @@ impl Editor {
             "mode": self.mcp_mode(),
             "datamodel": self.mcp_datamodel(),
             "loading": self.place_loading(),
-            "unsaved_changes": doc.dirty(),
-            "can_undo": doc.can_undo(),
+            "unsaved_changes": self.game.edit_doc().dirty(),
+            "can_undo": self.game.edit_doc().can_undo(),
             "instances": doc.dom.descendants().count(),
             "game_name": doc.dom.get_by_ref(doc.dom.root_ref()).map(|i| i.name.clone()),
             "mcp": { "url": self.mcp.url(), "groups": groups, "confirm": format!("{:?}", self.mcp.settings.confirm).to_lowercase() },
@@ -754,7 +789,10 @@ impl Editor {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     if self.game.play.is_some() {
-                        return Err("Play is running; the edit DataModel is put away until Stop. Use target \"server\" or \"client\", or call stop first.".into());
+                        if s(a, "target").is_none() {
+                            return Err("Play is running, so say where the code runs: target \"edit\" is the edit place (what it changes stays after Stop; the running game doesn't get it), \"server\" / \"client\" the running game.".into());
+                        }
+                        self.mcp_edit_place_ready()?;
                     }
                     if self.place_loading() {
                         return Err("A place is still loading; try again when it has opened.".into());
@@ -925,8 +963,12 @@ impl Editor {
         Ok(ToolResult::text(format!("Set {n} value(s){note} on {}", tree::path(&self.game.doc, r))))
     }
 
-    /// An open script tab shows the new Source.
+    /// An open script tab shows the new Source. (During Play it shows the
+    /// running game's; the edit place's comes back at Stop.)
     fn mcp_sync_buffer(&mut self, r: Ref, src: String) {
+        if self.mcp.in_edit_place {
+            return;
+        }
         if let Some(buf) = self.scripts.bufs.get_mut(&r) {
             buf.text = src;
         }
@@ -943,7 +985,9 @@ impl Editor {
         self.game.doc.set_props("Edit script (MCP)", vec![(r, ustr("Source"), Variant::String(src.clone()))], None);
         self.mcp_sync_buffer(r, src);
         self.mcp_flush_live_edits();
-        let live = if self.live_team_create_ids().is_some() {
+        let live = if self.mcp.in_edit_place {
+            " in the edit place (the running game keeps the Source it started with)"
+        } else if self.live_team_create_ids().is_some() {
             if self.live_collab_editing_enabled() {
                 " (a live draft: team_create_commit_drafts sends it)"
             } else {
@@ -1061,14 +1105,15 @@ impl Editor {
         report["dry_run"] = json!(dry);
         if !dry {
             let (made, set, gone) = project_apply::apply(&mut self.game.doc, plan)?;
-            for r in self.game.doc.dom.descendants().filter(|i| rustudio_core::doc::is_a(i.class.as_str(), "LuaSourceContainer")).map(|i| i.referent()).collect::<Vec<_>>() {
+            let tabs = !self.mcp.in_edit_place;
+            for r in self.game.doc.dom.descendants().filter(|i| rustudio_core::doc::is_a(i.class.as_str(), "LuaSourceContainer") && tabs).map(|i| i.referent()).collect::<Vec<_>>() {
                 if let (Some(buf), Some(Variant::String(src))) = (self.scripts.bufs.get_mut(&r), self.game.doc.prop(r, "Source")) {
                     buf.text = src;
                 }
             }
             self.mcp_flush_live_edits();
             report["applied"] = json!({ "instances_created": made, "properties_set": set, "instances_deleted": gone });
-            if self.live_team_create_ids().is_some() {
+            if self.live_team_create_ids().is_some() && !self.mcp.in_edit_place {
                 report["next"] = if self.live_collab_editing_enabled() {
                     json!("Script Source changes are live drafts: team_create_commit_drafts, then team_create_wait.")
                 } else {
@@ -1084,7 +1129,13 @@ impl Editor {
         let Some(label) = label else {
             return Err(format!("Nothing to {}", if undo { "undo" } else { "redo" }));
         };
-        self.run_action(if undo { "undo" } else { "redo" });
+        if self.mcp.in_edit_place {
+            // (the editor's own Undo also follows camera changes and the
+            // panel in front, which are Play's now)
+            if undo { self.game.doc.undo() } else { self.game.doc.redo() };
+        } else {
+            self.run_action(if undo { "undo" } else { "redo" });
+        }
         Ok(ToolResult::text(format!("{} {label}", if undo { "Undid" } else { "Redid" })))
     }
 
@@ -2069,7 +2120,16 @@ impl Editor {
                 (*frames > 2).then(|| self.mcp_session_info())
             }
             Op::Import { rx, parent, doc_id, name } => match rx.try_recv() {
-                Ok(done) => Some(done.and_then(|dom| self.mcp_paste_import(dom, *parent, *doc_id, name)).unwrap_or_else(ToolResult::error)),
+                Ok(done) => {
+                    // The edit place, aside if Play runs (or began meanwhile).
+                    let aside = self.game.play_saved_doc().is_some_and(|d| d.id == *doc_id);
+                    let pasted = done.and_then(|dom| if aside {
+                        self.mcp_in_edit_place(|ed| ed.mcp_paste_import(dom, *parent, *doc_id, name))?
+                    } else {
+                        self.mcp_paste_import(dom, *parent, *doc_id, name)
+                    });
+                    Some(pasted.unwrap_or_else(ToolResult::error))
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => None,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(ToolResult::error(format!("{name}: the import stopped unexpectedly"))),
             },

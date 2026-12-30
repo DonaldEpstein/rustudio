@@ -3370,6 +3370,10 @@ impl Editor {
     /// Flushes any pending Team Create journal marks immediately (for example,
     /// between back-to-back MCP calls or while backgrounded on mobile).
     pub(crate) fn mcp_flush_live_edits(&mut self) {
+        // (the session waits while Play runs, its place's edits too)
+        if self.game.play.is_some() {
+            return;
+        }
         let Some(mut live) = self.cloud.live.take() else { return };
         if live.document_id == Some(self.game.doc.id) {
             self.flush_live_marks(&mut live);

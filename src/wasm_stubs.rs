@@ -1383,6 +1383,10 @@ impl Editor {
     }
 
     pub(crate) fn mcp_flush_live_edits(&mut self) {
+        // (the session waits while Play runs, its place's edits too)
+        if self.game.play.is_some() {
+            return;
+        }
         let Some(mut live) = self.cloud.live.take() else { return };
         if live.document_id == Some(self.game.doc.id) {
             self.flush_live_marks_web(&mut live);
@@ -5575,6 +5579,13 @@ impl Editor {
         })
     }
 
+    /// Play keeps the live session's place aside: its edits go to the server
+    /// when Play stops.
+    pub(crate) fn mcp_live_aside(&self) -> bool {
+        let live = self.cloud.live.as_ref().and_then(|l| l.document_id);
+        live.is_some() && self.game.play_saved_doc().map(|d| d.id) == live
+    }
+
     pub(crate) fn mcp_live_drafts(&self) -> Vec<Ref> {
         let Some(live) = self.cloud.live.as_ref().filter(|l| l.document_id == Some(self.game.doc.id)) else {
             return Vec::new();
@@ -5904,6 +5915,7 @@ impl Editor {
 
     pub fn stop_play(&mut self) {
         self.with_web_game_host(|game, host| game.stop_play(host));
+        self.scripts.follow_document(&self.game.doc);
         self.sync_play_tools();
         self.flush_pending_asset_retries_for_play();
         self.weld_place = None;

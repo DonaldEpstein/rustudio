@@ -2325,6 +2325,21 @@ impl Game {
         self.play.as_mut().and_then(|s| s.saved_doc.as_mut()).unwrap_or(&mut self.doc)
     }
 
+    /// Whether Play keeps the edit place's properties on disk (phones, to
+    /// save memory): it can't be read or changed until Stop.
+    pub fn edit_doc_on_disk(&self) -> bool {
+        self.play.as_ref().is_some_and(|s| s.spilled_saved_blobs.is_some())
+    }
+
+    /// Exchanges the shown Play document and the edit place kept aside. Only
+    /// for the length of a call between frames: swap back before the session
+    /// or the view runs again.
+    pub fn swap_edit_doc(&mut self) {
+        if let Some(aside) = self.play.as_mut().and_then(|s| s.saved_doc.as_mut()) {
+            std::mem::swap(&mut self.doc, aside);
+        }
+    }
+
     /// True when multi-client Play is running with detached OS Client windows
     /// (Main Studio window = Server; Clients 0..N-1 = separate OS windows).
     pub fn is_multi_window(&self) -> bool {
@@ -4742,6 +4757,8 @@ impl Game {
         self.edit_audio.stop_playback();
         self.doc.discard_marks_for(doc::Reader::EditAudio);
         self.doc.selection = saved_sel;
+        // (the edit place may have lost some of it during Play)
+        self.doc.selection.retain(|&r| self.doc.dom.get_by_ref(r).is_some());
         self.cam = saved_cam;
         if let Some(old_doc) = old_play_doc {
             self.apply_rekeyed_document(old_doc, rekey_to_edit, false, host);
