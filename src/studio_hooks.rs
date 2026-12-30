@@ -85,7 +85,8 @@ impl GameHost for StudioGameHost<'_> {
             let _ = completion.set(Ok(value));
             return;
         }
-        if self.harness.run.ends_on_end_test() {
+        // (a run an agent drives goes on: it reads the Output, or plays again)
+        if self.harness.run.ends_on_end_test() && !self.harness.mcp_child {
             self.harness.run.end_value = Some(value);
         } else {
             rustudio_engine::runtime::domains::testing::report_test_run(&value, log);

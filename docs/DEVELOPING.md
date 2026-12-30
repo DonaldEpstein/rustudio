@@ -131,6 +131,25 @@ rustudio place.rbxl --fast-play --window 1280x720 --key W@2:3 --key Space@5.2:0.
 `.webm` need ffmpeg on PATH; `.gif` and a folder of PNGs (a name without an
 extension) don't. `--record-fps` sets the rate (30).
 
+An agent does the same over MCP with the bridge (`rustudio mcp`), with no window
+open. MCP must be on in rustudio's settings, or `RUSTUDIO_MCP=1` set for the
+bridge, and the tool groups for playing and for opening places allowed.
+
+```jsonc
+rustudio_start_playtest {"file": "/abs/place.rbxl"}   // calls go to this run now
+advance {"seconds": 2}
+advance {"seconds": 3, "steps": [{"key": "W", "hold": 3}], "shots": [1.5, 3]}
+run_luau {"target": "server", "code": "task.wait(1) return #workspace:GetChildren()"}
+advance {"seconds": 5, "video": "/abs/walk.mp4"}
+stop {}
+```
+
+Its time stands still between calls. `advance`, `send_input`, `record_view` and
+a `run_luau` that waits let it go on for as long as they say; reading and
+`screenshot` don't. The run ends with `stop`, or with the bridge. Any other
+`--headless --fixed-dt` run with `RUSTUDIO_MCP` set also waits between calls,
+unless it has an end of its own (`--seconds`, `--shots`, `--record`).
+
 A machine without a GPU draws with Mesa's software driver (`mesa-vulkan-drivers`
 and `libvulkan1` on Debian and Ubuntu): a shot of the demo place at 5 s took
 14 s with it, a 5 s video 62 s. Install Studio's content once with

@@ -941,6 +941,7 @@ pub fn run() -> eframe::Result<()> {
     let mut fixed_dt: Option<f64> = None;
     let mut record: Option<clip::Record> = None;
     let mut record_fps: Option<f64> = None;
+    let mut mcp_child = false;
     let mut fast_play = false;
     let mut fail_on_error = false;
     let mut result: Option<PathBuf> = None;
@@ -1409,6 +1410,8 @@ pub fn run() -> eframe::Result<()> {
                 no_plugins = true;
                 fixed_dt.get_or_insert(1.0 / 60.0);
             }
+            // (the bridge's own runs: src/mcp/child.rs)
+            "--mcp-child" => mcp_child = true,
             "--overlays" => overlays = true,
             "--headless" => headless = true,
             "--no-render" => {
@@ -1577,9 +1580,10 @@ pub fn run() -> eframe::Result<()> {
         no_addons,
         device: device.map(|id| (id, portrait)),
         start_play_multi,
-        needs_place: playtest_only || fast_play,
+        needs_place: playtest_only || fast_play || mcp_child,
         record,
         recorded: None,
+        mcp_child,
     };
     // No vsync when measuring, so frame times show the real cost.
     // (--fixed-dt: as fast as the machine allows)
@@ -1674,6 +1678,12 @@ pub fn run() -> eframe::Result<()> {
     studio_settings::apply_graphics_mode(&mut wgpu_options);
     // --headless / --no-render: no window at all (src/offscreen.rs).
     if headless {
+        // (a playtest an agent starts on a new machine: with the default
+        // character and its scripts, not the stand-in)
+        let content = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while mcp_child && rustudio_core::studio_content::is_installing() && std::time::Instant::now() < content {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         let px = [size[0].round() as u32, size[1].round() as u32];
         let code = offscreen::run(
             wgpu_options,
@@ -1685,6 +1695,7 @@ pub fn run() -> eframe::Result<()> {
                 scale: device_scale.unwrap_or(1.0),
             },
             move |ctx, rs| app::RustudioApp::new_in(ctx, rs, None, open, harness, demo),
+            app::RustudioApp::before_offscreen,
             app::RustudioApp::frame,
             app::RustudioApp::skips_wait,
         );

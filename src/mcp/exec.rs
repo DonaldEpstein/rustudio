@@ -191,6 +191,8 @@ impl Editor {
             "stop" => self.mcp_stop(),
             #[cfg(not(target_arch = "wasm32"))]
             "send_input" => self.mcp_send_input(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "advance" => self.mcp_advance(a),
             "set_camera" => self.mcp_set_camera(a).map(Into::into),
             #[cfg(not(target_arch = "wasm32"))]
             "shot_path" => self.mcp_shot_path(a),
@@ -1268,7 +1270,7 @@ impl Editor {
             m => return Err(format!("mode must be play, run, or server_clients (not {m:?})")),
         };
         self.start_session(t);
-        Ok(Step::Wait(Op::Play { want: true }, Duration::from_secs(120)))
+        Ok(Step::Wait(Op::Play { want: true, out_from: self.mcp.output.next }, Duration::from_secs(120)))
     }
 
     fn mcp_stop(&mut self) -> R<Step> {
@@ -1280,8 +1282,9 @@ impl Editor {
         }
         // As the Stop button: BindToClose callbacks get up to the shutdown
         // deadline (30 s) before the session ends; past it, mcp_timeout ends it.
+        let out_from = self.mcp.output.next;
         self.request_stop();
-        Ok(Step::Wait(Op::Play { want: false }, rustudio_player::game::Game::CLOSE_DEADLINE + Duration::from_secs(5)))
+        Ok(Step::Wait(Op::Play { want: false, out_from }, rustudio_player::game::Game::CLOSE_DEADLINE + Duration::from_secs(5)))
     }
 
     /// Stops a Play that hasn't begun: still starting, or held until the
@@ -1296,7 +1299,7 @@ impl Editor {
             self.stop_play();
         }
         if starting || held {
-            let (waiting, rest) = std::mem::take(&mut self.mcp.pending).into_iter().partition(|p| matches!(p.op, Op::Play { want: true }));
+            let (waiting, rest) = std::mem::take(&mut self.mcp.pending).into_iter().partition(|p| matches!(p.op, Op::Play { want: true, .. }));
             self.mcp.pending = rest;
             let waiting: Vec<super::Pending> = waiting;
             for p in waiting {
@@ -1347,7 +1350,7 @@ impl Editor {
     /// Queues the input `steps`, timed from `now` on the harness clock: when
     /// the last of it happens.
     #[cfg(not(target_arch = "wasm32"))]
-    fn mcp_queue_input(&mut self, a: &J, now: f32) -> R<f32> {
+    pub(super) fn mcp_queue_input(&mut self, a: &J, now: f32) -> R<f32> {
         use crate::app::HarnessAction as H;
         let steps = a.get("steps").and_then(|s| s.as_array()).ok_or("steps: a list")?;
         let mut out = Vec::new();
@@ -2105,17 +2108,24 @@ impl Editor {
                 shot.map(|r| self.mcp_shot_note(r, *aimed))
             }
             Op::Record(rec) => self.mcp_poll_record(ctx, rec),
-            Op::Play { want } => {
+            Op::Play { want, out_from } => {
                 let playing = self.game.play.is_some();
                 if playing == *want && (!*want || (!self.place_loading() && self.mcp_client_in_view())) {
                     let mut st = self.mcp_play_state();
                     st["output_errors"] = json!(self.mcp.output.lines.iter().rev().take(200).filter(|l| l.kind == "error").map(|l| l.text.clone()).take(10).collect::<Vec<_>>());
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if self.harness.mcp_child {
+                        // (after `stop` it can't be asked for: the run ends)
+                        st["output"] = json!(self.mcp.output.text_since(*out_from, 400));
+                    }
                     return Some(ToolResult::json(&st));
                 }
                 None
             }
             #[cfg(not(target_arch = "wasm32"))]
             Op::Input { until } => (self.harness.run.now().unwrap_or(f32::MAX) >= *until).then(|| ToolResult::text("Input sent")),
+            #[cfg(not(target_arch = "wasm32"))]
+            Op::Advance(adv) => self.mcp_poll_advance(ctx, adv),
             #[cfg(target_arch = "wasm32")]
             Op::Input { .. } => Some(ToolResult::error("send_input is unavailable on web")),
             Op::Load { live, frames } => {
@@ -2404,16 +2414,18 @@ impl Editor {
             } else {
                 "The recording didn't finish in time"
             }),
-            Op::Play { want: true } => ToolResult::error(format!("Play didn't start in 2 minutes ({}); read_output may say why", self.mcp_mode())),
+            Op::Play { want: true, .. } => ToolResult::error(format!("Play didn't start in 2 minutes ({}); read_output may say why", self.mcp_mode())),
             // Nothing steps the session (a hidden window that pauses Play), so
             // it can't see its own deadline: end it as a second Stop would.
-            Op::Play { want: false } => {
+            Op::Play { want: false, .. } => {
                 self.stop_play();
                 let mut st = self.mcp_play_state();
                 st["note"] = json!("The close didn't finish in time (BindToClose callbacks, or a hidden window that pauses Play): the session was ended at once");
                 ToolResult::json(&st)
             }
             Op::Input { .. } => ToolResult::error("The input wasn't all sent in time"),
+            #[cfg(not(target_arch = "wasm32"))]
+            Op::Advance(_) => ToolResult::error("The frames of the last step didn't come back"),
             Op::Load { live, .. } => ToolResult::error(if *live { "Still joining the Team Create session (it keeps going; session_info shows when it's in)" } else { "The place is still loading (it keeps going; session_info shows when it's in)" }),
             Op::Import { name, .. } => ToolResult::error(format!("{name}: the import took too long; nothing was inserted")),
             Op::TcWait { out_from, .. } => {
@@ -2683,7 +2695,7 @@ impl Editor {
 }
 
 /// The view as an MCP image (scaled to at most 1600 wide on desktop, 1280 on web), saved too when asked.
-fn shot_result(w: u32, h: u32, mut rgba: Vec<u8>, save: Option<&Path>, settled: bool) -> ToolResult {
+pub(super) fn shot_result(w: u32, h: u32, mut rgba: Vec<u8>, save: Option<&Path>, settled: bool) -> ToolResult {
     for px in rgba.chunks_exact_mut(4) {
         px[3] = 255;
     }

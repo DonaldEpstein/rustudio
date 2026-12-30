@@ -67,6 +67,9 @@ impl ToolResult {
 pub enum ReplySink {
     #[cfg(not(target_arch = "wasm32"))]
     Channel(Sender<ToolResult>),
+    /// The bridge that started this run (child.rs).
+    #[cfg(not(target_arch = "wasm32"))]
+    Bridge,
     Web { req_id: String, rpc_id: J },
 }
 

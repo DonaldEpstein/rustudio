@@ -188,6 +188,10 @@ pub struct Harness {
     pub record: Option<crate::clip::Record>,
     #[cfg(not(target_arch = "wasm32"))]
     pub recorded: Option<Result<serde_json::Value, String>>,
+    /// `--mcp-child`: the stdio bridge started this run and drives it
+    /// (src/mcp/child.rs).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub mcp_child: bool,
 }
 
 #[cfg(test)]
@@ -258,6 +262,8 @@ impl Harness {
             record: None,
             #[cfg(not(target_arch = "wasm32"))]
             recorded: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            mcp_child: false,
         }
     }
 }
@@ -409,6 +415,8 @@ pub struct Editor {
     /// True while iOS or Android is suspended (surface destroyed); CPU-only
     /// background ticks (MCP, Team Create, plugins) still run, GPU work does not.
     pub app_suspended: bool,
+    /// This frame draws the game as it is and nothing goes on (`mcp_hold`).
+    pub(crate) still: bool,
     /// When the app last entered `suspended()` on iOS/Android, so `on_resumed()`
     /// knows whether the Team Create QUIC stream likely timed out in the background.
     pub app_suspended_at: Option<Instant>,
@@ -988,6 +996,7 @@ impl RustudioApp {
             control: None,
             mcp: Default::default(),
             app_suspended: false,
+            still: false,
             app_suspended_at: None,
             assistant: Default::default(),
             generator: Default::default(),
@@ -6718,6 +6727,14 @@ impl RustudioApp {
         self.ed.harness.run.skips_waits(&mut self.ed.game, opening)
     }
 
+    /// Before a frame of a run without a window: a run MCP drives may wait
+    /// here for its next call. False ends the run.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn before_offscreen(&mut self, ctx: &egui::Context) -> bool {
+        self.watchdog.hidden();
+        self.ed.mcp_hold(ctx)
+    }
+
     /// One frame, in eframe's window or offscreen (src/offscreen.rs).
     pub fn frame(&mut self, ui: &mut egui::Ui) {
         // A display frame ends here and the next begins (the profiler gathers
@@ -6728,9 +6745,11 @@ impl RustudioApp {
         // (the whole frame, for --bench: the editor's and --no-ui's alike)
         let _frame_scope = rustudio_core::bench::scope("frame");
         crate::clip::deliver(ui.ctx());
-        rustudio_core::sim_clock::advance();
+        if !self.ed.still {
+            rustudio_core::sim_clock::advance();
+        }
         #[cfg(not(target_arch = "wasm32"))]
-        if std::env::var_os("RUSTUDIO_GAME_CLOCK").is_none() {
+        if !self.ed.still && std::env::var_os("RUSTUDIO_GAME_CLOCK").is_none() {
             if let Some(sim_dt) = rustudio_core::sim_clock::dt_f64() {
                 rustudio_engine::runtime::advance_sim_clock_frame(sim_dt);
             }
@@ -7008,7 +7027,7 @@ impl RustudioApp {
         let device_tick = ed.tick_device_play(&ctx, dt);
         #[cfg(target_arch = "wasm32")]
         let device_tick = false;
-        if !device_tick && ed.game.play.is_some() && !rustudio_core::profiler::pixel_inspect::freeze_frame() {
+        if !device_tick && !ed.still && ed.game.play.is_some() && !rustudio_core::profiler::pixel_inspect::freeze_frame() {
             ed.game.pre_capture_focused_client_input(&ctx);
             let step = ed.game.play_step(dt);
             if ed.game.fixed_dt.is_some() && ed.harness.run.play_started.is_some() {

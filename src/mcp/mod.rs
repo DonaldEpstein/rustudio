@@ -5,7 +5,8 @@
 //! - **Transport** (server.rs): Streamable HTTP on 127.0.0.1, a bearer
 //!   token, one port per window (44755 and up). `rustudio mcp` (bridge.rs)
 //!   is a stdio server that finds the open windows (sessions.rs) and
-//!   forwards to one, for clients that start their servers themselves.
+//!   forwards to one, for clients that start their servers themselves. It
+//!   can also start a run without a window (child.rs), which only it reaches.
 //! - **Tools** (tools.rs, exec.rs): the place tree, properties, scripts,
 //!   Luau with return values in the edit / server / client DataModels,
 //!   projects and models applied, plugins loaded at runtime, Play / Stop and
@@ -25,13 +26,19 @@
 //!
 //! What a call lets the game do is measured on the run's clock (sim_clock.rs),
 //! so under `--fixed-dt` a key held a second is held a simulated one. Limits
-//! that only keep a call from hanging are wall time (`wall_limit`).
+//! that only keep a call from hanging are wall time (`wall_limit`). A
+//! `--headless --fixed-dt` run that MCP drives stands still between calls
+//! (`Editor::mcp_hold`).
 
+#[cfg(not(target_arch = "wasm32"))]
+mod advance;
 #[cfg(not(target_arch = "wasm32"))]
 mod badges;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bridge;
 mod bee;
+#[cfg(not(target_arch = "wasm32"))]
+mod child;
 mod exec;
 mod import;
 #[cfg(not(target_arch = "wasm32"))]
@@ -293,8 +300,12 @@ pub(crate) enum Op {
     ShotPath { poses: Vec<(glam::Vec3, glam::Vec3)>, dir: PathBuf, next: usize, after: u64 },
     /// `record_view`: pictures of the 3D view over time.
     Record(Box<record::Recording>),
-    Play { want: bool },
+    /// `out_from`: the Output when it was asked.
+    Play { want: bool, out_from: u64 },
     Input { until: f32 },
+    /// `advance`: the game going on for a while, with pictures of it.
+    #[cfg(not(target_arch = "wasm32"))]
+    Advance(Box<advance::Advance>),
     /// A place opening (live: a Team Create join).
     Load { live: bool, frames: u32 },
     /// A local model, image or sound decoding on a background thread; pasted
@@ -330,6 +341,21 @@ pub(crate) enum Op {
     },
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl Op {
+    /// Whether the game goes on while this is waited for, in a run that stands
+    /// still between calls. Not for what only draws, reads or writes.
+    fn needs_time(&self) -> bool {
+        match self {
+            Op::Eval { done, .. } => done.is_none(),
+            Op::Record(r) => r.needs_time(),
+            Op::Advance(a) => a.needs_time(),
+            Op::Play { .. } | Op::Input { .. } | Op::Profile { .. } => true,
+            _ => false,
+        }
+    }
+}
+
 /// The wall time a call may take that lets the game go on for `game` seconds,
 /// `spare` more in real time. A simulated second takes what the machine needs
 /// for it.
@@ -354,6 +380,9 @@ pub struct Mcp {
     pub(crate) server: Option<Server>,
     #[cfg(not(target_arch = "wasm32"))]
     shared: Arc<Mutex<Shared>>,
+    /// The bridge that started this run, in the server's stead.
+    #[cfg(not(target_arch = "wasm32"))]
+    child: Option<child::Calls>,
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     pub(crate) web: Option<web_transport::WebTransport>,
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
@@ -399,6 +428,8 @@ impl Default for Mcp {
             server: None,
             #[cfg(not(target_arch = "wasm32"))]
             shared: Arc::new(Mutex::new(Shared::default())),
+            #[cfg(not(target_arch = "wasm32"))]
+            child: None,
             #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
             web: None,
             #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
@@ -521,6 +552,15 @@ impl Mcp {
         }
     }
 
+    /// The bridge's own run (`--mcp-child`): the person's permissions, no
+    /// server and no entry among the windows.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn serve_bridge(&mut self) {
+        self.started = true;
+        self.settings = McpSettings::load(settings::path().as_deref());
+        self.child = Some(child::Calls::listen());
+    }
+
     pub fn wanted(&self) -> bool {
         self.settings.enabled || self.env_port.is_some()
     }
@@ -579,6 +619,12 @@ impl Mcp {
         None
     }
 
+    /// The tool calls waiting for the UI thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn calls(&self) -> Option<&Receiver<Job>> {
+        self.child.as_ref().map(|c| &c.jobs).or(self.server.as_ref().map(|s| &s.jobs))
+    }
+
     /// Local loopback Streamable HTTP URL (`http://127.0.0.1:<port>/mcp`),
     /// available on desktop, Android, and iOS (for Termux, local Android AI
     /// clients, or PC via `adb forward`).
@@ -629,6 +675,8 @@ impl Mcp {
             ReplySink::Channel(tx) => {
                 let _ = tx.send(r);
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            ReplySink::Bridge => child::answer(&r),
             ReplySink::Web { req_id, rpc_id } => {
                 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
                 if let Some(w) = &self.web {
@@ -643,6 +691,9 @@ impl Mcp {
     /// Starts or stops the local `127.0.0.1` HTTP server to match the settings.
     #[cfg(not(target_arch = "wasm32"))]
     fn sync_server(&mut self, ctx: &egui::Context) {
+        if self.child.is_some() {
+            return;
+        }
         let want = self.wanted();
         let port = self.env_port.unwrap_or(self.settings.port);
         {
@@ -808,6 +859,10 @@ impl From<ToolResult> for Step {
 impl crate::app::Editor {
     /// The MCP server's frame: settings, listening, calls, pending work.
     pub fn mcp_tick(&mut self, ctx: &egui::Context) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.harness.mcp_child && self.mcp.child.is_none() {
+            self.mcp.serve_bridge();
+        }
         let keep = crate::layout_store::enabled(&self.harness);
         self.mcp.init(keep);
         #[cfg(not(target_arch = "wasm32"))]
@@ -853,7 +908,7 @@ impl crate::app::Editor {
         let mut any_transport = false;
         #[cfg(not(target_arch = "wasm32"))]
         {
-            any_transport |= self.mcp.server.is_some();
+            any_transport |= self.mcp.calls().is_some();
         }
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         {
@@ -864,23 +919,15 @@ impl crate::app::Editor {
         }
         let mut jobs: Vec<Job> = Vec::new();
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(s) = &self.mcp.server {
-            jobs.extend(s.jobs.try_iter());
+        if let Some(calls) = self.mcp.calls() {
+            jobs.extend(calls.try_iter());
         }
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         if let Some(w) = &mut self.mcp.web {
             jobs.extend(w.drain_jobs());
         }
         for job in jobs {
-            let act = self.mcp.log_start(&job);
-            match self.mcp_gate(&job) {
-                Err(e) => self.mcp_finish(job.reply, act, ToolResult::error(e)),
-                Ok(true) => {
-                    ctx.request_repaint();
-                    self.mcp.confirm.push_back((job, act, Instant::now()));
-                }
-                Ok(false) => self.mcp_run(ctx, job, act),
-            }
+            self.mcp_take(ctx, job);
         }
         // Calls the person didn't answer in time.
         while self.mcp.confirm.front().is_some_and(|(_, _, at)| at.elapsed() > CONFIRM_TIMEOUT) {
@@ -906,6 +953,75 @@ impl crate::app::Editor {
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         if !self.mcp.auth_requests.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    /// A call that came in.
+    fn mcp_take(&mut self, ctx: &egui::Context, job: Job) {
+        let act = self.mcp.log_start(&job);
+        match self.mcp_gate(&job) {
+            Err(e) => self.mcp_finish(job.reply, act, ToolResult::error(e)),
+            Ok(true) => {
+                ctx.request_repaint();
+                self.mcp.confirm.push_back((job, act, Instant::now()));
+            }
+            Ok(false) => self.mcp_run(ctx, job, act),
+        }
+    }
+
+    /// Whether this run's time only goes on for a call: simulated time that
+    /// MCP drives, with no schedule or end of the run's own.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_steps_time(&self) -> bool {
+        let run = &self.harness.run;
+        rustudio_core::sim_clock::on()
+            && self.mcp.calls().is_some()
+            && !run.start_play
+            && !run.finished
+            && run.end_after.is_none()
+            && run.screenshot.is_none()
+            && run.bench.is_none()
+            && run.profile.is_none()
+            && self.harness.record.is_none()
+    }
+
+    /// Before each frame of a run without a window (offscreen.rs). With no
+    /// call to work on, a run that MCP drives waits here for the next one, so
+    /// no game time passes. False when there won't be one: the bridge is gone.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn mcp_hold(&mut self, ctx: &egui::Context) -> bool {
+        use std::sync::mpsc::RecvTimeoutError;
+        self.set_still(false);
+        if self.mcp.child.as_ref().is_some_and(|c| c.bridge_gone()) {
+            return false;
+        }
+        if !self.mcp_steps_time() {
+            return true;
+        }
+        while !self.mcp.has_work() {
+            let Some(calls) = self.mcp.calls() else { return true };
+            match calls.recv_timeout(Duration::from_millis(250)) {
+                // (the tick: what can be answered without a frame is)
+                Ok(job) => {
+                    self.mcp_take(ctx, job);
+                    self.mcp_tick(ctx);
+                }
+                // (the server's settings and session file are kept up here)
+                Err(RecvTimeoutError::Timeout) => self.mcp_tick(ctx),
+                Err(RecvTimeoutError::Disconnected) => return self.mcp.child.is_none(),
+            }
+        }
+        self.set_still(!self.mcp.pending.iter().any(|p| p.op.needs_time()));
+        true
+    }
+
+    /// A still frame draws the game as it is: no clock moves and Play doesn't
+    /// step.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_still(&mut self, still: bool) {
+        self.still = still;
+        if let Some(dt) = rustudio_core::sim_clock::dt() {
+            self.game.fixed_dt = Some(if still { 0.0 } else { dt });
         }
     }
 
@@ -1139,7 +1255,7 @@ mod tests {
         ed.mcp.pending.push(Pending {
             reply: ReplySink::Channel(tx),
             act: 0,
-            op: Op::Play { want: true },
+            op: Op::Play { want: true, out_from: 0 },
             deadline: Instant::now() + Duration::from_secs(60),
         });
         let Step::Done(res) = ed.mcp_call(&ctx, "stop", &json!({})) else { panic!("expected an answer") };

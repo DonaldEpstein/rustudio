@@ -376,7 +376,17 @@ pub(crate) struct Recording {
     started: Option<(Instant, J)>,
     settled: bool,
     next: usize,
+    /// A picture is due and the worker still has too many to do.
+    behind: bool,
     ended: bool,
+}
+
+impl Recording {
+    /// Whether the game goes on for it (a run held between calls, mod.rs).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn needs_time(&self) -> bool {
+        self.started.is_some() && !self.behind && !self.ended
+    }
 }
 
 impl Editor {
@@ -399,6 +409,7 @@ impl Editor {
             started: None,
             settled: false,
             next: 0,
+            behind: false,
             ended: false,
         };
         // (the load wait, the recording, and the files)
@@ -466,8 +477,9 @@ impl Editor {
         }
         let t = rec.started.as_ref().map_or(0.0, |(at, _)| sim_clock::since(*at).as_secs_f64());
         // (simulated time is a sum of steps, rounded to nanoseconds)
-        let due = t + 1e-6 >= rec.plan.due(rec.next) && rec.drawn.count != rec.copied && rec.worker.in_flight() < IN_FLIGHT;
-        if due {
+        let due = t + 1e-6 >= rec.plan.due(rec.next) && rec.drawn.count != rec.copied;
+        rec.behind = due && rec.worker.in_flight() >= IN_FLIGHT;
+        if due && !rec.behind {
             let Some(readback) = self.mcp_record_readback(ctx) else {
                 return Some(ToolResult::error("No rendered 3D view to record (open a place so the 3D view is visible)."));
             };

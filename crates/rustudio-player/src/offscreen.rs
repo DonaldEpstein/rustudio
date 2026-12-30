@@ -136,6 +136,8 @@ pub fn run<A: eframe::App>(
     config: egui_wgpu::WgpuConfiguration,
     opts: Options,
     make: impl FnOnce(&egui::Context, Option<egui_wgpu::RenderState>) -> A,
+    // Before each frame: may wait; false ends the run.
+    mut before: impl FnMut(&mut A, &egui::Context) -> bool,
     mut draw: impl FnMut(&mut A, &mut egui::Ui),
     mut skips_wait: impl FnMut(&mut A) -> bool,
 ) -> i32 {
@@ -173,6 +175,10 @@ pub fn run<A: eframe::App>(
     let mut next = Instant::now();
     let mut events: Vec<egui::Event> = vec![egui::Event::WindowFocused(true)];
     loop {
+        if !before(&mut app, &ctx) {
+            app.on_exit();
+            return 0;
+        }
         let egui_time = rustudio_core::sim_clock::since(start).as_secs_f64();
         let mut raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, points)),

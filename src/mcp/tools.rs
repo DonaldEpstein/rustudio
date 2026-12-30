@@ -283,6 +283,15 @@ pub static TOOLS: &[ToolDef] = &[
     tool!("send_input", Play, true, false,
         "Sends keyboard and mouse input to the window as a person would (in Play the game gets it). Each step: {\"key\": \"W\", \"hold\": 0.5} (egui key names: A-Z, Num0-9, Space, Enter, Escape, Tab, ArrowUp…, F1…), {\"click\": [x, y]} (3D view pixels), {\"type\": \"text\"}, {\"wheel\": notches}, {\"move\": [dx, dy]} (raw mouse motion), with optional \"at\" seconds from now. Waits until the last step has happened.",
         r#"{"steps": {"type": "array", "items": {"type": "object"}}}"#, ["steps"]),
+    tool!("advance", Play, true, false,
+        "Lets a playtest go on for `seconds` of game time, as fast as the machine allows, and then stand still again (a run of rustudio_start_playtest, or any --headless --fixed-dt one). On the way it can send input, take pictures and film: all at exact game times, however fast the machine is. Returns the pictures and what happened: advanced and wall_seconds, game_time, the new Output lines, the files. It answers after `timeout` seconds of real time at the latest; if `advanced` is less than asked, call again for the rest.",
+        r#"{"seconds": {"type": "number", "minimum": 0, "maximum": 3600, "description": "Game time to let pass"},
+            "steps": {"type": "array", "items": {"type": "object"}, "description": "Input, as send_input's steps; \"at\" is in seconds from now. What comes after the end of this call happens in the next one (a key can stay down)"},
+            "shots": {"type": "array", "items": {"type": "number"}, "maxItems": 12, "description": "Pictures at these times, in seconds from now (0 to `seconds`)"},
+            "shots_path": {"type": "string", "description": "Also save the pictures: \"/dir/shot.png\" gives shot-2.5s.png for the one at 2.5 (absolute path)"},
+            "video": {"type": "string", "description": "Film the whole time into this file (absolute path): .mp4 or .webm (needs ffmpeg installed), .gif, or without an extension a new folder of 0000.png, 0001.png, ..."},
+            "fps": {"type": "number", "minimum": 1, "maximum": 60, "description": "Of the video (default 30); it becomes the nearest rate with a whole number of steps between two pictures"},
+            "timeout": {"type": "number", "minimum": 1, "maximum": 600, "description": "Seconds of real time (default 50)"}}"#, ["seconds"]),
     tool!("frame_shot", Play, true, false,
         "Frames an instance (or a point and radius) and returns a screenshot of it: tries camera positions round it (elevation and bearing), keeps the first from which parts and terrain don't hide it, and moves the editor camera there. For checking one spot in a big place without placing the camera by hand. Returns the PNG; with `path` it is also saved there.",
         r#"{"target": {"type": "string", "description": "Instance path (GetFullName) or id; its parts' bounds are framed"}, "point": {"type": "array", "items": {"type": "number"}, "description": "[x, y, z] to frame instead of a target"}, "radius": {"type": "number", "description": "Studs round `point` to keep in view (default 8)"}, "bearing": {"type": "number", "description": "Preferred compass bearing in degrees to look from (default: the current camera's)"}, "path": {"type": "string", "description": "Also save the PNG here (absolute path)"}}"#, []),
@@ -441,6 +450,7 @@ pub fn available_on_target(name: &str) -> bool {
                 | "list_plugins"
                 | "profile_diff"
                 | "send_input"
+                | "advance"
                 | "shot_path"
                 | "open_place"
                 | "save_place"
