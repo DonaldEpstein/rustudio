@@ -1723,6 +1723,9 @@ impl Game {
         s.physics.seat_humanoid(model, hold);
         let died = matches!(change, Some((_, State::Dead)));
         ch.dynamic = hd;
+        if change.is_some() {
+            self.spend_player_jump(humanoid);
+        }
         if died {
             // Dead (event 0): the server's Health follows and the assembly
             // splits (BreakJointsOnDeath).
@@ -1742,6 +1745,24 @@ impl Game {
         }
         self.hum_sync_collide(model);
         out
+    }
+
+    /// The player's Humanoid changed state here: Jump goes false on the server
+    /// and on a client that has no simulation of its own (`spend_jump`).
+    fn spend_player_jump(&mut self, humanoid: Ref) {
+        let set = |d: &Document, h: Ref| matches!(d.prop(h, "Jump"), Some(Variant::Bool(true)));
+        let on_server = set(&self.doc, humanoid);
+        let on_client = self.play.as_ref().and_then(|s| {
+            let h = *s.map.s2c.get(&humanoid)?;
+            s.other_doc.as_ref().filter(|cd| set(cd, h)).map(|_| h)
+        });
+        if on_server {
+            // (not sent on: the client that jumped cleared its own)
+            self.with_side(Side::Server, |rt, _, _| rt.apply_prop_from_client(humanoid, "Jump", Variant::Bool(false)));
+        }
+        if let Some(h) = on_client {
+            self.with_side(Side::Client, |rt, _, _| spend_jump(rt, h));
+        }
     }
 
     /// Revokes `ClientOwned` authority back to `ServerOwned` for a networked

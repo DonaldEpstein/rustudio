@@ -573,3 +573,12 @@ InputActionType gains CFrame and KeyCode nine items.
   universe (never published). Open: Roblox's reference only says that it uses
   the current experience, not what Studio does without one. With all three
   arguments, or User.fromString, it works everywhere.
+
+## Physics and characters (Studio 0.751)
+
+What still differs, as observed in Studio 0.751:
+
+- **An NPC's jump.** With PlatformStand on, setting Jump makes the NPC get up here;
+  in Studio it stays down. Jump set in the air goes false at once in Studio, and
+  later here. With a jump height of 0, Studio's goes to Freefall and clears Jump;
+  here it stays Running, and Jump stays true.

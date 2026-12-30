@@ -3710,7 +3710,7 @@ impl Guest {
                         .latch_end_of_frame_inputs(any_jump, forced_state.clone(), move_target_vec);
                 }
                 let impulse = wire::CharacterImpulse {
-                    jump: any_jump,
+                    jump: any_jump | self.char_sim.take_jump_to_send(),
                     forced_state: if client_owned_active { None } else { forced_state },
                     move_target: if client_owned_active {
                         None
@@ -6542,6 +6542,41 @@ mod parallel_solo_parity_tests {
             pair.host_vec("game.Players:GetPlayers()[1].Character.HumanoidRootPart.AssemblyLinearVelocity").x,
         ];
         assert!(speeds.iter().all(|v| (v + 16.0).abs() < 0.3), "{speeds:?} studs/s after MoveTo");
+    }
+
+    /// Humanoid.Jump is false again as the jump begins, on the client and the server
+    /// (as measured in Studio 0.751), so it asks for one jump only.
+    #[test]
+    fn a_players_jump_is_spent_at_once() {
+        let mut pair = LocalSoloPair::without_idle();
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+        // (New values only: `run_luau` tells scripts of the engine's writes again,
+        // as of an editor's.)
+        let watch = |humanoid: &str| format!(r#"
+            local h, last = {humanoid}, false
+            _G.jumps = ""
+            h:GetPropertyChangedSignal("Jump"):Connect(function()
+                if h.Jump ~= last then
+                    last = h.Jump
+                    _G.jumps ..= if last then "+" else "-"
+                end
+            end)
+        "#);
+        let once = r#"assert(_G.jumps == "+-", "Jump went " .. _G.jumps)"#;
+        assert_eq!(pair.host.run_luau(Side::Server, &watch("game.Players:GetPlayers()[1].Character.Humanoid")), None);
+        pair.step(&kb);
+        assert_eq!(pair.guest_game.run_luau(Side::Client, &watch("game.Players.LocalPlayer.Character.Humanoid")), None);
+        assert_eq!(pair.guest_game.run_luau(Side::Client, "game.Players.LocalPlayer.Character.Humanoid.Jump = true"), None);
+        for _ in 0..4 {
+            pair.step(&kb);
+        }
+        assert_eq!(pair.guest_game.run_luau(Side::Client, once), None);
+        for _ in 0..90 {
+            pair.step(&kb);
+        }
+        assert_eq!(pair.guest_game.run_luau(Side::Client, once), None, "a second jump");
+        assert_eq!(pair.host.run_luau(Side::Server, once), None, "on the server");
     }
 
     /// A loose part without collisions that is inside an anchored one from the

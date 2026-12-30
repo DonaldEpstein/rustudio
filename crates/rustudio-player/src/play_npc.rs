@@ -1859,7 +1859,14 @@ mod tests {
         };
         // Settle on the floor, then one Jump.
         tick(&mut game, 120);
-        assert_eq!(game.run_luau(Side::Server, "assert(_G.latch.jumps == 0, _G.latch.jumps); _G.latch.h.Jump = true"), None);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            assert(_G.latch.jumps == 0, _G.latch.jumps)
+            _G.told = ""
+            _G.latch.h:GetPropertyChangedSignal("Jump"):Connect(function() _G.told ..= tostring(_G.latch.h.Jump) .. " " end)
+            _G.latch.h.Jump = true
+        "#), None);
+        tick(&mut game, 2);
+        assert_eq!(game.run_luau(Side::Server, "assert(_G.told == 'true false ', _G.told)"), None);
         tick(&mut game, 240);
         assert_eq!(
             game.run_luau(Side::Server, "local l = _G.latch; assert(l.jumps == 1, 'jumps ' .. l.jumps); assert(l.h.Jump == false, 'Jump still set')"),

@@ -207,6 +207,8 @@ pub(super) struct ClientCharSim {
     /// Latched inputs captured at the end of Frame N (from ControlModule / scripts)
     /// so Frame N+1's `pre_step` consumes them reliably.
     queued_jump: bool,
+    /// The step spent a Jump the server has yet to hear of.
+    jump_to_send: bool,
     queued_forced_state: Option<String>,
     queued_move_target: Option<Vec3>,
 }
@@ -261,6 +263,7 @@ impl Default for ClientCharSim {
             seat: None,
             unseat_grace: 0,
             queued_jump: false,
+            jump_to_send: false,
             queued_forced_state: None,
             queued_move_target: None,
         }
@@ -323,6 +326,10 @@ impl ClientCharSim {
         }
     }
 
+    pub(super) fn take_jump_to_send(&mut self) -> bool {
+        std::mem::take(&mut self.jump_to_send)
+    }
+
     /// Tears down the active local character body, releases carried parts from
     /// `p.skip`, and resets all pending/queued events and transient state.
     fn teardown_character(&mut self, client_sim: &mut rustudio_physics::physics::client::ClientSim) {
@@ -366,6 +373,7 @@ impl ClientCharSim {
         self.seat = None;
         self.unseat_grace = 0;
         self.queued_jump = false;
+        self.jump_to_send = false;
         self.queued_forced_state = None;
         self.queued_move_target = None;
     }
@@ -1026,6 +1034,8 @@ impl ClientCharSim {
             }
         }
         let state_after = self.state;
+        let jump_spent = change.is_some() && yes("Jump");
+        self.jump_to_send |= jump_spent;
 
         // Speed events (Running / Climbing / Swimming).
         let mut running_speed = None;
@@ -1071,6 +1081,9 @@ impl ClientCharSim {
 
         if matches!(change, Some((_, State::Dead))) || health <= 0.0 {
             self.pending_died = true;
+            if jump_spent {
+                game.with_side(Side::Client, |rt, _, _| spend_jump(rt, humanoid));
+            }
             return;
         }
 
@@ -1094,6 +1107,10 @@ impl ClientCharSim {
                 p.teleport_humanoid(model, &rxf);
                 p.set_humanoid_velocity(model, Some(v_avg), None);
             }
+        }
+
+        if jump_spent {
+            game.with_side(Side::Client, |rt, _, _| spend_jump(rt, humanoid));
         }
 
         if move_to_finished {

@@ -551,6 +551,10 @@ impl HumPhaseEvents {
 
     fn fire(&self, rt: &Runtime, h: Option<Ref>, seat: Option<Ref>, client: bool) {
         let Some(h) = h else { return };
+        // (a client whose character the server simulates; its own did it in the step)
+        if client && !self.state_changes.is_empty() {
+            spend_jump(rt, h);
+        }
         // The server and each client can be standing on different surfaces.
         if !self.floor_notifications.is_empty()
             && rt.world_mut().is_some_and(|w| self.floor_notifications.contains(&w.d().id))
@@ -624,6 +628,15 @@ impl HumPhaseEvents {
     }
 }
 
+/// Humanoid.Jump asks for one jump: it goes false with the next state change (to
+/// Jumping from the ground, on landing from the air), before the step's Stepped, as
+/// observed in Studio 0.751.
+fn spend_jump(rt: &Runtime, humanoid: Ref) {
+    if rt.world_mut().is_some_and(|w| matches!(w.d().prop(humanoid, "Jump"), Some(Variant::Bool(true)))) {
+        rt.apply_prop(humanoid, "Jump", Variant::Bool(false));
+    }
+}
+
 /// What the server half of a finished Play tick hands its client half
 /// (play.rs `finish_server_phase` / `finish_client_phase`).
 pub(crate) struct ServerPhase {
@@ -677,9 +690,7 @@ impl ServerPhase {
             match e {
                 npc::NpcEvent::Prop(h, prop) => {
                     if let Some(h) = m(*h) {
-                        if let Ok(s) = rt.lua.create_string(*prop) {
-                            rt.fire(h, "Changed", vec![Value::String(s)]);
-                        }
+                        rt.notify_prop(h, prop);
                     }
                 }
                 npc::NpcEvent::State(h, old, new, seat) => {
