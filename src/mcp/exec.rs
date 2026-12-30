@@ -760,7 +760,7 @@ impl Editor {
                     };
                     self.edit_audio_tick();
                     let ea_len = self.game.edit_audio.lengths.clone();
-                    let sync_done = self.plugins.with_edit_vm(&mut self.game.doc, |rt| -> R<Option<J>> {
+                    let sync_done = self.plugins.with_edit_vm(self.game.edit_doc_mut(), |rt| -> R<Option<J>> {
                         if let Ok(mut w) = rustudio_engine::runtime::world(&rt.lua) {
                             for (&r, &len) in &ea_len {
                                 w.input.sound_len.insert(r, len);
@@ -771,9 +771,6 @@ impl Editor {
                         Ok(rustudio_player::luau_eval::poll(&rt.lua, id))
                     })??;
                     self.edit_audio_tick();
-                    if sync_done.is_some() {
-                        self.game.doc.commit_pending_script_changes("Run Luau (MCP)");
-                    }
                     sync_done.map(|v| (v, 0))
                 }
             }
@@ -796,7 +793,7 @@ impl Editor {
             None => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    match self.plugins.with_edit_vm(&mut self.game.doc, |rt| rustudio_player::luau_eval::poll(&rt.lua, id)) {
+                    match self.plugins.with_edit_vm(self.game.edit_doc_mut(), |rt| rustudio_player::luau_eval::poll(&rt.lua, id)) {
                         Ok(r) => r,
                         Err(e) => Some(json!({ "ok": false, "error": e })),
                     }
@@ -1976,9 +1973,6 @@ impl Editor {
             Op::Eval { side, id, out_from, done } => {
                 if done.is_none() {
                     *done = self.mcp_eval_poll(*side, *id).map(|v| (v, 0));
-                    if done.is_some() && side.is_none() {
-                        self.game.doc.commit_pending_script_changes("Run Luau (MCP)");
-                    }
                 }
                 // Prints reach the Output a frame or two after the chunk.
                 let (v, frames) = done.as_mut()?;
@@ -1986,8 +1980,9 @@ impl Editor {
                 if *frames < 3 {
                     return None;
                 }
+                // Once, when the call is answered: one step for all it did.
                 if side.is_none() {
-                    self.game.doc.commit_pending_script_changes("Run Luau (MCP)");
+                    self.game.edit_doc_mut().commit_command_changes("Run Luau (MCP)");
                 }
                 let output = self.mcp.output.text_since(*out_from, 400);
                 let ok = v["ok"].as_bool().unwrap_or(false);
@@ -2280,8 +2275,8 @@ impl Editor {
                     None => {
                         #[cfg(not(target_arch = "wasm32"))]
                         {
-                            let _ = self.plugins.with_edit_vm(&mut self.game.doc, |rt| rustudio_player::luau_eval::forget(&rt.lua, *id));
-                            self.game.doc.commit_pending_script_changes("Run Luau (MCP)");
+                            let _ = self.plugins.with_edit_vm(self.game.edit_doc_mut(), |rt| rustudio_player::luau_eval::forget(&rt.lua, *id));
+                            self.game.edit_doc_mut().commit_command_changes("Run Luau (MCP)");
                         }
                     }
                     Some(side) if self.game.is_playing() => self.game.mcp_eval_forget(*side, *id),

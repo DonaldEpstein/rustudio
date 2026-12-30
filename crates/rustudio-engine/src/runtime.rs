@@ -7329,7 +7329,7 @@ fn set_parent_opts(
                 } else {
                     doc::Change::Parent { r, old, new: new_parent }
                 };
-                w.dm().note_script_change(c);
+                note_change(lua, &mut w, c);
             }
         }
         if replicate {
@@ -8650,7 +8650,7 @@ fn store_prop_in_world(
         (c, _) => c,
     };
     if let Some(before) = before {
-        note_prop_changes(&mut w, r, &before);
+        note_prop_changes(lua, &mut w, r, &before);
     }
     if changed {
         w.dm().mark_prop(r, key);
@@ -8936,7 +8936,7 @@ fn store_attachment_cframe_flags(
         (ch, old_xf)
     };
     if let Some(before) = before {
-        note_prop_changes(&mut w, r, &before);
+        note_prop_changes(lua, &mut w, r, &before);
     }
     if !changed {
         return Ok(());
@@ -9191,10 +9191,19 @@ fn apply_assembly_pose(w: &mut World, moves: Vec<(Ref, Xform)>) {
     }
 }
 
+/// A script's change of the edit place, for the change history.
+fn note_change(lua: &Lua, w: &mut World, c: doc::Change) {
+    if security::current(lua) == security::COMMAND {
+        w.dm().note_command_change(c);
+    } else {
+        w.dm().note_script_change(c);
+    }
+}
+
 /// The change history's record of a script's property write: every
 /// property of `r` that differs from `before` (the written one and its
 /// twins).
-pub(crate) fn note_prop_changes(w: &mut World, r: Ref, before: &rbx_dom_weak::PropMap) {
+pub(crate) fn note_prop_changes(lua: &Lua, w: &mut World, r: Ref, before: &rbx_dom_weak::PropMap) {
     let Some(inst) = w.d().dom.get_by_ref(r) else { return };
     let mut changes = Vec::new();
     for (k, nv) in inst.properties.iter() {
@@ -9208,19 +9217,19 @@ pub(crate) fn note_prop_changes(w: &mut World, r: Ref, before: &rbx_dom_weak::Pr
         }
     }
     for c in changes {
-        w.dm().note_script_change(c);
+        note_change(lua, w, c);
     }
 }
 
 /// A script's write of one property the runtime makes directly (Tags…),
 /// `old` its value before: into the change history as `store_prop` does.
-pub(crate) fn note_script_prop(w: &mut World, r: Ref, key: rbx_dom_weak::Ustr, old: Option<Variant>) {
+pub(crate) fn note_script_prop(lua: &Lua, w: &mut World, r: Ref, key: rbx_dom_weak::Ustr, old: Option<Variant>) {
     if w.mode != RunMode::Edit || !w.d().records_change(r) {
         return;
     }
     let new = w.d().dom.get_by_ref(r).and_then(|i| i.properties.get(&key).cloned());
     if new != old {
-        w.dm().note_script_change(doc::Change::Prop { r, name: key, old, new });
+        note_change(lua, w, doc::Change::Prop { r, name: key, old, new });
     }
 }
 
@@ -9291,7 +9300,7 @@ fn set_attr(lua: &Lua, r: Ref, name: &str, var: Option<Variant>) -> mlua::Result
         }
     };
     if record_edit {
-        note_script_prop(&mut w, r, key, old_prop);
+        note_script_prop(lua, &mut w, r, key, old_prop);
     }
     w.dm().mark_prop(r, key);
     w.record(RepOp::Attr(r, name.to_string()));
@@ -9436,7 +9445,7 @@ fn newindex_routed(
                     changed = true;
                     let old = std::mem::replace(&mut i.name, s.clone());
                     if rec {
-                        w.dm().note_script_change(doc::Change::Name { r, old, new: s });
+                        note_change(lua, &mut w, doc::Change::Name { r, old, new: s });
                     }
                 }
             }

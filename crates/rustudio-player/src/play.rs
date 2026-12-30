@@ -2323,6 +2323,17 @@ impl Game {
         self.play.as_mut()?.saved_doc.as_mut()
     }
 
+    /// The edit place: the one Play keeps aside, or the open document.
+    pub fn edit_doc(&self) -> &Document {
+        self.play_saved_doc().unwrap_or(&self.doc)
+    }
+
+    /// [`edit_doc`](Self::edit_doc), to change it. During Play the running
+    /// session doesn't see it; Stop brings it back, its undo steps included.
+    pub fn edit_doc_mut(&mut self) -> &mut Document {
+        self.play.as_mut().and_then(|s| s.saved_doc.as_mut()).unwrap_or(&mut self.doc)
+    }
+
     /// True when multi-client Play is running with detached OS Client windows
     /// (Main Studio window = Server; Clients 0..N-1 = separate OS windows).
     pub fn is_multi_window(&self) -> bool {

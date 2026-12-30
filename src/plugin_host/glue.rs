@@ -339,7 +339,7 @@ impl Editor {
                         self.push_log(Level::Error, err.to_string());
                     }
                 }
-                self.game.doc.commit_pending_script_changes("Command Bar");
+                self.game.doc.commit_command_changes("Command Bar");
             }
             Ok(Ok(None)) => {
                 // Command yielded (e.g. task.wait); poll it on subsequent frames.
@@ -379,7 +379,7 @@ impl Editor {
                         }
                     }
                     if side.is_none() && !self.game.is_playing() {
-                        self.game.doc.commit_pending_script_changes("Command Bar");
+                        self.game.doc.commit_command_changes("Command Bar");
                     }
                 }
                 None => self.command_evals.push((side, id)),

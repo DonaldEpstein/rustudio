@@ -1157,4 +1157,65 @@ mod tests {
         assert!(!res.is_error, "{res:?}");
         assert!(!ed.game.is_playing(), "Play is over");
     }
+
+    fn app(ctx: &egui::Context) -> crate::app::RustudioApp {
+        crate::app::RustudioApp::new_in(ctx, None, None, None, crate::app::Harness::test_empty(), false)
+    }
+
+    /// A call's answer, frames running until it is there.
+    fn call(ed: &mut crate::app::Editor, ctx: &egui::Context, tool: &str, args: J) -> Result<J, String> {
+        let r = match ed.mcp_call(ctx, tool, &args) {
+            Step::Done(r) => r,
+            Step::Wait(mut op, _) => {
+                let end = Instant::now() + Duration::from_secs(30);
+                loop {
+                    if let Some(r) = ed.mcp_poll(&mut op, ctx) {
+                        break r;
+                    }
+                    assert!(Instant::now() < end, "{tool} never answered");
+                    ed.play_tick(ctx, 1.0 / 60.0);
+                    ed.plugin_tick(1.0 / 60.0);
+                }
+            }
+        };
+        let text = r.content[0]["text"].as_str().unwrap().to_string();
+        if r.is_error { Err(text) } else { Ok(serde_json::from_str(&text).unwrap_or(J::String(text))) }
+    }
+
+    fn part(ed: &mut crate::app::Editor, name: &str) -> rbx_dom_weak::types::Ref {
+        let ws = ed.game.doc.workspace().unwrap();
+        ed.game.doc.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part").with_name(name))
+    }
+
+    #[test]
+    fn luau_adds_one_undo_step_and_none_when_it_only_reads() {
+        use rbx_dom_weak::types::Variant;
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let ed = &mut app.ed;
+        let p = part(ed, "P");
+        // A plugin's change, waiting for the plugin's own waypoint.
+        ed.plugins
+            .with_edit_vm(&mut ed.game.doc, |rt| {
+                rustudio_player::luau_eval::start(&rt.lua, "workspace.P.Transparency = 0.25", 1, rustudio_engine::runtime::security::PLUGIN_IDENT)
+            })
+            .unwrap()
+            .unwrap();
+        let steps = ed.game.doc.undo_len();
+        for code in ["return workspace.P.Transparency", "task.wait() return #game:GetDescendants()"] {
+            call(ed, &ctx, "run_luau", json!({ "code": code })).unwrap();
+            assert_eq!(ed.game.doc.undo_len(), steps, "{code}");
+        }
+        // One step, also for what it does after a wait and after it returned.
+        let code = "local p = workspace.P task.delay(0, function() p.Reflectance = 0.5 end) p.Anchored = true task.wait() p.Name = 'Q'";
+        call(ed, &ctx, "run_luau", json!({ "code": code })).unwrap();
+        assert_eq!(ed.game.doc.undo_len(), steps + 1);
+        assert_eq!(ed.game.doc.prop(p, "Reflectance"), Some(Variant::Float32(0.5)));
+        call(ed, &ctx, "undo", json!({})).unwrap();
+        let doc = &ed.game.doc;
+        assert_eq!(doc.dom.get_by_ref(p).unwrap().name, "P");
+        assert_ne!(doc.prop(p, "Anchored"), Some(Variant::Bool(true)));
+        assert_ne!(doc.prop(p, "Reflectance"), Some(Variant::Float32(0.5)));
+    }
+
 }

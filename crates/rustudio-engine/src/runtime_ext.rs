@@ -5655,7 +5655,7 @@ fn set_tags(lua: &Lua, r: Ref, tags: Vec<String>) -> mlua::Result<()> {
             .insert(ustr("Tags"), Variant::Tags(Tags::from(tags)));
     }
     // (A plugin's tag edit is in the change history: Studio undoes it.)
-    crate::runtime::note_script_prop(&mut w, r, ustr("Tags"), old);
+    crate::runtime::note_script_prop(lua, &mut w, r, ustr("Tags"), old);
     w.dm().mark_prop(r, ustr("Tags"));
     Ok(())
 }
@@ -11475,7 +11475,7 @@ fn bulk_move_to(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
                 (parent, before_xf)
             };
             if let Some(before_props) = before_props {
-                note_prop_changes(&mut w, r, &before_props);
+                note_prop_changes(lua, &mut w, r, &before_props);
             }
             w.dm().mark_part_cframe(r, parent, k_cf, &mut parent_cache);
             if record_rep {
