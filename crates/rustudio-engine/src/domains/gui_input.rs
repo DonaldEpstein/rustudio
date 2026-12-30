@@ -918,7 +918,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             for (added, inst) in crate::runtime::take_class_events(lua, id)? {
                 let e = lua.create_table()?;
                 e.raw_set(1, added)?;
-                e.raw_set(2, inst)?;
+                e.raw_set(2, crate::runtime::inst_value(lua, inst)?)?;
                 out.raw_push(e)?;
             }
             Ok(out)

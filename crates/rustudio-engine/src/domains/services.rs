@@ -4487,7 +4487,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 w.events.push((
                     Ref::none(),
                     rbx_dom_weak::ustr("\0col"),
-                    vec![kind_v, id_v, inst, extra],
+                    vec![kind_v, id_v, inst, extra].into(),
                     seq,
                     depth,
                 ));
@@ -5024,10 +5024,9 @@ fn fire_sync(lua: &Lua, r: Ref, name: &str, args: Vec<Value>) {
     let (funcs, waiters) = {
         let Ok(mut s) = signals(lua) else { return };
         let funcs: Vec<(Function, u8, Option<Ref>)> =
-            s.conns.get(&key).map(|v| v.iter().map(|c| (c.func.clone(), c.ident, c.owner)).collect()).unwrap_or_default();
+            s.conns.get(&key).map(|v| v.iter().filter_map(|c| Some((c.func(lua).ok()?, c.ident, c.owner))).collect()).unwrap_or_default();
         s.remove_connections(&key, false, |c| c.once);
-        let waiters: Vec<mlua::Thread> = s.take_waiters(&key, u64::MAX).into_iter().map(|(_, t)| t).collect();
-        (funcs, waiters)
+        (funcs, s.take_waiters(&key, u64::MAX))
     };
     for (f, ident, owner) in funcs {
         match lua.create_thread(f) {
@@ -5039,8 +5038,8 @@ fn fire_sync(lua: &Lua, r: Ref, name: &str, args: Vec<Value>) {
             Err(e) => report(lua, &e),
         }
     }
-    for th in waiters {
-        resume(lua, &th, args.clone());
+    for (_, th) in waiters {
+        crate::runtime::signal_timing::resume_waiter(lua, &th, args.clone());
     }
 }
 
@@ -5159,12 +5158,12 @@ pub fn note_collection_event(lua: &Lua, kind: &str, r: Ref, prop: Option<&str>) 
             w.events.iter().rposition(|e| {
                 e.0 == r
                     && e.1 == changed
-                    && matches!((e.2.first(), prop), (Some(Value::String(s)), Some(p)) if s.as_bytes() == p.as_bytes())
+                    && matches!((e.2.values().first(), prop), (Some(Value::String(s)), Some(p)) if s.as_bytes() == p.as_bytes())
             })
         } else {
             None
         };
-        let ev = (Ref::none(), rbx_dom_weak::ustr("\0col"), vec![kind_v, Value::Integer(0), inst_v, prop_v, parent_v], seq, depth);
+        let ev = (Ref::none(), rbx_dom_weak::ustr("\0col"), vec![kind_v, Value::Integer(0), inst_v, prop_v, parent_v].into(), seq, depth);
         match at {
             Some(i) => w.events.insert(i, ev),
             None => w.events.push(ev),

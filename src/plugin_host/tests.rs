@@ -2909,3 +2909,49 @@ fn scale_plugin_converts_offsets_once() {
     }
     assert_eq!(out, want, "{out:#?}");
 }
+
+/// An edit of more instances than `mech::EDIT_SIGNAL_BATCH`: plugins hear
+/// each change once, in order, and the engine keeps none of the values.
+#[test]
+fn a_large_edit_is_heard_once_and_keeps_no_references() {
+    temp_data();
+    let mut doc = Document::new_place();
+    let ws = doc.workspace().unwrap();
+    let mut h = PluginHost::default();
+    h.load(source(
+        "Large",
+        r#"
+        local added, renamed, removed, wrong = 0, 0, 0, 0
+        workspace.DescendantAdded:Connect(function(i)
+            added += 1
+            if i.Name ~= tostring(added) then wrong += 1 end
+            i:GetPropertyChangedSignal("Name"):Connect(function() renamed += 1 end)
+            i:WaitForChild("Never", 0.05)
+        end)
+        workspace.DescendantRemoving:Connect(function() removed += 1 end)
+        while true do
+            task.wait()
+            if added > 0 then print("seen", added, renamed, removed, wrong) end
+        end
+        "#,
+    ))
+    .unwrap();
+    frames(&mut h, &mut doc, 5);
+    lines(&mut h);
+    let before = rustudio_engine::runtime::live_refs(h.edit_lua().unwrap());
+    let n = rustudio_core::mech::EDIT_SIGNAL_BATCH + 10;
+    let made: Vec<_> = (1..=n).map(|i| doc.insert(ws, InstanceBuilder::new("Folder").with_name(i.to_string()))).collect();
+    frames(&mut h, &mut doc, 1);
+    let held = rustudio_engine::runtime::live_refs(h.edit_lua().unwrap());
+    assert!(held <= before + 20, "{before} references before, {held} while {n} instances are listened to");
+    for &r in &made {
+        doc.rename(r, "Renamed");
+    }
+    frames(&mut h, &mut doc, 2);
+    doc.remove(&made);
+    frames(&mut h, &mut doc, 10);
+    let out = lines(&mut h);
+    assert_eq!(out.last().unwrap(), &format!("seen {n} {n} {n} 0"), "{:?}", out.first());
+    let after = rustudio_engine::runtime::live_refs(h.edit_lua().unwrap());
+    assert!(after <= before + 20, "{before} references before, {after} after");
+}

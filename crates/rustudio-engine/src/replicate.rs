@@ -1467,10 +1467,10 @@ fn gather_moved(client: &Runtime, map: &RepMap, below: &[(Ref, Ref)], mut subtre
                 .unwrap_or_default();
             for a in ancestors {
                 for &g in &gone {
-                    client.fire(a, "DescendantRemoving", vec![client.inst(g)]);
+                    client.fire_instance(a, rustudio_core::ukey!("DescendantRemoving"), g);
                 }
             }
-            client.fire(old, "ChildRemoved", vec![client.inst(d)]);
+            client.fire_instance(old, rustudio_core::ukey!("ChildRemoved"), d);
         }
         if let Some(mut w) = client.world_mut() {
             w.dm().dom.transfer_within(d, dp);

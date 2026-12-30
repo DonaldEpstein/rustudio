@@ -1190,7 +1190,7 @@ mod tests {
                 let root = w.d().dom.root_ref();
                 let key = rustudio_core::ukey!("DescendantAdded");
                 for _ in 0..WEB_SOCIAL_EVENT_BACKLOG_LIMIT {
-                    w.events.push((root, key, Vec::new(), 0, 0));
+                    w.events.push((root, key, crate::runtime::EventArgs::none(), 0, 0));
                 }
             } else {
                 remaining2.push(id);

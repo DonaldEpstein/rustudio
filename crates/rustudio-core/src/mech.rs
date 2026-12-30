@@ -708,6 +708,7 @@ pub const THUMB_PENDING_RETRIES: u32 = 5; // an rbxthumb:// thumbnail the API re
 pub const THUMB_PENDING_WAIT_S: f32 = 1.0; // first wait before asking again, doubling each time (estimated)
 pub const PLUGIN_ICON_BATCH_WAIT_MS: u64 = 500; // maximum wait for other icon downloads before requesting thumbnails (estimated)
 pub const JOURNAL_READER_LAG: usize = 200_000; // journal entries a reader may fall behind before it must rebuild
+pub const EDIT_SIGNAL_BATCH: usize = 4096; // editor changes whose plugin signals queue before their handlers run (estimated)
 pub const WATER_COLOR_DEFAULT: [u8; 3] = [12, 84, 92]; // Terrain.WaterColor default
 pub const WATER_TRANSPARENCY_DEFAULT: f32 = 0.3; // Terrain.WaterTransparency default
 pub const WATER_REFLECTANCE_DEFAULT: f32 = 1.0; // Terrain.WaterReflectance default
