@@ -1196,6 +1196,11 @@ fn copy_subtree_with_index(
         .map(|k| (*k, c))
         .collect();
     while let Some((s, cp)) = queue.pop() {
+        // One the client has already is moved, not copied: into a container made in
+        // the same step it comes with a move of its own, which follows.
+        if map.s2c.contains_key(&s) {
+            continue;
+        }
         if !map.hidden.is_empty() && map.hidden.contains_key(&s) {
             map.reentering.push((s, cp));
             continue;
@@ -5315,6 +5320,37 @@ mod tests {
         sync(&s, &c, &mut map, false);
         assert!(!apart(&c));
         c.lua.load(r#"assert(#a:GetTouchingParts() == 1, "they collide")"#).exec().unwrap();
+    }
+
+    /// An instance the server moves into a container it made in the same step stays
+    /// the one the client has, with what the client changed on it, as observed in
+    /// Studio 0.751. (It arrived a second time with the container.)
+    #[test]
+    fn a_move_into_a_new_container_keeps_the_clients_instance() {
+        for (what, filler) in [("small", 0), ("in pieces", PIECE + 8)] {
+            let (s, c, mut map) = pair();
+            s.lua.load("local p = Instance.new('Part') p.Name = 'Door' p.Parent = workspace").exec().unwrap();
+            sync(&s, &c, &mut map, false);
+            c.lua.load("mine = workspace.Door mine.CanCollide = false").exec().unwrap();
+            s.lua.load(format!(r#"
+                local f = Instance.new('Folder') f.Name = 'New'
+                for i = 1, {filler} do Instance.new('Folder', f) end
+                local inner = Instance.new('Model') inner.Name = 'Inner' inner.Parent = f
+                f.Parent = workspace
+                workspace.Door.Parent = inner
+            "#)).exec().unwrap();
+            for _ in 0..8 {
+                sync(&s, &c, &mut map, true);
+            }
+            let left: String = c.lua.load(r#"
+                local at = {}
+                for _, i in workspace:GetDescendants() do
+                    if i.Name == "Door" then table.insert(at, `{i.Parent.Name} {i.CanCollide} {i == mine}`) end
+                end
+                return table.concat(at, ", ")
+            "#).eval().unwrap();
+            assert_eq!(left, "Inner false true", "{what}");
+        }
     }
 
     /// Attributes replicate one name at a time: client-local attributes
