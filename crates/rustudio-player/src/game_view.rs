@@ -665,7 +665,9 @@ fn release_client_buttons(win: &mut crate::play::ClientWindowState) {
 
 // Touch generates a synthetic pointer jump to the new finger. Touch look
 // already receives that finger's motion, so never feed it to mouse look.
-fn locked_mouse_motion(events: &[egui::Event], pointer_delta: Vec2) -> Vec2 {
+// A Confined grab puts the cursor back every frame, which comes back as a
+// pointer move of its own: only raw motion counts then.
+fn locked_mouse_motion(events: &[egui::Event], pointer_delta: Vec2, confined: bool) -> Vec2 {
     let mut raw = None;
     let mut moved = false;
     let mut touch = false;
@@ -677,7 +679,7 @@ fn locked_mouse_motion(events: &[egui::Event], pointer_delta: Vec2) -> Vec2 {
             _ => {}
         }
     }
-    raw.unwrap_or(if moved && !touch { pointer_delta } else { Vec2::ZERO })
+    raw.unwrap_or(if moved && !touch && !confined { pointer_delta } else { Vec2::ZERO })
 }
 
 #[test]
@@ -685,12 +687,41 @@ fn first_person_tap_cannot_rotate_the_mouse_camera() {
     use egui::Event;
     let jump = Vec2::new(500., 300.);
     let mut events = vec![Event::PointerMoved(jump.to_pos2())];
-    assert_eq!(locked_mouse_motion(&events, jump), jump);
+    assert_eq!(locked_mouse_motion(&events, jump, false), jump);
     events.push(Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
         phase: egui::TouchPhase::Start, pos: jump.to_pos2(), force: None });
-    assert_eq!(locked_mouse_motion(&events, jump), Vec2::ZERO);
+    assert_eq!(locked_mouse_motion(&events, jump, false), Vec2::ZERO);
     events.push(Event::MouseMoved(Vec2::X));
-    assert_eq!(locked_mouse_motion(&events, jump), Vec2::X);
+    assert_eq!(locked_mouse_motion(&events, jump, false), Vec2::X);
+}
+
+// Windows and X11 can't lock the cursor, so it is put back every frame.
+#[test]
+fn putting_a_confined_cursor_back_does_not_turn_the_camera_back() {
+    use egui::Event;
+    let mut game = Game::new(None);
+    game.start_play_joined();
+    game.show_core_gui = false;
+    game.grab_use_confined = true;
+    game.play.as_mut().unwrap().mouse_behavior = 2;
+    let ctx = egui::Context::default();
+    let at = Pos2::new(120.0, 100.0);
+    let mut frame = |delta: Vec2, events: Vec<Event>| {
+        ctx.run_ui(egui::RawInput { focused: true, events, ..Default::default() }, |ui| {
+            let resp = ui.allocate_rect(ui.max_rect(), egui::Sense::click_and_drag());
+            game.update_game_mouse(&ctx, &resp, delta, &[]);
+        })
+        .textures_delta
+        .clear();
+        std::mem::take(&mut game.play.as_mut().unwrap().mouse_delta)
+    };
+    for _ in 0..3 {
+        frame(Vec2::ZERO, vec![Event::PointerMoved(at)]);
+    }
+    let step = Vec2::new(2.0, 0.0);
+    let turned = frame(step, vec![Event::MouseMoved(step), Event::PointerMoved(at + step)]);
+    assert!(turned.x > 0.0);
+    assert_eq!(frame(-step, vec![Event::PointerMoved(at)]), glam::Vec2::ZERO);
 }
 
 #[test]
@@ -1253,7 +1284,8 @@ impl Game {
         } else if raw_only {
             raw_mouse_delta(ctx).unwrap_or(Vec2::ZERO)
         } else {
-            ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta))
+            let confined = self.game_grab.as_ref().is_some_and(|g| g.confined);
+            ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta, confined))
         };
         // With the virtual mouse enabled a finger also moves egui's
         // compatibility pointer. Sending MouseMovement after Touch would
@@ -1405,7 +1437,8 @@ impl Game {
             };
             if allow_mouse && !free_for_ui {
                 if grab_ready && win.mouse_behavior != 0 {
-                    let d = ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta));
+                    let confined = win.game_grab.as_ref().is_some_and(|g| g.confined);
+                    let d = ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta, confined));
                     win.pending_mouse_delta += glam::Vec2::new(d.x * scale, d.y * scale);
                     if d != Vec2::ZERO {
                         win.pending_mouse_moved = true;
@@ -1539,7 +1572,8 @@ impl Game {
                 let d = if raw_only {
                     raw_mouse_delta(ctx).unwrap_or(Vec2::ZERO)
                 } else {
-                    ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta))
+                    let confined = self.game_grab.as_ref().is_some_and(|g| g.confined);
+                    ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta, confined))
                 };
                 if let Some(s) = self.play.as_mut() {
                     s.mouse_delta += glam::Vec2::new(d.x * scale, d.y * scale);
@@ -7494,7 +7528,8 @@ impl Game {
                 let d = if grabbed && first {
                     Vec2::ZERO
                 } else if grabbed && !already_captured_mouse {
-                    ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta))
+                    let confined = win.game_grab.as_ref().is_some_and(|g| g.confined);
+                    ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta, confined))
                 } else {
                     Vec2::ZERO
                 };
