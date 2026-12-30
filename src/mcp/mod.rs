@@ -354,6 +354,15 @@ impl Op {
             _ => false,
         }
     }
+
+    /// When the next picture is wanted for it, on the harness clock.
+    fn next_picture(&self) -> Option<f64> {
+        match self {
+            Op::Eval { .. } | Op::Play { .. } | Op::Input { .. } => None,
+            Op::Advance(a) => a.next_picture(),
+            _ => Some(0.0),
+        }
+    }
 }
 
 /// The wall time a call may take that lets the game go on for `game` seconds,
@@ -1013,6 +1022,23 @@ impl crate::app::Editor {
         }
         self.set_still(!self.mcp.pending.iter().any(|p| p.op.needs_time()));
         true
+    }
+
+    /// Whether anyone will see the next frame of a run in simulated time: a
+    /// picture is taken of it, or is due so soon after that it is drawn to
+    /// have the view ready.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn next_frame_seen(&self) -> bool {
+        const STEPS: f64 = 3.5;
+        let run = &self.harness.run;
+        let (Some(dt), Some(now)) = (rustudio_core::sim_clock::dt_f64(), run.seconds()) else { return true };
+        if self.still || !self.game.is_playing() || run.bench.is_some() || run.profile.is_some() || self.harness.selftest.is_some() {
+            return true;
+        }
+        let Ok(shot) = run.next_picture() else { return true };
+        let film = self.harness.record.as_ref().map(|r| r.next_picture());
+        let calls = self.mcp.pending.iter().filter_map(|p| p.op.next_picture());
+        calls.chain(shot).chain(film).any(|at| at <= now + STEPS * dt)
     }
 
     /// A still frame draws the game as it is: no clock moves and Play doesn't

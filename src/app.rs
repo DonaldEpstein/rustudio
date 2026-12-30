@@ -6728,11 +6728,16 @@ impl RustudioApp {
     }
 
     /// Before a frame of a run without a window: a run MCP drives may wait
-    /// here for its next call. False ends the run.
+    /// here for its next call. `wanted`: a picture of the frame is asked for.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn before_offscreen(&mut self, ctx: &egui::Context) -> bool {
+    pub fn before_offscreen(&mut self, ctx: &egui::Context, wanted: bool) -> crate::offscreen::Next {
         self.watchdog.hidden();
-        self.ed.mcp_hold(ctx)
+        if !self.ed.mcp_hold(ctx) {
+            return crate::offscreen::Next::End;
+        }
+        let seen = wanted || self.ed.next_frame_seen();
+        self.ed.game.unseen = !seen;
+        if seen { crate::offscreen::Next::Seen } else { crate::offscreen::Next::Unseen }
     }
 
     /// One frame, in eframe's window or offscreen (src/offscreen.rs).

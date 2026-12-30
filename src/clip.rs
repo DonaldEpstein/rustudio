@@ -436,6 +436,11 @@ mod film {
             self.save.prepare()
         }
 
+        /// When the next picture is wanted, on the harness clock.
+        pub(crate) fn next_picture(&self) -> f64 {
+            if self.clip.is_some() { 0.0 } else { self.start }
+        }
+
         /// One frame at `now`; true once every picture is back.
         pub(crate) fn tick(&mut self, ctx: &egui::Context, now: f64) -> Result<bool, String> {
             // (the same hundredth of a frame as `due`)

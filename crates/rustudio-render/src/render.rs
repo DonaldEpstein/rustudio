@@ -13921,6 +13921,16 @@ impl Renderer {
         self.render_with_culling(rs, size, frame, fx, CullOff::now())
     }
 
+    /// In place of `render_with_effects` for a frame nobody will see: what
+    /// goes on from frame to frame still does.
+    pub fn skip_frame(&mut self, rs: &egui_wgpu::RenderState, water: crate::water::WaterLook) {
+        self.water_clock.advance(water);
+        self.finish_frame(rs);
+        self.pool.flush();
+        self.material_uploads = 0;
+        self.tick_material_cooldown();
+    }
+
     fn render_with_culling(
         &mut self,
         rs: &egui_wgpu::RenderState,

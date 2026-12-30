@@ -151,6 +151,17 @@ impl RunHarness {
         }
     }
 
+    /// The harness clock's time of the next `--shots` / `--shot-after` picture.
+    /// Err: it is counted in frames.
+    pub fn next_picture(&self) -> Result<Option<f64>, ()> {
+        let at = if self.shots.is_empty() { self.shot_after } else { self.shots.get(self.shot_next).copied() };
+        match at {
+            _ if self.screenshot.is_none() => Ok(None),
+            None if self.shots.is_empty() => Err(()),
+            at => Ok(at.map(f64::from)),
+        }
+    }
+
     /// Seconds since start, holds included.
     pub fn unheld_now(&self) -> f32 {
         rustudio_core::sim_clock::since(self.started).as_secs_f32()

@@ -26,6 +26,14 @@ use std::time::{Duration, Instant};
 
 use egui_wgpu::wgpu;
 
+/// What the next frame is for (`run`'s `before`).
+pub enum Next {
+    Seen,
+    /// No picture is taken of it: it runs and isn't drawn.
+    Unseen,
+    End,
+}
+
 pub struct Options {
     /// The window in logical points (`--window WxH`).
     pub size: [u32; 2],
@@ -136,8 +144,8 @@ pub fn run<A: eframe::App>(
     config: egui_wgpu::WgpuConfiguration,
     opts: Options,
     make: impl FnOnce(&egui::Context, Option<egui_wgpu::RenderState>) -> A,
-    // Before each frame: may wait; false ends the run.
-    mut before: impl FnMut(&mut A, &egui::Context) -> bool,
+    // Before each frame: may wait. The bool: a picture of it is wanted.
+    mut before: impl FnMut(&mut A, &egui::Context, bool) -> Next,
     mut draw: impl FnMut(&mut A, &mut egui::Ui),
     mut skips_wait: impl FnMut(&mut A) -> bool,
 ) -> i32 {
@@ -174,11 +182,16 @@ pub fn run<A: eframe::App>(
     let period = Duration::from_secs_f64(1.0 / hz);
     let mut next = Instant::now();
     let mut events: Vec<egui::Event> = vec![egui::Event::WindowFocused(true)];
+    let mut owed = Vec::new();
     loop {
-        if !before(&mut app, &ctx) {
-            app.on_exit();
-            return 0;
-        }
+        let seen = match before(&mut app, &ctx, !owed.is_empty()) {
+            Next::Seen => true,
+            Next::Unseen => false,
+            Next::End => {
+                app.on_exit();
+                return 0;
+            }
+        };
         let egui_time = rustudio_core::sim_clock::since(start).as_secs_f64();
         let mut raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, points)),
@@ -218,7 +231,7 @@ pub fn run<A: eframe::App>(
         // there is nothing to apply it to without one)
         let mut textures_delta = std::mem::take(&mut out.textures_delta);
         let mut close = false;
-        let mut shots = Vec::new();
+        let mut shots = std::mem::take(&mut owed);
         for (_, v) in out.viewport_output.iter() {
             for c in &v.commands {
                 match c {
@@ -229,7 +242,24 @@ pub fn run<A: eframe::App>(
             }
         }
         let ppp = out.pixels_per_point;
-        if let (Some(rs), Some(t)) = (rs.as_ref(), frame.as_ref()) {
+        if let Some(rs) = rs.as_ref().filter(|_| !seen) {
+            let mut renderer = rs.renderer.write();
+            for (id, deltas) in &textures_delta.set {
+                for delta in deltas {
+                    renderer.update_texture(&rs.device, &rs.queue, *id, delta);
+                }
+            }
+            for id in &textures_delta.free {
+                renderer.free_texture(id);
+            }
+            drop(renderer);
+            rustudio_render::render_thread::wait();
+            // (what was written to the GPU goes there, not into a pile)
+            rs.queue.submit([]);
+            let _ = rs.device.poll(wgpu::PollType::Poll);
+            // A script's or a plugin's picture is of the next frame.
+            owed = shots;
+        } else if let (Some(rs), Some(t)) = (rs.as_ref(), frame.as_ref()) {
             let jobs = ctx.tessellate(out.shapes, ppp);
             let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: size, pixels_per_point: ppp };
             // (egui shows the viewport texture the frame drew: its commands

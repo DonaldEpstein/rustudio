@@ -167,6 +167,9 @@ What differs from real time:
   (`--rtt` adds some). Bugs of the threaded Play don't show.
 - Pictures are at full quality. In real time the automatic graphics quality
   follows the frame times, so a glow or a shadow can differ.
+- Without a window, frames that no picture is taken of are not drawn. Scripts,
+  GUI layout, cameras and `RenderStepped` run in them all the same. A picture a
+  script asks for (CaptureService) is of the frame after.
 - Heavy frames don't slow the game down. Use real time or `--bench` for
   performance and stutter.
 

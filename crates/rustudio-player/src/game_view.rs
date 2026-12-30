@@ -4557,6 +4557,18 @@ impl Game {
                 ctx.request_repaint();
             }
         }
+        let water = rustudio_render::water::WaterLook {
+            time: env_capture_water_time().unwrap_or_else(|| rustudio_core::sim_clock::since(started).as_secs_f32()),
+            ..self.water_waves
+        };
+        // (what the environment probe does a part a frame needs those frames)
+        if self.unseen && probe.as_ref().is_none_or(|p| p.tasks.is_empty() && !p.swap) {
+            if let (Some(r), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
+                r.skip_frame(rs, water);
+                self.viewport_drawn = true;
+                return;
+            }
+        }
         let hl_glass = self.highlighted_glass_refs();
         self.collect_viewport_adornments_into();
         let vp_render = rustudio_core::bench::scope("vp_render");
@@ -4581,10 +4593,7 @@ impl Game {
                         sun_cascades,
                         lines: &lines,
                         sky: self.cam.ortho.is_none(),
-                        water: rustudio_render::water::WaterLook {
-                            time: env_capture_water_time().unwrap_or_else(|| rustudio_core::sim_clock::since(started).as_secs_f32()),
-                            ..self.water_waves
-                        },
+                        water,
                         clouds: quality.is_none_or(|p| p.clouds())
                             .then(|| rustudio_render::clouds::look(&self.doc)).flatten(),
                         probe,
@@ -5088,13 +5097,13 @@ impl Game {
     pub fn finish_view_gui(&mut self, ctx: &egui::Context, rect: Rect, dt: f32) {
         let has_pending = self.renderer.as_ref().is_some_and(|r| r.has_pending_frame());
         let step_dt = self.fixed_dt.unwrap_or(dt);
+        let ff = if has_pending || self.unseen { self.forcefield_draws() } else { Vec::new() };
+        if !ff.is_empty() {
+            self.forcefield_clock += step_dt.clamp(0.0, 0.1);
+            ctx.request_repaint();
+        }
         // SurfaceGuis / BillboardGuis behind the world stay behind it (round 23).
         if has_pending {
-            let ff = self.forcefield_draws();
-            if !ff.is_empty() {
-                self.forcefield_clock += step_dt.clamp(0.0, 0.1);
-                ctx.request_repaint();
-            }
             let mut hl = self.highlight_draws();
             let place_highlights = hl.len();
             if !self.extra_highlights.is_empty() {

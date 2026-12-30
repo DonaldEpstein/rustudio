@@ -50,6 +50,11 @@ impl Advance {
     pub(super) fn needs_time(&self) -> bool {
         self.going
     }
+
+    /// When the next picture is wanted, on the harness clock.
+    pub(super) fn next_picture(&self) -> Option<f64> {
+        if self.clip.is_some() { Some(0.0) } else { self.shots.last().map(|at| self.from + at) }
+    }
 }
 
 impl Editor {
