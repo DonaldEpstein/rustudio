@@ -593,6 +593,7 @@ impl PendingClientInput {
                 .into_iter()
                 .filter_map(|(p, btn)| game.resolve_play_pointer(p).click.map(|(r, at)| (r, at, btn)))
                 .collect::<Vec<_>>();
+            let detector_buttons = game.resolve_detector_buttons(frame.events.detector_buttons);
             let s = game.play.as_mut().unwrap();
             let p = &mut s.game;
             if pointer.is_some() {
@@ -600,6 +601,7 @@ impl PendingClientInput {
             }
             p.input.clicks.extend(frame.events.clicks);
             p.input.clicks.extend(ray_clicks);
+            p.input.detector_buttons.extend(detector_buttons);
             p.input.buttons.extend(frame.events.buttons);
             p.input.chat.extend(frame.events.chat);
             p.input.slots.extend(frame.events.slots);

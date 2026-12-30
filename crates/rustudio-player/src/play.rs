@@ -8968,11 +8968,13 @@ impl Game {
                         .map(|(r, at)| (r, at, button))
                 })
                 .collect::<Vec<_>>();
+            let detector_buttons = self.resolve_detector_buttons(events.detector_buttons);
             if let Some(s) = self.play.as_mut() {
                 let p = &mut s.game;
                 p.input.pointer = pointer;
                 p.input.clicks.extend(events.clicks);
                 p.input.clicks.extend(ray_clicks);
+                p.input.detector_buttons.extend(detector_buttons);
                 p.input.buttons.extend(events.buttons);
                 p.input.chat.extend(events.chat);
                 p.input.slots.extend(events.slots);

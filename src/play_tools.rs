@@ -1367,7 +1367,7 @@ mod tests {
         t.popped = true;
         t.click(Some(1), VIEW.center());
         let w = &t.app.ed.game.play.as_ref().unwrap().client_windows[1];
-        assert!(!w.on_root_window && !w.pending_input.ray_clicks.is_empty(), "the game's click");
+        assert!(!w.on_root_window && !w.pending_input.detector_buttons.is_empty(), "the game's click");
         t.tick(1);
 
         t.ed().tool = Tool::Move;
@@ -1376,7 +1376,7 @@ mod tests {
         assert_eq!(t.doc(Some(1)).selection, [part]);
         assert_eq!(t.outlined(Some(1)), [part]);
         let w = &t.app.ed.game.play.as_ref().unwrap().client_windows[1];
-        assert!(w.pending_input.ray_clicks.is_empty() && w.pending_input.buttons.is_empty(), "the tool's click");
+        assert!(w.pending_input.detector_buttons.is_empty() && w.pending_input.buttons.is_empty(), "the tool's click");
         let (from, to) = t.x_arrow(Some(1));
         t.drag(Some(1), from, to);
         t.script_x_is_moved(Some(1), true);
@@ -1491,7 +1491,7 @@ mod tests {
             t.click(Some(0), on_button);
             let games = tool == Tool::None;
             let w = &t.app.ed.game.play.as_ref().unwrap().client_windows[0];
-            assert_eq!(!w.pending_input.ray_clicks.is_empty(), games, "{tool:?}: ClickDetectors");
+            assert_eq!(w.pending_input.detector_buttons.iter().any(|&(_, b, _)| b == 1), games, "{tool:?}: ClickDetectors");
             assert_eq!(w.pending_input.buttons.iter().any(|&(b, _)| b == 1), games, "{tool:?}: Tools, Mouse");
             assert_eq!(w.pending_uis_mouse.iter().any(|&(b, ..)| b == 1), games, "{tool:?}: UserInputService");
             assert_eq!(pressed_gui(w), games, "{tool:?}: GuiButtons");

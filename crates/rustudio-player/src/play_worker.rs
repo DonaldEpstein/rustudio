@@ -2663,11 +2663,13 @@ impl Input {
             let ray_clicks = self.events.ray_clicks.into_iter()
                 .filter_map(|(pointer, button)| game.resolve_play_pointer(pointer).click.map(|(r, at)| (r, at, button)))
                 .collect::<Vec<_>>();
+            let detector_buttons = game.resolve_detector_buttons(self.events.detector_buttons);
             if let Some(s) = game.play.as_mut() {
                 let p = &mut s.game;
                 p.input.pointer = pointer;
                 p.input.clicks.extend(self.events.clicks);
                 p.input.clicks.extend(ray_clicks);
+                p.input.detector_buttons.extend(detector_buttons);
                 p.input.buttons.extend(self.events.buttons);
                 p.input.chat.extend(self.events.chat);
                 p.input.slots.extend(self.events.slots);
@@ -2699,12 +2701,14 @@ impl Input {
         let ray_clicks = self.events.ray_clicks.into_iter()
             .filter_map(|(pointer, button)| game.resolve_play_pointer(pointer).click.map(|(r, at)| (r, at, button)))
             .collect::<Vec<_>>();
+        let detector_buttons = game.resolve_detector_buttons(self.events.detector_buttons);
 
         if let Some(s) = game.play.as_mut() {
             let p = &mut s.game;
             p.input.pointer = pointer;
             p.input.clicks.extend(self.events.clicks);
             p.input.clicks.extend(ray_clicks);
+            p.input.detector_buttons.extend(detector_buttons);
             p.input.buttons.extend(self.events.buttons);
             p.input.chat.extend(self.events.chat);
             p.input.slots.extend(self.events.slots);
