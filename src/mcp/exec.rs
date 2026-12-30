@@ -1275,7 +1275,9 @@ impl Editor {
             } else if let Some(xy) = st.get("click").and_then(|c| c.as_array()) {
                 let v: Vec<f32> = xy.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
                 let [x, y] = v[..] else { return Err(bad("click: [x, y]")) };
-                out.push((at, H::Click(x, y)));
+                let click = H::click(at, x, y);
+                until = until.max(click[1].0);
+                out.extend(click);
             } else if let Some(t) = s(st, "type") {
                 out.push((at, H::Text(t.to_string())));
             } else if let Some(n) = num(st, "wheel") {

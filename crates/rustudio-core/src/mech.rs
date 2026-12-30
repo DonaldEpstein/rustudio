@@ -1902,3 +1902,7 @@ pub const MICROPHONE_LEASE_S: f64 = 1.0;
 pub const MICROPHONE_RETRY_S: f64 = 1.0;
 /// How often the open microphone is compared with the system's default one.
 pub const MICROPHONE_DEFAULT_CHECK_S: f64 = 2.0;
+
+/// How long a headless `--click` holds the button, about as long as a click
+/// sent through Studio's own MCP server.
+pub const HARNESS_CLICK_S: f32 = 0.1;
