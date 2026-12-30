@@ -1216,6 +1216,7 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool, all: bool) -> 
     let mut objects = Vec::new();
     let mut mesh_sizes = Vec::new();
     let mut constrained_values: Vec<(Ref, Variant)> = Vec::new();
+    let mut saved_twins: Vec<(Ref, Vec<(Ustr, Variant)>)> = Vec::new();
     let dcv_cls = crate::ukey!("DoubleConstrainedValue");
     let icv_cls = crate::ukey!("IntConstrainedValue");
     let value_upper_key = crate::ukey!("Value");
@@ -1323,6 +1324,10 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool, all: bool) -> 
                     }
                 }
             }
+            let twins = missing_saved_twins(inst);
+            if !twins.is_empty() {
+                saved_twins.push((cur, twins));
+            }
             if xml {
                 let found = untyped_text(inst);
                 if !found.is_empty() {
@@ -1357,6 +1362,7 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool, all: bool) -> 
         && objects.is_empty()
         && mesh_sizes.is_empty()
         && constrained_values.is_empty()
+        && saved_twins.is_empty()
     {
         return None;
     }
@@ -1390,6 +1396,13 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool, all: bool) -> 
     for (r, val) in constrained_values {
         if let Some(inst) = map.get(&r).and_then(|&mapped| clean.get_by_ref_mut(mapped)) {
             inst.properties.insert(value_lower_key, val);
+        }
+    }
+    for (r, twins) in saved_twins {
+        if let Some(inst) = map.get(&r).and_then(|&mapped| clean.get_by_ref_mut(mapped)) {
+            for (name, value) in twins {
+                inst.properties.insert(name, value);
+            }
         }
     }
     for r in physics_data {
@@ -7633,6 +7646,78 @@ pub fn prop_twins(
     twins
 }
 
+/// What a script's write of `name` in Edit stores besides it, so that a save
+/// has the value just written: the aliases `inst` already stores and, when
+/// `name` itself is never saved (Humanoid.Health), its saved alias.
+/// `inst` as before the write. Content properties keep their own twins in
+/// step (runtime.rs `store_prop_in_world`), and only the Properties window
+/// sets what goes with Workspace.AuthorityMode.
+pub fn twins_to_store(inst: &rbx_dom_weak::Instance, name: &str, value: &Variant) -> Vec<(&'static str, Variant)> {
+    if inst.class == "Workspace" {
+        return Vec::new();
+    }
+    let mut twins = prop_twins(inst.class.as_str(), Some(inst), name, value);
+    if twins.is_empty() {
+        return twins;
+    }
+    if name.ends_with("Content") || content_twin(name).is_some() {
+        twins.retain(|(twin, _)| twin.starts_with("TexturePack"));
+    } else if !never_saved(inst.class.as_str(), name) {
+        twins.retain(|(twin, _)| inst.properties.contains_key(&ustr(twin)));
+    }
+    twins
+}
+
+/// Whether files leave `name` out, whatever its value. (The reflection
+/// database has Lighting.ClockTime saved; Studio's files hold TimeOfDay.)
+fn never_saved(class: &str, name: &str) -> bool {
+    use rbx_reflection::{PropertyKind, PropertySerialization};
+    if (class, name) == ("Lighting", "ClockTime") {
+        return true;
+    }
+    let db = db();
+    let Some(c) = db.classes.get(class) else { return false };
+    db.superclasses_iter(c).find_map(|c| c.properties.get(name)).is_some_and(|p| {
+        matches!(p.kind, PropertyKind::Canonical { serialization: PropertySerialization::DoesNotSerialize })
+    })
+}
+
+/// Never-saved properties whose value files keep under an alias (`prop_twins`).
+const SAVED_AS_TWIN: [(&str, &str); 13] = [
+    ("Lighting", "ClockTime"),
+    ("Humanoid", "Health"),
+    ("TrussPart", "Style"),
+    ("WeldConstraint", "Enabled"),
+    ("Script", "Enabled"),
+    ("LocalScript", "Enabled"),
+    ("Sound", "Pitch"),
+    ("BodyColors", "HeadColor"),
+    ("BodyColors", "LeftArmColor"),
+    ("BodyColors", "RightArmColor"),
+    ("BodyColors", "LeftLegColor"),
+    ("BodyColors", "RightLegColor"),
+    ("BodyColors", "TorsoColor"),
+];
+
+/// The saved aliases `inst` lacks though it stores the property they stand
+/// for: one made with it (a project file's `$properties`, `create_instance`)
+/// has only the name it was given.
+fn missing_saved_twins(inst: &rbx_dom_weak::Instance) -> Vec<(Ustr, Variant)> {
+    static KEYS: std::sync::OnceLock<[(Ustr, Ustr); 13]> = std::sync::OnceLock::new();
+    let keys = KEYS.get_or_init(|| SAVED_AS_TWIN.map(|(class, name)| (ustr(class), ustr(name))));
+    let mut out = Vec::new();
+    for &(_, name) in keys.iter().filter(|(class, _)| *class == inst.class) {
+        let Some(value) = inst.properties.get(&name) else { continue };
+        // (a file without the alias reads the default)
+        if class_default(inst.class.as_str(), name.as_str()).as_ref() == Some(value) {
+            continue;
+        }
+        let twins = prop_twins(inst.class.as_str(), Some(inst), name.as_str(), value);
+        out.extend(twins.into_iter().map(|(twin, v)| (ustr(twin), v)).filter(|(twin, _)| !inst.properties.contains_key(twin)));
+    }
+    out
+}
+
 fn property_aliases(
     class: &str,
     inst: Option<&rbx_dom_weak::Instance>,
@@ -8208,6 +8293,33 @@ mod lighting_time_tests {
         assert!(d.redo().is_some());
         assert_eq!(d.prop(l, "ClockTime"), Some(Variant::Float32(9.0)));
         assert_eq!(d.prop(l, "TimeOfDay"), Some(Variant::String("09:00:00".into())));
+    }
+
+    /// A project file or `create_instance` makes an instance with the one
+    /// name it was given, which for these isn't the one files keep.
+    #[test]
+    fn a_property_files_keep_under_another_name_is_saved() {
+        use rbx_dom_weak::types::Enum;
+        let red = rbx_dom_weak::types::BrickColor::BrightRed;
+        for (class, name) in SAVED_AS_TWIN {
+            let value = match name {
+                "ClockTime" => Variant::Float32(14.5),
+                "Health" => Variant::Float32(50.0),
+                "Pitch" => Variant::Float32(2.0),
+                "Style" => Variant::Enum(Enum::from_u32(2)),
+                "Enabled" => Variant::Bool(false),
+                _ => Variant::BrickColor(red),
+            };
+            assert!(never_saved(class, name), "{class}.{name}");
+            let mut d = Document::empty();
+            let root = d.dom.root_ref();
+            d.dom.insert(root, InstanceBuilder::new(class).with_property(name, value.clone()));
+            for xml in [false, true] {
+                let loaded = Document::from_weak_dom(Document::decode(&d.encode_all(xml).unwrap()).unwrap());
+                let r = loaded.dom.descendants().find(|i| i.class == class).unwrap().referent();
+                assert_eq!(loaded.prop(r, name), Some(value.clone()), "{class}.{name} xml={xml}");
+            }
+        }
     }
 
     #[test]

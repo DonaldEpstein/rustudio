@@ -10400,8 +10400,24 @@ pub fn write_acts(class: &str, key: &str) -> bool {
 /// in [0, 24], mech::clock_time): writing either sets both.
 pub(crate) fn set_clock(lua: &Lua, r: Ref, hours: f32) -> mlua::Result<()> {
     let t = mech::clock_time(hours);
+    let text = Variant::String(mech::format_time_of_day(t));
+    // (Before the write: a place that stores no TimeOfDay reads it from
+    // ClockTime, so after it the two agree whatever was there.)
+    let changed = world(lua)?.d().prop(r, "TimeOfDay").as_ref() != Some(&text);
     store_prop(lua, r, "ClockTime", Variant::Float32(t))?;
-    store_prop(lua, r, "TimeOfDay", Variant::String(mech::format_time_of_day(t)))
+    if !changed {
+        return Ok(());
+    }
+    let key = ustr("TimeOfDay");
+    let mut w = world(lua)?;
+    let old = w.dm().dom.get_by_ref_mut(r).and_then(|i| i.properties.insert(key, text));
+    super::note_script_prop(lua, &mut w, r, key, old);
+    w.dm().mark_prop(r, key);
+    if w.side == Side::Server && w.has_peer {
+        w.record(RepOp::Prop(r, "TimeOfDay".into()));
+    }
+    drop(w);
+    super::fire_changed(lua, r, "TimeOfDay")
 }
 
 /// Lighting's hours now: ClockTime, else the saved TimeOfDay, else 14.

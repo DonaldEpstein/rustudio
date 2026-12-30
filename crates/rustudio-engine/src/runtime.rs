@@ -8583,15 +8583,24 @@ fn store_prop_in_world(
         }
     }
     let mut ref_key = key;
+    let edit = w.mode == RunMode::Edit;
+    let mut twins = Vec::new();
     let changed = {
         let Some(inst) = w.dm().dom.get_by_ref_mut(r) else {
             return Err(rt_err("the Instance no longer exists"));
         };
+        // The edit place is saved: the names files keep follow a write.
+        if edit {
+            twins = doc::twins_to_store(inst, name, &v);
+        }
         let twin = doc::screen_insets_twin(inst.class.as_str(), Some(inst), name, &v);
         let old = inst.properties.insert(key, v.clone());
         let unset = old.is_none();
         if let Some((twin, tv)) = twin {
             inst.properties.insert(ustr(twin), tv);
+        }
+        for (twin, tv) in &twins {
+            inst.properties.insert(ustr(twin), tv.clone());
         }
         if matches!(inst.class.as_str(), "DoubleConstrainedValue" | "IntConstrainedValue") {
             if name == "Value" {
@@ -8654,6 +8663,9 @@ fn store_prop_in_world(
     }
     if changed {
         w.dm().mark_prop(r, key);
+        for (twin, _) in twins {
+            w.dm().mark_prop(r, ustr(twin));
+        }
         mirror_vf_camera(&mut w, r, name);
         // (The record only when a peer takes it: no name copied per write
         // on a client or in Edit.)
@@ -21759,6 +21771,58 @@ mod tests {
             rt.step(1.0 / 60.0);
         }
         rt.leave().output
+    }
+
+    #[test]
+    fn a_saved_place_has_what_luau_set_in_edit() {
+        use rbx_dom_weak::types::Enum;
+        let saved = |d: &Document, class: &str, name: &str| {
+            let dom = rbx_binary::from_reader(&d.encode_all(false).unwrap()[..]).unwrap();
+            let i = dom.descendants().find(|i| i.class == class).unwrap();
+            i.properties.get(&ustr(name)).cloned()
+        };
+        // (class, what Luau sets, the saved name and value, what Properties set before)
+        let cases = [
+            ("Lighting", "ClockTime = 14.5", "TimeOfDay", Variant::String("14:30:00".into()), ("ClockTime", Variant::Float32(3.0))),
+            ("Lighting", "TimeOfDay = '14:30:00'", "TimeOfDay", Variant::String("14:30:00".into()), ("ClockTime", Variant::Float32(3.0))),
+            ("Humanoid", "Health = 50", "Health_XML", Variant::Float32(50.0), ("Health", Variant::Float32(30.0))),
+            ("TrussPart", "Style = Enum.Style.NoSupports", "style", Variant::Enum(Enum::from_u32(2)), ("Style", Variant::Enum(Enum::from_u32(1)))),
+        ];
+        for (class, write, name, value, (first, first_value)) in cases {
+            for edited_before in [false, true] {
+                let mut doc = Document::new_place();
+                let root = doc.dom.root_ref();
+                let r = doc.find_child(root, class).unwrap_or_else(|| {
+                    let ws = doc.workspace().unwrap();
+                    doc.insert(ws, InstanceBuilder::new(class))
+                });
+                if edited_before {
+                    doc.set_props("Before", vec![(r, ustr(first), first_value.clone())], None);
+                }
+                let before = saved(&doc, class, name);
+                let rt = Runtime::new().unwrap();
+                rt.enter(World::new(doc, RunMode::Edit));
+                rt.bind_globals().unwrap();
+                rt.lua.load(format!("game:FindFirstChildWhichIsA('{class}', true).{write}")).exec().unwrap();
+                let mut doc = rt.leave().doc.unwrap();
+                assert_eq!(saved(&doc, class, name), Some(value.clone()), "{class}.{write}, edited before: {edited_before}");
+                assert!(doc.commit_pending_script_changes("Luau"));
+                doc.undo();
+                assert_eq!(saved(&doc, class, name), before, "{class}.{write} undone, edited before: {edited_before}");
+            }
+        }
+    }
+
+    #[test]
+    fn lighting_time_fires_for_both_names() {
+        let runtime = Runtime::new().unwrap();
+        runtime.enter(World::new(Document::new_place(), RunMode::Run));
+        runtime.bind_globals().unwrap();
+        runtime.lua.load("heard = {} game.Lighting.Changed:Connect(function(p) table.insert(heard, p) end) game.Lighting.ClockTime = 9").exec().unwrap();
+        runtime.dispatch();
+        let heard: Vec<String> = runtime.lua.load("return heard").eval().unwrap();
+        assert_eq!(heard, ["ClockTime", "TimeOfDay"]);
+        runtime.leave();
     }
 
     #[test]
