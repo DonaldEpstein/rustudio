@@ -1857,6 +1857,53 @@ mod tests {
         }
     }
 
+    /// The client that owns a part throws it from rest at a floor 1 thick: it lands,
+    /// as on the server (a_part_thrown_from_rest_lands_on_a_thin_floor).
+    #[test]
+    fn a_part_its_client_throws_from_rest_lands_on_a_thin_floor() {
+        use rbx_dom_weak::types::Vector3;
+        let pose = |y| Xform { pos: Vec3::Y * y, rot: Mat3::IDENTITY }.to_cframe();
+        let scene = |y| {
+            let mut d = Document::new_place();
+            let ws = d.workspace().unwrap();
+            d.set_prop_live(ws, ustr("Gravity"), Variant::Float32(0.));
+            let floor = d.dom.insert(ws, InstanceBuilder::new("Part")
+                .with_property("Anchored", true)
+                .with_property("Size", Vector3::new(20., 1., 20.))
+                .with_property("CFrame", pose(0.)));
+            let part = d.dom.insert(ws, InstanceBuilder::new("Part")
+                .with_property("Size", Vector3::new(1., 1., 1.))
+                .with_property("CFrame", pose(y)));
+            (d, floor, part)
+        };
+        for (moved, speed) in [false, true].into_iter().flat_map(|m| [80f32, 100., 120.].map(|v| (m, v))) {
+            for i in 0..8 {
+                let at = 1.1 + i as f32 * 0.2;
+                let (mut mirror, floor, part) = scene(if moved { at + 30. } else { at });
+                let (mut client, cf, cp) = scene(if moved { at + 30. } else { at });
+                let s2c = [(floor, cf), (part, cp)].into_iter().collect();
+                let c2s = [(cf, floor), (cp, part)].into_iter().collect();
+                let mut server = Physics::new(&mut mirror);
+                server.sync_guest_colliders(&mut mirror);
+                let mut owner = ClientSim::default();
+                owner.delegate(cp, Some((Vec3::ZERO, Vec3::ZERO)));
+                let mut frames = |client: &mut Document, n: usize, writes: &[(Ref, Vec3)]| {
+                    for _ in 0..n {
+                        owner.step(&server, &mirror, client, &s2c, &c2s, writes, 1. / 60.);
+                    }
+                    owner.physics().unwrap().remote_root_state(cp).unwrap().0.pos.y
+                };
+                frames(&mut client, 5, &[]);
+                if moved {
+                    client.set_prop_live(cp, ustr("CFrame"), Variant::CFrame(pose(at)));
+                }
+                frames(&mut client, 1, &[(cp, Vec3::NEG_Y * speed)]);
+                let y = frames(&mut client, 5, &[]);
+                assert!(y > 0.9, "thrown from {at} at {speed}, moved there first: {moved}: at y = {y}");
+            }
+        }
+    }
+
     #[test]
     fn static_client_sim_updates_broadphase_only_when_colliders_change() {
         use rbx_dom_weak::types::{CFrame, Vector3};
@@ -2504,8 +2551,9 @@ mod tests {
 
     /// A script that turns a loose part by its CFrame and drives it by its
     /// velocity every frame doesn't hold it back, at any frame rate and through
-    /// either part of a welded assembly (Studio 0.751: 66.7 studs in 2 s at 32
-    /// studs/s, as without the CFrame). The turn eases out, as a Lerp does.
+    /// either part of a welded assembly. It gets a little further, by the solves
+    /// a write cuts short (Studio 0.751: 3.5 % at 32 studs/s). The turn eases
+    /// out, as a Lerp does.
     #[test]
     fn a_part_turned_every_frame_keeps_its_speed() {
         for hz in [60, 144, 240] {
@@ -2540,7 +2588,7 @@ mod tests {
                 }
                 let to = xform_of(&scene.cd, parts[written]).unwrap();
                 let moved = to.pos - from;
-                assert!((moved - Vec3::Z * 32.).length() < 0.6, "{hz} Hz, part {written}: moved {moved}");
+                assert!(moved.with_z(0.).length() < 0.1 && (31.4..33.7).contains(&moved.z), "{hz} Hz, part {written}: moved {moved}");
                 let turned = glam::Quat::from_mat3(&to.rot).to_scaled_axis().z;
                 assert!((turned - 0.3).abs() < 0.02, "{hz} Hz, part {written}: turned {turned}");
             }

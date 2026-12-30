@@ -715,6 +715,29 @@ impl StudioSolver {
         }
     }
 
+    /// A script wrote a loose body's velocity (now `v`, `w`), or its pose (`moved`): it is
+    /// solved every 240 Hz tick from the next one on. A part that rests is solved once a
+    /// 60 Hz frame, and thrown at that rate it would go a whole frame's way before it met
+    /// anything: at 120 studs/s through a floor 1 thick. As observed in Studio 0.751, such
+    /// a part lands on the floor. One that sleeps does go the frame's way when only its
+    /// velocity is written. A velocity too slow to skip a contact at the frame's rate keeps
+    /// it: Studio raises the rate then too, at a cost for parts driven every frame.
+    pub fn written(&mut self, body: rp::RigidBodyHandle, v: Vec3, w: Vec3, moved: bool) {
+        let slot = self.bodies.slot(body);
+        if !moved && slot != NONE && box_level(&self.bodies, slot as usize, v, w, &self.cfg) >= self.cfg.max_level {
+            return;
+        }
+        let (i, g) = body.into_raw_parts();
+        let Some(p) = self.bodies.persist.get_mut(i as usize).filter(|p| p.live && p.generation == g) else { return };
+        if p.sleep.state != super::sleep::ASLEEP_OUT {
+            p.list_level = 1;
+            p.node_level = 1;
+        } else if moved {
+            // (the level it wakes at)
+            p.level = 1;
+        }
+    }
+
     /// The next tick's level of a body and whether that tick is its own solve tick:
     /// body after getAdaptiveBodiesInSolver (STEP §1.2 step 6, `enter_levels`), and
     /// the test of the assembly force accumulators Studio

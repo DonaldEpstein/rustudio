@@ -5956,6 +5956,12 @@ impl Physics {
         }
     }
 
+    fn loose_written(&mut self, body: rp::RigidBodyHandle, moved: bool) {
+        if let (Some(sv), Some(b)) = (self.studio.as_mut(), self.world.bodies.get(body)) {
+            sv.written(body, gv(b.linvel()), gv(b.angvel()), moved);
+        }
+    }
+
     /// Puts the body of a loose part's assembly at `to` for a script.
     fn move_loose(&mut self, r: Ref, body: rp::RigidBodyHandle, to: rp::Pose) {
         let Some(b) = self.world.bodies.get_mut(body) else { return };
@@ -5964,6 +5970,7 @@ impl Physics {
             return;
         }
         b.set_position(to, true);
+        self.loose_written(body, true);
         self.broadphase_dirty = true;
         self.loose_motion += 1;
         if let Some(a) = self.parts.get(&r).and_then(|p| p.asm).and_then(|id| self.asms.get_mut(&id)) {
@@ -6317,12 +6324,17 @@ impl Physics {
         if let Some(body) = self.body_of(r) {
             if let Some(b) = self.world.bodies.get_mut(body) {
                 if b.is_dynamic() {
-                    let launch = v != Vec3::ZERO && gv(b.linvel()) == Vec3::ZERO;
+                    let changed = gv(b.linvel()) != v;
+                    let launch = changed && gv(b.linvel()) == Vec3::ZERO;
                     b.set_linvel(rv(v), true);
                     // SLEEP §7.2. Clearing Rapier's sleeping flag alone
                     // misses a launch on the last tick of an idle history.
                     if launch {
                         self.reset_motion_history(body);
+                    }
+                    // (the velocity it has is no write)
+                    if changed {
+                        self.loose_written(body, false);
                     }
                     return;
                 }
@@ -6587,7 +6599,11 @@ impl Physics {
         if let Some(body) = self.body_of(r) {
             if let Some(b) = self.world.bodies.get_mut(body) {
                 if b.is_dynamic() {
+                    let changed = gv(b.angvel()) != w;
                     b.set_angvel(rv(w), true);
+                    if changed {
+                        self.loose_written(body, false);
+                    }
                 }
             }
         }
@@ -10254,16 +10270,19 @@ mod tests {
         assert_eq!(pos_of(&doc, cube).y, y + vy * DT);
         assert_eq!(pos_of(&doc, cube).x, 0.5);
         assert_eq!(physics.steps, 8);
-        // Force a higher rate with a speed change. There is still only
-        // one frame of horizontal travel even when gravity carries over.
+        // A write of another velocity forces the higher rate at once. There is
+        // still only one frame of horizontal travel.
         physics.set_velocity(cube, Vec3::X * 240.0);
+        assert_eq!(physics.studio.as_ref().unwrap().next_solve(body), (1, true));
         physics.step(&mut doc, DT);
         assert_eq!(physics.studio.as_ref().unwrap().next_solve(body), (1, true));
         let before = vel_of(&physics, cube).y;
         physics.step(&mut doc, DT);
         assert_eq!(physics.steps, 16);
         assert_eq!(pos_of(&doc, cube).x, 8.5);
-        assert!((vel_of(&physics, cube).y - before * 2.75).abs() < 1e-5);
+        // (four ticks of gravity)
+        let fell = vel_of(&physics, cube).y - before;
+        assert!((fell + mech::GRAVITY * DT).abs() < 1e-4, "{fell}");
     }
 
     #[test]
@@ -13590,6 +13609,38 @@ mod tests {
         let pos = xform_of(&doc, bullet).unwrap().pos;
         assert!(pos.x < 10.0, "fast bullet tunneled past thin wall at x=10: pos={pos:?}");
         assert!(saw_touch, "expected Touched event on CCD wall impact");
+    }
+
+    /// A part that has rested and is thrown at a floor 1 thick lands on it, as in
+    /// Studio 0.751: it doesn't go a whole frame's way, 2 studs at 120 studs/s,
+    /// before it meets anything.
+    #[test]
+    fn a_part_thrown_from_rest_lands_on_a_thin_floor() {
+        for (moved, speed) in [false, true].into_iter().flat_map(|m| [80.0f32, 100.0, 120.0].map(|v| (m, v))) {
+            for i in 0..8 {
+                let mut doc = Document::new_place();
+                let ws = doc.workspace().unwrap();
+                doc.set_prop_live(ws, "Gravity".into(), Variant::Float32(0.0));
+                doc.dom.insert(ws, part("Floor", Vec3::ZERO, true).with_property("Size", Vector3::new(40.0, 1.0, 40.0)));
+                let at = Vec3::new(0.0, 1.1 + i as f32 * 0.2, 0.0);
+                let thrown = doc.dom.insert(ws, part("Thrown", if moved { at + Vec3::Y * 30.0 } else { at }, false).with_property("Size", Vector3::new(1.0, 1.0, 1.0)));
+                doc.mark_all();
+                let mut phys = Physics::new(&mut doc);
+                for _ in 0..5 {
+                    phys.sync(&mut doc);
+                    phys.step(&mut doc, 1.0 / 60.0);
+                }
+                if moved {
+                    phys.teleport(thrown, &Xform { pos: at, rot: Mat3::IDENTITY });
+                }
+                phys.set_velocity(thrown, Vec3::new(0.0, -speed, 0.0));
+                for _ in 0..6 {
+                    phys.step(&mut doc, 1.0 / 60.0);
+                }
+                let y = xform_of(&doc, thrown).unwrap().pos.y;
+                assert!(y > 0.9, "thrown from {} at {speed}, moved there first: {moved}: at y = {y}", at.y);
+            }
+        }
     }
 
     #[test]
