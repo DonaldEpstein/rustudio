@@ -61,7 +61,7 @@ pub static TOOLS: &[ToolDef] = &[
             "offset": {"type": "integer", "minimum": 0},
             "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "Default 200"}}"#, []),
     tool!("get_properties", Read, false, false,
-        "An instance's class, path, properties (as project-file JSON: [x, y, z], enum names, …), attributes and tags. Lists the properties the instance has stored, or the ones named in `properties` (with defaults). Script Source is left out unless named (its length is given): use get_source.",
+        "An instance's class, path, properties (as project-file JSON: [x, y, z], enum names, …), attributes and tags. Lists the properties the instance has stored, or the ones named in `properties` (with defaults, and those worked out from others, as a part's Position and Orientation or game's PlaceId; an instance reads as its path). Script Source is left out unless named (its length is given): use get_source.",
         r#"{"path": PATH, "properties": {"type": "array", "items": {"type": "string"}}}"#, ["path"]),
     tool!("get_source", Read, false, false,
         "A script's Source, optionally a line range (1-based, inclusive). Lines come back numbered.",

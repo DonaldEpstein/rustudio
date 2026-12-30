@@ -5573,6 +5573,40 @@ impl Document {
         }
     }
 
+    /// What a script reads for a member that isn't the instance's own stored
+    /// value: a part's or attachment's Position, Orientation and Rotation
+    /// come from its CFrame, and an unpublished place's ids are 0.
+    pub fn computed_prop(&self, r: Ref, name: &str) -> Option<Variant> {
+        let inst = self.dom.get_by_ref(r)?;
+        let class = inst.class.as_str();
+        let placed = |xf: Xform, what: &str| {
+            let v = match what {
+                "Position" => xf.pos,
+                "Orientation" => crate::math::cf32::part_degrees(xf.orientation_deg()),
+                _ => crate::math::cf32::part_degrees(xf.rotation_deg()),
+            };
+            Variant::Vector3(crate::math::rv3(v))
+        };
+        match name {
+            "Name" => Some(Variant::String(inst.name.clone())),
+            "ClassName" => Some(Variant::String(class.to_string())),
+            "Parent" => Some(Variant::Ref(inst.parent())),
+            "PlaceId" | "GameId" | "CreatorId" if class == "DataModel" && !inst.properties.contains_key(&ustr(name)) => Some(Variant::Int64(0)),
+            "PlaceVersion" if class == "DataModel" && !inst.properties.contains_key(&ustr(name)) => Some(Variant::Int32(0)),
+            "Position" | "Orientation" | "Rotation" if is_a(class, "BasePart") => {
+                let xf = xform_of(self, r).unwrap_or(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY });
+                Some(placed(xf, name))
+            }
+            "Position" | "Orientation" | "Rotation" if is_a(class, "Attachment") => {
+                Some(placed(crate::attachment::local(self, r, false), name))
+            }
+            "WorldPosition" | "WorldOrientation" | "WorldRotation" if is_a(class, "Attachment") => {
+                crate::attachment::world(self, r, false).map(|xf| placed(xf, &name["World".len()..]))
+            }
+            _ => None,
+        }
+    }
+
     pub fn can_edit_structure(&self, r: Ref) -> bool {
         r != self.dom.root_ref()
             && self

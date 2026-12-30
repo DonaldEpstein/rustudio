@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{ustr, InstanceBuilder};
+use rustudio_core::math::{v3, Xform};
 use rustudio_core::time::{Duration, Instant};
 use rustudio_engine::runtime::Side;
 use serde_json::{json, Value as J};
@@ -354,14 +355,20 @@ impl Editor {
         let mut props = serde_json::Map::new();
         let mut attributes = J::Null;
         let mut tags = J::Null;
+        let json_of = |name: &str, v: &Variant| match v {
+            Variant::Ref(target) if doc.dom.get_by_ref(*target).is_some() => json!(tree::path(doc, *target)),
+            Variant::Ref(_) => J::Null,
+            _ => tree::value_json(&class, name, v),
+        };
         let wanted: Option<Vec<String>> = a.get("properties").and_then(|p| p.as_array()).map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect());
         match &wanted {
             Some(names) => {
                 for n in names {
                     let v = self
                         .live_sound_prop(r, n)
+                        .or_else(|| doc.computed_prop(r, n))
                         .or_else(|| doc.prop(r, n))
-                        .map(|v| tree::value_json(&class, n, &v))
+                        .map(|v| json_of(n, &v))
                         .unwrap_or(J::Null);
                     props.insert(n.clone(), v);
                 }
@@ -377,8 +384,8 @@ impl Editor {
                         }
                         ("Attributes" | "Tags", _) => {}
                         _ => {
-                            let val = self.live_sound_prop(r, n.as_str()).unwrap_or_else(|| v.clone());
-                            props.insert(n.to_string(), tree::value_json(&class, n.as_str(), &val));
+                            let val = self.live_sound_prop(r, n.as_str()).or_else(|| doc.computed_prop(r, n.as_str())).unwrap_or_else(|| v.clone());
+                            props.insert(n.to_string(), json_of(n.as_str(), &val));
                         }
                     }
                 }
@@ -836,12 +843,38 @@ impl Editor {
         }
     }
 
+    /// A part's and an attachment's Position, Orientation and Rotation are
+    /// their CFrame's: `props` with that set instead. `now`: where it is.
+    fn mcp_place(class: &str, props: Vec<(String, Variant)>, now: Xform) -> Vec<(String, Variant)> {
+        let is_a = rustudio_core::doc::is_a;
+        if !is_a(class, "BasePart") && !is_a(class, "Attachment") {
+            return props;
+        }
+        let (moves, mut rest): (Vec<_>, Vec<_>) = props
+            .into_iter()
+            .partition(|(k, v)| matches!((k.as_str(), v), ("CFrame", Variant::CFrame(_)) | ("Position" | "Orientation" | "Rotation", Variant::Vector3(_))));
+        if moves.is_empty() {
+            return rest;
+        }
+        // (in the order given, as a script would set them)
+        let to = moves.iter().fold(now, |xf, (k, v)| match (k.as_str(), v) {
+            (_, Variant::CFrame(cf)) => Xform::from_cframe(cf),
+            ("Position", Variant::Vector3(p)) => Xform { pos: v3(*p), ..xf },
+            ("Orientation", Variant::Vector3(d)) => Xform::from_orientation_deg(xf.pos, v3(*d)),
+            ("Rotation", Variant::Vector3(d)) => Xform::from_rotation_deg(xf.pos, v3(*d)),
+            _ => xf,
+        });
+        rest.push(("CFrame".into(), Variant::CFrame(to.to_cframe())));
+        rest
+    }
+
     fn mcp_set_properties(&mut self, a: &J) -> R<ToolResult> {
         let r = self.mcp_resolve(req(a, "path")?)?;
         let class = self.game.doc.class_of(r).ok_or("gone")?.to_string();
         let empty = serde_json::Map::new();
         let props = a.get("properties").and_then(|p| p.as_object()).unwrap_or(&empty);
-        let (mut sets, rename) = Self::mcp_resolve_props(&class, props)?;
+        let (sets, rename) = Self::mcp_resolve_props(&class, props)?;
+        let mut sets = Self::mcp_place(&class, sets, rustudio_core::attachment::local(&self.game.doc, r, false));
         if let Some(attrs) = a.get("attributes").and_then(|p| p.as_object()) {
             let mut cur = match self.game.doc.prop(r, "Attributes") {
                 Some(Variant::Attributes(at)) => at,
@@ -930,6 +963,7 @@ impl Editor {
         }
         let empty = serde_json::Map::new();
         let (props, rename) = Self::mcp_resolve_props(class, a.get("properties").and_then(|p| p.as_object()).unwrap_or(&empty))?;
+        let props = Self::mcp_place(class, props, Xform { pos: glam::Vec3::ZERO, rot: glam::Mat3::IDENTITY });
         let name = s(a, "name").map(String::from).or(rename).unwrap_or_else(|| class.to_string());
         let mut b = InstanceBuilder::new(class).with_name(name);
         for (k, v) in props {

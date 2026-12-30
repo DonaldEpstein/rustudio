@@ -1188,6 +1188,30 @@ mod tests {
     }
 
     #[test]
+    fn get_properties_reads_what_nothing_stores() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let ed = &mut app.ed;
+        part(ed, "P");
+        call(ed, &ctx, "run_luau", json!({ "code": "workspace.P.Position = Vector3.new(1, 2.5, -3) workspace.P.Orientation = Vector3.new(0, 90, 0)" })).unwrap();
+        let read = call(ed, &ctx, "get_properties", json!({ "path": "Workspace.P", "properties": ["Position", "Orientation", "Parent"] })).unwrap();
+        assert_eq!(read["properties"], json!({ "Position": [1, 2.5, -3], "Orientation": [0, 90, 0], "Parent": "Workspace" }));
+        // Set by the tools, they move the part: Luau reads the same.
+        call(ed, &ctx, "create_instance", json!({ "parent": "Workspace", "class": "Part", "name": "Q", "properties": { "Position": [4, 5, 6], "Orientation": [0, 90, 0] } })).unwrap();
+        call(ed, &ctx, "set_properties", json!({ "path": "Workspace.Q", "properties": { "Position": [7, 8, 9] } })).unwrap();
+        let read = call(ed, &ctx, "get_properties", json!({ "path": "Workspace.Q", "properties": ["Position", "Orientation"] })).unwrap();
+        assert_eq!(read["properties"], json!({ "Position": [7, 8, 9], "Orientation": [0, 90, 0] }));
+        let luau = "local q = workspace.Q return q.Position == Vector3.new(7, 8, 9), q.CFrame.LookVector:FuzzyEq(Vector3.new(-1, 0, 0))";
+        assert_eq!(call(ed, &ctx, "run_luau", json!({ "code": luau })).unwrap()["returned"], json!([true, true]));
+        let ids = json!({ "path": "game", "properties": ["PlaceId", "GameId", "CreatorId"] });
+        let read = call(ed, &ctx, "get_properties", ids.clone()).unwrap();
+        assert_eq!(read["properties"], json!({ "PlaceId": 0, "GameId": 0, "CreatorId": 0 }));
+        ed.game.doc.set_cloud(rustudio_account::CloudOrigin { place_id: 11, universe_id: 22, creator_id: 33, ..Default::default() });
+        let read = call(ed, &ctx, "get_properties", ids).unwrap();
+        assert_eq!(read["properties"], json!({ "PlaceId": 11, "GameId": 22, "CreatorId": 33 }));
+    }
+
+    #[test]
     fn luau_adds_one_undo_step_and_none_when_it_only_reads() {
         use rbx_dom_weak::types::Variant;
         let ctx = egui::Context::default();
