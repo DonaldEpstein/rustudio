@@ -3111,12 +3111,23 @@ fn apply_op(
                 }
                 return;
             }
-            let Some(v) = server
-                .dom
-                .get_by_ref(r)
-                .and_then(|i| i.properties.get(&rbx_dom_weak::ustr(&name)).cloned())
-            else {
-                return;
+            let key = ustr(&name);
+            let v = match server.dom.get_by_ref(r).and_then(|i| i.properties.get(&key)) {
+                Some(v) => v.clone(),
+                None => {
+                    // Undo took the stored value away again: the client's
+                    // goes back to what the server reads now.
+                    let has_old = client
+                        .world_mut()
+                        .is_some_and(|w| w.d().dom.get_by_ref(c).is_some_and(|i| i.properties.contains_key(&key)));
+                    if !has_old {
+                        return;
+                    }
+                    match server.prop_key(r, key) {
+                        Some(v) => v,
+                        None => return client.reset_prop_default(c, &name),
+                    }
+                }
             };
             let v = wire_prop_variant(&class_str, &name, v);
             crate::runtime::domains::services::perf::net(true, false, crate::runtime::domains::services::perf::prop_bytes(&v));

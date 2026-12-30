@@ -1182,8 +1182,10 @@ mod tests {
         t.act("undo");
         t.check(None, "workspace.Target.Locked");
         t.front(None);
+        t.check(Some(0), "workspace.Target.Locked");
         t.act("undo");
         t.check(None, "not workspace.Target.Locked");
+        t.check(Some(0), "not workspace.Target.Locked");
 
         // What a client cannot do is off there.
         for a in ["script", "import_model", "import_3d", "character", "focus", "union", "weld"] {

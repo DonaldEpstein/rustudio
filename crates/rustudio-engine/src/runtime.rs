@@ -21067,7 +21067,8 @@ impl Runtime {
         }
     }
 
-    /// Replication: renames as the server did.
+    /// Replication: renames as the server did. (The editor's rename of a
+    /// server's instance, which goes on to its clients.)
     pub fn apply_name(&self, r: Ref, name: &str) {
         let lua = &self.lua;
         let changed = world(lua).ok().and_then(|mut w| {
@@ -21077,6 +21078,7 @@ impl Runtime {
             }
             i.name = name.to_string();
             w.dm().mark_prop(r, ustr("Name"));
+            w.record(RepOp::Name(r));
             Some(())
         });
         if changed.is_some() {

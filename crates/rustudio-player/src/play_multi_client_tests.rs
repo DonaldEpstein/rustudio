@@ -1,7 +1,9 @@
 //! End-to-end multi-client ("Server & Clients") integration tests covering
 //! both classic Play and Server Authority (`Workspace.AuthorityMode = Server`).
 
+use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::InstanceBuilder;
+use rustudio_core::doc::Document;
 use rustudio_engine::runtime::Side;
 
 use crate::game::Game;
@@ -2864,4 +2866,159 @@ fn active_client_keeps_high_quality_when_os_unfocused_but_releases_input() {
         assert!(win.game_grab.is_none());
     }
     game.stop_play_now(&mut ());
+}
+
+/// A part "Target" and a folder "Box", played with two clients, in this
+/// thread or on threads of their own.
+fn playing_target(on_threads: bool) -> Game {
+    let mut game = Game::new(None);
+    game.default_player_scripts = false;
+    game.keep_game_settings = false;
+    let players = game.doc.find_child(game.doc.dom.root_ref(), "Players").unwrap();
+    game.doc.set_prop_live(players, "CharacterAutoLoads".into(), Variant::Bool(false));
+    let ws = game.doc.workspace().unwrap();
+    game.doc.insert(ws, InstanceBuilder::new("Folder").with_name("Box"));
+    game.doc.insert(ws, InstanceBuilder::new("Part").with_name("Target").with_property("Anchored", true));
+    if on_threads {
+        game.start_play_multi_threaded(2, &mut (), false, None);
+    } else {
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_multi_joined(2);
+    }
+    holds(&mut game, "the clients join", &[0, 1], "workspace:FindFirstChild('Target') and workspace:FindFirstChild('Box')");
+    game.show_play_target(Side::Server, 0, &mut ());
+    holds(&mut game, "the server is shown", &[], "true");
+    game
+}
+
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
+
+fn a_frame(game: &mut Game) {
+    game.frame_no += 1;
+    tick(game, 1);
+    if game.has_play_worker() {
+        game.drain_play_clients_for_render(None);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// `code` comes to hold on the server and in these clients.
+#[track_caller]
+fn holds(game: &mut Game, what: &str, clients: &[usize], code: &str) {
+    let chunk = format!("assert({code})");
+    let end = std::time::Instant::now() + PATIENCE;
+    loop {
+        let server = game.run_luau(Side::Server, &chunk).is_none();
+        let missing: Vec<_> = clients.iter().filter(|&&idx| game.run_luau_client(idx, &chunk).is_some()).collect();
+        if server && missing.is_empty() {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < end,
+            "{what}: {code}: on the server {server}, not in clients {missing:?}"
+        );
+        a_frame(game);
+    }
+}
+
+type Edit = (&'static str, fn(&mut Document, Ref, Ref), &'static str, &'static str);
+
+/// What a person can do to Target and undo: how, and what then holds, and
+/// what held before.
+const EDITS: [Edit; 11] = [
+    ("a property without a stored value", |d, t, _| set(d, t, "Locked", Variant::Bool(true)),
+        "workspace.Target.Locked", "not workspace.Target.Locked"),
+    ("a number without a stored value", |d, t, _| set(d, t, "Transparency", Variant::Float32(0.5)),
+        "workspace.Target.Transparency == 0.5", "workspace.Target.Transparency == 0"),
+    ("a stored property", |d, t, _| set(d, t, "Anchored", Variant::Bool(false)),
+        "not workspace.Target.Anchored", "workspace.Target.Anchored"),
+    ("the color", |d, t, _| set(d, t, "Color", Variant::Color3uint8(rbx_dom_weak::types::Color3uint8::new(255, 0, 0))),
+        "workspace.Target.Color == Color3.new(1, 0, 0)", "workspace.Target.Color ~= Color3.new(1, 0, 0)"),
+    ("an attribute", |d, t, _| {
+        let mut a = rbx_dom_weak::types::Attributes::new();
+        a.insert("Coins".into(), Variant::Float64(3.0));
+        set(d, t, "Attributes", Variant::Attributes(a));
+    }, "workspace.Target:GetAttribute('Coins') == 3", "workspace.Target:GetAttribute('Coins') == nil"),
+    ("a tag", |d, t, _| {
+        let mut tags = rbx_dom_weak::types::Tags::new();
+        tags.push("Hot");
+        set(d, t, "Tags", Variant::Tags(tags));
+    }, "workspace.Target:HasTag('Hot') and #game.CollectionService:GetTagged('Hot') == 1",
+        "not workspace.Target:HasTag('Hot') and #game.CollectionService:GetTagged('Hot') == 0"),
+    ("the name", |d, t, _| d.rename(t, "Renamed"),
+        "workspace:FindFirstChild('Renamed') and not workspace:FindFirstChild('Target')",
+        "workspace:FindFirstChild('Target') and not workspace:FindFirstChild('Renamed')"),
+    ("creating", |d, t, _| { d.insert(t, InstanceBuilder::new("Fire")); },
+        "workspace.Target:FindFirstChild('Fire')", "not workspace.Target:FindFirstChild('Fire')"),
+    ("deleting", |d, t, _| { d.remove(&[t]); },
+        "not workspace:FindFirstChild('Target')", "workspace:FindFirstChild('Target')"),
+    ("reparenting", |d, t, b| { d.reparent(&[t], b); },
+        "workspace.Box:FindFirstChild('Target')", "workspace:FindFirstChild('Target')"),
+    ("grouping", |d, t, _| { d.group(&[t]); },
+        "workspace.Model:FindFirstChild('Target')", "workspace:FindFirstChild('Target') and not workspace:FindFirstChild('Model')"),
+];
+
+fn set(d: &mut Document, r: Ref, name: &str, v: Variant) {
+    d.set_props("Edit", vec![(r, name.into(), v)], None);
+}
+
+/// The person's edits of the server, undone and redone, reach every client.
+#[test]
+fn undo_and_redo_on_the_server_reach_every_client() {
+    for on_threads in [false, true] {
+        for (what, edit, after, before) in EDITS {
+            let mut game = playing_target(on_threads);
+            let ws = game.doc.workspace().unwrap();
+            let named = |name| game.doc.find_named(ws, name).unwrap();
+            let (target, a_box) = (named("Target"), named("Box"));
+            let what = |how: &str| format!("{what}, on threads {on_threads}: {how}");
+            edit(&mut game.doc, target, a_box);
+            holds(&mut game, &what("done"), &[0, 1], after);
+            for _ in 0..2 {
+                assert!(game.doc.undo().is_some(), "{}", what("undo"));
+                holds(&mut game, &what("undone"), &[0, 1], before);
+                assert!(game.doc.redo().is_some(), "{}", what("redo"));
+                holds(&mut game, &what("redone"), &[0, 1], after);
+            }
+            game.stop_play(&mut ());
+        }
+    }
+}
+
+/// Those of a client's view stay with that client.
+#[test]
+fn undo_and_redo_in_a_clients_view_stay_there() {
+    for on_threads in [false, true] {
+        for (what, edit, after, before) in EDITS {
+            let mut game = playing_target(on_threads);
+            game.show_play_target(Side::Client, 0, &mut ());
+            let shown = |g: &Game| Some((g.doc.find_named(g.doc.workspace()?, "Target")?, g.doc.find_named(g.doc.workspace()?, "Box")?));
+            let end = std::time::Instant::now() + PATIENCE;
+            while game.play.as_ref().unwrap().showing != Side::Client || shown(&game).is_none() {
+                assert!(std::time::Instant::now() < end, "the client's view");
+                a_frame(&mut game);
+            }
+            let (target, a_box) = shown(&game).unwrap();
+            edit(&mut game.doc, target, a_box);
+            for (how, code) in [("done", after), ("undone", before), ("redone", after)] {
+                match how {
+                    "undone" => assert!(game.doc.undo().is_some()),
+                    "redone" => assert!(game.doc.redo().is_some()),
+                    _ => {}
+                }
+                let what = format!("{what}, on threads {on_threads}: {how}");
+                let sees = |g: &mut Game, code: &str| g.run_luau_client(0, &format!("assert({code})")).is_none();
+                let end = std::time::Instant::now() + PATIENCE;
+                while !sees(&mut game, code) {
+                    assert!(std::time::Instant::now() < end, "{what} in the client: {code}");
+                    a_frame(&mut game);
+                }
+                for _ in 0..3 {
+                    a_frame(&mut game);
+                }
+                holds(&mut game, &format!("{what}, elsewhere"), &[1], before);
+            }
+            game.stop_play(&mut ());
+        }
+    }
 }
