@@ -3862,12 +3862,19 @@ impl Gui {
             rustudio_core::bench::add("gui_text_deferred", 0.0, deferred);
             ctx.request_repaint();
         }
-        // `draw_world_gui` runs before `egui::Context::end_pass` uploads this
-        // frame's font atlas delta; request one follow-up repaint whenever
-        // world GUIs are visible and new glyphs or atlas rows are pending so
-        // idle Editor frames never stay stuck on stale/blank 3D text.
+        // World GUIs are drawn (`draw_world_gui`, `render_world_passes`) before
+        // `egui::Context::end_pass` sends this frame's new glyphs to the GPU:
+        // they go now, or a digit was blank the first time it was drawn at a
+        // size, and the whole text garbled when the atlas grew for it.
         if !self.world_batches.is_empty() && ctx.fonts(|f| f.font_atlas_has_dirty()) {
-            ctx.request_repaint();
+            match inp.render_state.and_then(|rs| Some((rs, ctx.take_font_image_delta()?))) {
+                Some((rs, delta)) => {
+                    let _s = rustudio_core::bench::scope("gui_font_upload");
+                    rs.renderer.write().update_texture(&rs.device, &rs.queue, egui::TextureId::default(), &delta);
+                }
+                // (a second pass of the frame: they show in the next one)
+                None => ctx.request_repaint(),
+            }
         }
         rustudio_core::bench::add("gui_cached", 0.0, cached_roots);
         for (name, count) in ["gui_tris_flat", "gui_tris_surface_in", "gui_tris_out"].into_iter().zip(triangle_counts) {

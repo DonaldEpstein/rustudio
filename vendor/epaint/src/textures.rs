@@ -103,6 +103,12 @@ impl TextureManager {
         core::mem::take(&mut self.delta)
     }
 
+    /// rustudio: drops what [`Self::take_delta`] would set of a texture, for a
+    /// caller that has just uploaded all of it.
+    pub fn forget_pending(&mut self, id: TextureId) {
+        self.delta.set.remove(&id);
+    }
+
     /// Get meta-data about a specific texture.
     pub fn meta(&self, id: TextureId) -> Option<&TextureMeta> {
         self.metas.get(&id)
