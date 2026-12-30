@@ -52,6 +52,17 @@ fn render_state(config: &egui_wgpu::WgpuConfiguration) -> Result<egui_wgpu::Rend
     })
 }
 
+/// What to do about it. The first line is what a machine without a GPU (CI)
+/// needs; the second, a rustudio that doesn't find the driver there is.
+const NO_DRIVER: &str = if cfg!(target_os = "linux") {
+    "  Without a GPU, install Mesa's software driver and the Vulkan loader: mesa-vulkan-drivers and libvulkan1 (Debian, \
+Ubuntu), mesa-vulkan-drivers and vulkan-loader (Fedora), vulkan-swrast and vulkan-icd-loader (Arch).\n  \
+With one, libvulkan.so.1 must be found: on NixOS put vulkan-loader's lib folder on LD_LIBRARY_PATH.\n  \
+--no-render runs the game without pictures and needs no driver."
+} else {
+    "  --no-render runs the game without pictures and needs no driver."
+};
+
 struct Target {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
@@ -133,7 +144,7 @@ pub fn run<A: eframe::App>(
         match render_state(&config) {
             Ok(rs) => Some(rs),
             Err(e) => {
-                eprintln!("--headless: no GPU device without a window: {e}");
+                eprintln!("--headless: no graphics driver could be used ({e}).\n{NO_DRIVER}");
                 return 1;
             }
         }
