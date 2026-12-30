@@ -1246,6 +1246,46 @@ mod tests {
         assert_ne!(doc.prop(p, "Reflectance"), Some(Variant::Float32(0.5)));
     }
 
+    /// With the group that uploads assets off, code runs without that right
+    /// (`security::PROGRAM`). Else it is command code: what it changes is one
+    /// undo step, also in the edit place during Play, and reading adds none.
+    #[test]
+    fn luau_that_may_not_upload_is_command_code_all_the_same() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let ed = &mut app.ed;
+        let p = part(ed, "P");
+        // (nil is refused before anything is sent)
+        let upload = "local AS = game:GetService('AssetService') local _, e = pcall(AS.CreatePlatformContentAsync, AS, nil, Enum.AssetType.Model) return e.Code";
+        let bind = "return pcall(function() game:GetService('ContextActionService'):BindAction('A', print, false, Enum.KeyCode.A) end)";
+        let mut bound = Vec::new();
+        for (places, code) in [(true, "InvalidArgument"), (false, "NotAllowed")] {
+            ed.mcp.settings.groups.places = places;
+            for playing in [false, true] {
+                if playing {
+                    ed.start_play(rustudio_engine::runtime::RunMode::Run);
+                    assert!(ed.game.is_playing());
+                }
+                let run = |ed: &mut crate::app::Editor, code: &str| {
+                    call(ed, &ctx, "run_luau", json!({ "code": code, "target": "edit" })).unwrap()["returned"].clone()
+                };
+                let steps = ed.game.edit_doc().undo_len();
+                assert_eq!(run(ed, upload), json!([code]), "places {places}, playing {playing}");
+                run(ed, "task.wait() return workspace.P.Name, #game:GetDescendants()");
+                bound.push(run(ed, bind));
+                assert_eq!(ed.game.edit_doc().undo_len(), steps, "a step for reading: places {places}, playing {playing}");
+                run(ed, "workspace.P.Name = 'Q' task.wait() workspace.Q:SetAttribute('A', 1) workspace.Q:AddTag('T')");
+                assert_eq!(ed.game.edit_doc().undo_len(), steps + 1, "places {places}, playing {playing}");
+                assert!(ed.game.edit_doc_mut().undo().is_some());
+                assert_eq!(ed.game.edit_doc().dom.get_by_ref(p).unwrap().name, "P");
+                if playing {
+                    ed.stop_play();
+                }
+            }
+        }
+        assert!(bound.iter().all(|b| b == &bound[0]), "{bound:?}");
+    }
+
     #[test]
     fn the_edit_place_can_be_changed_during_play() {
         let ctx = egui::Context::default();

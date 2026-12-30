@@ -1541,7 +1541,8 @@ for _, k in {
     cas_gamepad_keys[k] = true
 end
 local function cas_is_server()
-    if __rs_get_identity and __rs_get_identity() >= 3 then return false end
+    -- (CoreScripts and plugins, security::CORE up; 3 is a program's command code)
+    if __rs_get_identity and __rs_get_identity() >= 4 then return false end
     local ok, rs = pcall(game.GetService, game, "RunService")
     return ok and rs ~= nil and rs:IsServer()
 end

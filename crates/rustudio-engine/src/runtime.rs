@@ -9205,7 +9205,7 @@ fn apply_assembly_pose(w: &mut World, moves: Vec<(Ref, Xform)>) {
 
 /// A script's change of the edit place, for the change history.
 fn note_change(lua: &Lua, w: &mut World, c: doc::Change) {
-    if security::current(lua) == security::COMMAND {
+    if matches!(security::current(lua), security::COMMAND | security::PROGRAM) {
         w.dm().note_command_change(c);
     } else {
         w.dm().note_script_change(c);
