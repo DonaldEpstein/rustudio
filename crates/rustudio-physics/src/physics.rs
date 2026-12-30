@@ -4128,9 +4128,23 @@ impl Physics {
                 self.repose_assembly(doc, asm_id, &joint_moved);
             }
         }
+        // A CFrame write moves the whole assembly: a turn shows at the one part
+        // that keeps its place, and the others only follow it.
+        let mut turned: HashSet<u32> = HashSet::default();
+        for &r in &moved {
+            let Some(id) = self.parts.get(&r).and_then(|p| p.asm) else { continue };
+            // (below, on what a joint edit moves)
+            let reposed = reposed_asms.contains(&id) && self.asms.get(&id).is_some_and(|a| a.root != r);
+            if seeds.contains(&r) || reposed || turned.contains(&id) {
+                continue;
+            }
+            if xform_of(doc, r).is_some_and(|xf| self.turn_loose_mid_solve(r, &xf)) {
+                turned.insert(id);
+            }
+        }
         for r in moved {
             self.server_moved.insert(r);
-            if seeds.contains(&r) {
+            if seeds.contains(&r) || self.parts.get(&r).and_then(|p| p.asm).is_some_and(|id| turned.contains(&id)) {
                 continue;
             }
             // Non-root parts whose CFrame moved due to a rigid joint C0/C1/Transform edit
@@ -5937,22 +5951,51 @@ impl Physics {
             Some(a) => {
                 let body_pose = target * pb.local.inverse();
                 let body = a.body;
-                let asm_id = pb.asm;
-                if let Some(b) = self.world.bodies.get(body) {
-                    let cur = xform(b.position());
-                    let want = xform(&body_pose);
-                    if (cur.pos - want.pos).length() > 1e-4 || !cur.rot.abs_diff_eq(want.rot, 1e-4)
-                    {
-                        self.world.bodies.get_mut(body).unwrap().set_position(body_pose, true);
-                        self.broadphase_dirty = true;
-                        self.loose_motion += 1;
-                        if let Some(a) = asm_id.and_then(|id| self.asms.get_mut(&id)) {
-                            a.last_published = None;
-                        }
-                    }
-                }
+                self.move_loose(r, body, body_pose);
             }
         }
+    }
+
+    /// Puts the body of a loose part's assembly at `to` for a script.
+    fn move_loose(&mut self, r: Ref, body: rp::RigidBodyHandle, to: rp::Pose) {
+        let Some(b) = self.world.bodies.get_mut(body) else { return };
+        let (cur, want) = (xform(b.position()), xform(&to));
+        if (cur.pos - want.pos).length() <= 1e-4 && cur.rot.abs_diff_eq(want.rot, 1e-4) {
+            return;
+        }
+        b.set_position(to, true);
+        self.broadphase_dirty = true;
+        self.loose_motion += 1;
+        if let Some(a) = self.parts.get(&r).and_then(|p| p.asm).and_then(|id| self.asms.get_mut(&id)) {
+            a.last_published = None;
+        }
+    }
+
+    /// A CFrame written to a loose part at the position scripts read is a turn,
+    /// as for a character (`teleport_humanoid`): between two solves that
+    /// position is only part-way along the last one, and a body put back there
+    /// loses the rest of it. A script that steers a part by its CFrame and its
+    /// velocity every frame got 25 % less far at 60 frames a second and 71 %
+    /// less at 240; in Studio 0.751 it loses nothing. Turns the assembly about
+    /// this part where it is; false when the write is a move, or the assembly is
+    /// shown as it is.
+    fn turn_loose_mid_solve(&mut self, r: Ref, to: &Xform) -> bool {
+        let Some(pb) = self.parts.get(&r) else { return false };
+        let local = pb.local;
+        let Some(body) = pb.asm.and_then(|id| self.asms.get(&id)).map(|a| a.body) else { return false };
+        let (Some(b), Some(sv)) = (self.world.bodies.get(body), self.studio.as_mut()) else { return false };
+        let cur = xform(b.position());
+        let Some((pos, rot)) = sv.shown_pose(body, cur.pos, Quat::from_mat3(&cur.rot).normalize()) else { return false };
+        let shown = xform(&(pose(&Xform { pos, rot: Mat3::from_quat(rot) }) * local));
+        if (to.pos - shown.pos).length() > 1e-4 {
+            return false;
+        }
+        if !to.rot.abs_diff_eq(shown.rot, 1e-4) {
+            let turn = Quat::from_mat3(&(to.rot * shown.rot.transpose())).normalize();
+            let Some((pos, rot)) = sv.turn_span(body, turn, gv(local.translation)) else { return false };
+            self.move_loose(r, body, pose(&Xform { pos, rot: Mat3::from_quat(rot) }));
+        }
+        true
     }
 
     /// The cylinder's turn inside its part (identity for other shapes).

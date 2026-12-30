@@ -4104,16 +4104,21 @@ impl Guest {
             sim_states,
             incoming_sim_states,
         );
-        if matches!(state, Some("Ragdoll" | "Physics")) {
-            return true;
+        Self::limbs_loose(cd, hum, parent, cr, state)
+    }
+
+    /// Whether the limbs of `model` move apart from its root on the host
+    /// (`hum_glue::limbs_loose`).
+    fn limbs_loose(cd: &Document, hum: Ref, model: Ref, root: Ref, state: Option<&str>) -> bool {
+        match state.and_then(State::from_name) {
+            Some(st @ (State::Ragdoll | State::Physics)) => hum_glue::limbs_loose(cd, model, root, st, true),
+            st => {
+                (st == Some(State::PlatformStanding)
+                    || matches!(cd.prop(hum, "PlatformStand"), Some(Variant::Bool(true)))
+                    || hum_glue::state_machine_off(cd, hum))
+                    && hum_glue::has_disabled_rig_joint_in_doc(cd, model, root)
+            }
         }
-        if state == Some("PlatformStanding")
-            || matches!(cd.prop(hum, "PlatformStand"), Some(Variant::Bool(true)))
-            || hum_glue::state_machine_off(cd, hum)
-        {
-            return hum_glue::has_disabled_rig_joint_in_doc(cd, parent, cr);
-        }
-        false
     }
 
     fn effective_humanoid_state(
@@ -4161,9 +4166,7 @@ impl Guest {
                 if is_root {
                     return true;
                 }
-                // Articulated ragdolls (`Ragdoll`, `Physics`, or disabled non-root
-                // rig joints in `PlatformStanding` or with the state machine off)
-                // skip `ClientJoints` and
+                // Articulated ragdolls (`limbs_loose`) skip `ClientJoints` and
                 // replicate every limb from physics; interpolate all their limbs
                 // alongside the root so root and limbs share one playout timestamp
                 // instead of tearing apart.
@@ -4174,24 +4177,13 @@ impl Guest {
                     sim_states,
                     incoming_sim_states,
                 );
-                if matches!(state, Some("Ragdoll" | "Physics")) {
-                    return true;
-                }
-                if state == Some("PlatformStanding")
-                    || matches!(cd.prop(hum, "PlatformStand"), Some(Variant::Bool(true)))
-                    || hum_glue::state_machine_off(cd, hum)
-                {
-                    let root = cd.find_named(parent, "HumanoidRootPart").or_else(|| {
-                        match cd.prop(parent, "PrimaryPart") {
-                            Some(Variant::Ref(r)) if r.is_some() && cd.exists(r) => Some(r),
-                            _ => None,
-                        }
-                    });
-                    if let Some(root) = root {
-                        return hum_glue::has_disabled_rig_joint_in_doc(cd, parent, root);
+                let root = cd.find_named(parent, "HumanoidRootPart").or_else(|| {
+                    match cd.prop(parent, "PrimaryPart") {
+                        Some(Variant::Ref(r)) if r.is_some() && cd.exists(r) => Some(r),
+                        _ => None,
                     }
-                }
-                return false;
+                });
+                return root.map_or(state == Some("Ragdoll"), |root| Self::limbs_loose(cd, hum, parent, root, state));
             }
         }
         true
@@ -8899,6 +8891,13 @@ mod parallel_solo_parity_tests {
                 .with_name("Left Arm")
                 .with_property("Anchored", Variant::Bool(false)),
         );
+        let root_joint = cd.dom.insert(
+            root,
+            rbx_dom_weak::InstanceBuilder::new("Motor6D")
+                .with_name("RootJoint")
+                .with_property("Part0", Variant::Ref(root))
+                .with_property("Part1", Variant::Ref(torso)),
+        );
         let shoulder = cd.dom.insert(
             torso,
             rbx_dom_weak::InstanceBuilder::new("Motor6D")
@@ -8919,7 +8918,7 @@ mod parallel_solo_parity_tests {
         assert!(!Guest::is_interpolatable_part(&cd, torso, &c2s, Some(&client_states), &sim_states, None));
         assert!(!Guest::is_interpolatable_part(&cd, arm, &c2s, Some(&client_states), &sim_states, None));
 
-        // Incoming Ragdoll or Physics transition interpolates limbs together with root.
+        // An incoming Ragdoll transition interpolates limbs together with root.
         let inc_ragdoll = [(sr_hum, Some(State::Ragdoll))];
         assert!(Guest::is_interpolatable_part(
             &cd,
@@ -8938,8 +8937,17 @@ mod parallel_solo_parity_tests {
             Some(&inc_ragdoll),
         ));
 
+        // Physics leaves an intact rig in one piece, posed from its root. A limb
+        // whose joints are gone moves by itself.
         sim_states.insert(sr_hum, "Physics");
+        assert!(!Guest::is_interpolatable_part(&cd, arm, &c2s, Some(&client_states), &sim_states, None));
+        cd.dom.get_by_ref_mut(root_joint).unwrap().properties.remove(&rustudio_core::ukey!("Part1"));
         assert!(Guest::is_interpolatable_part(&cd, arm, &c2s, Some(&client_states), &sim_states, None));
+        cd.dom
+            .get_by_ref_mut(root_joint)
+            .unwrap()
+            .properties
+            .insert(rustudio_core::ukey!("Part1"), Variant::Ref(torso));
 
         // PlatformStanding without disabled joints stays root-only; with a disabled
         // non-root Motor6D it interpolates all unanchored limbs with the root.
@@ -10487,6 +10495,86 @@ mod parallel_solo_parity_tests {
             p1_seen_by_g2 > p1_start + 3.0,
             "Player2 must observe Player1's client-owned motion via Host replication: start={p1_start:.2}, seen={p1_seen_by_g2:.2}"
         );
+    }
+
+    /// A client script takes its character over in the Physics state (a wall
+    /// run, a climb): the body stays in one piece that the joints' Transform
+    /// goes on posing, and its arms and legs hold it off the floor and the wall
+    /// until it leaves the state. As observed in Studio 0.751.
+    #[test]
+    fn a_character_left_to_physics_keeps_its_pose_and_its_limbs_collide() {
+        let mut pair = LocalSoloPair::new(|doc| {
+            let ws = doc.workspace().unwrap();
+            doc.dom.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_name("Wall")
+                    .with_property("Anchored", true)
+                    .with_property("Size", Vector3::new(2.0, 80.0, 200.0))
+                    .with_property("CFrame", CFrame::new(Vector3::new(40.0, 0.0, 0.0), CFrame::identity().orientation)),
+            );
+            let sp = doc.find_child(doc.dom.root_ref(), "StarterPlayer").unwrap();
+            let scripts = InstanceBuilder::new("StarterCharacterScripts")
+                .with_child(InstanceBuilder::new("LocalScript").with_name("Animate"));
+            doc.dom.insert(sp, scripts);
+        });
+        pair.wait_character();
+        assert!(pair.guest.char_sim.is_active());
+        let kb = PlayKeyboard::unfocused();
+        let run = |pair: &mut LocalSoloPair, code: &str, steps: usize| {
+            assert_eq!(pair.guest_game.run_luau(Side::Client, code), None);
+            for _ in 0..steps {
+                pair.step(&kb);
+            }
+        };
+        let limbs = |character: &str| format!(r#"
+            (function()
+                local n = 0
+                for _, p in {character}:GetChildren() do
+                    if p.Name:find("^Left") or p.Name:find("^Right") then n += p.CanCollide and 1 or 0 end
+                end
+                return n
+            end)()
+        "#);
+        let (mine, on_server) = (limbs("_G.ch"), limbs("game.Players:GetPlayers()[1].Character"));
+        run(&mut pair, r#"
+            local ch = game.Players.LocalPlayer.Character
+            _G.ch, _G.h, _G.root = ch, ch.Humanoid, ch.HumanoidRootPart
+            local shoulder = ch:FindFirstChild("LeftShoulder", true)
+            game:GetService("RunService").Stepped:Connect(function()
+                shoulder.Transform = CFrame.Angles(math.rad(90), 0, 0)
+            end)
+            _G.h:ChangeState(Enum.HumanoidStateType.Physics)
+        "#, 30);
+        assert_eq!(LocalSoloPair::eval(&mut pair.guest_game, Side::Client, "_G.h:GetState().Name"), "Physics");
+        assert_eq!(LocalSoloPair::eval(&mut pair.guest_game, Side::Client, &mine), "12");
+        assert_eq!(LocalSoloPair::eval(&mut pair.host, Side::Server, &on_server), "12");
+        let y = pair.guest_vec("_G.root.Position").y;
+        assert!(y > 2.8, "it stands on its feet, the root at {y}");
+        let hand = pair.guest_vec("_G.root.CFrame:PointToObjectSpace(_G.ch.LeftHand.Position)");
+        assert!(hand.z < -1.0, "the arm keeps its pose, the hand at {hand}");
+
+        // Along the wall, two studs a second into it.
+        run(&mut pair, r#"
+            _G.root.CFrame = CFrame.new(37.3, 20, 0)
+            _G.ride = game:GetService("RunService").PreSimulation:Connect(function(dt)
+                _G.root.AssemblyLinearVelocity = Vector3.new(2, workspace.Gravity * dt, 16)
+                _G.root.AssemblyAngularVelocity = Vector3.zero
+            end)
+        "#, 60);
+        let at = pair.guest_vec("_G.root.Position");
+        assert!((1.9..2.6).contains(&(39.0 - at.x)), "an arm between the body and the wall: {at}");
+        assert!(at.z > 14.0 && (19.0..22.0).contains(&at.y), "it runs along the wall: {at}");
+
+        // Nothing makes the limbs collide again once it has left the state.
+        run(&mut pair, &format!(r#"
+            _G.ride:Disconnect()
+            _G.late = 0
+            _G.h:ChangeState(Enum.HumanoidStateType.Freefall)
+            game:GetService("RunService").Heartbeat:Connect(function() _G.late += {mine} end)
+        "#), 30);
+        assert_eq!(LocalSoloPair::eval(&mut pair.guest_game, Side::Client, "_G.late"), "0");
+        assert_eq!(LocalSoloPair::eval(&mut pair.host, Side::Server, &on_server), "0");
     }
 
     #[test]

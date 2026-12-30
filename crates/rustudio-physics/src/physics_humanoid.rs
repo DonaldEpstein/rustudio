@@ -345,7 +345,7 @@ impl rp::PhysicsHooks for OwnerHooks<'_> {
 }
 
 /// State of a living character whose limbs are temporarily articulated as
-/// separate dynamic bodies (`State::Ragdoll` / `State::Physics` / loose-joint `FallingDown`).
+/// separate dynamic bodies (`State::Ragdoll`, or a rig a script took apart).
 pub struct ArticulatedHum {
     pub root: Ref,
     pub parts: Vec<Ref>,
@@ -1428,7 +1428,7 @@ impl Physics {
     }
 
     /// Whether `model` is currently articulated as separate dynamic limb bodies
-    /// (`State::Ragdoll` / `State::Physics`).
+    /// (`ArticulatedHum`).
     pub fn is_humanoid_articulated(&self, model: Ref) -> bool {
         self.hums.articulated.contains_key(&model)
     }
@@ -1456,7 +1456,7 @@ impl Physics {
     }
 
     /// Switches a living character between a single rigid compound `HumBody`
-    /// and articulated multi-body limb simulation (`Ragdoll` / `Physics`).
+    /// and articulated multi-body limb simulation (`ArticulatedHum`).
     ///
     /// - When `articulate == true`: releases the character's parts from `skip`
     ///   into general physics so any enabled `BallSocketConstraint`s / `HingeConstraint`s
@@ -2290,7 +2290,7 @@ impl Physics {
         xf.rot = turn * xf.rot;
         b.set_position(pose(&xf), true);
         h.shown = None;
-        sv.turn_span(h.body, glam::Quat::from_mat3(&turn).normalize());
+        sv.turn_span(h.body, glam::Quat::from_mat3(&turn).normalize(), Vec3::ZERO);
         true
     }
 

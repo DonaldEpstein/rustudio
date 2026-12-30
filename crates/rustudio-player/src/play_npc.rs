@@ -783,7 +783,8 @@ impl Game {
                 if let Some(s) = self.play.as_mut() {
                     s.physics.set_humanoid_ctl(model, None);
                     if let Some(state) = s.npcs.by_model.get(&model).map(|n| n.hum.state) {
-                        super::hum_glue::sync_loose_limbs(&mut self.doc, &mut s.physics, model, root, state, false);
+                        let loose = super::hum_glue::limbs_loose(&self.doc, model, root, state, false);
+                        super::hum_glue::sync_loose_limbs(&mut self.doc, &mut s.physics, model, root, state, loose);
                     }
                 }
                 continue;
@@ -1036,6 +1037,8 @@ impl Game {
         };
         // Humanoids whose Jump latch the state machine used up this frame.
         let mut jump_spent: Vec<Ref> = Vec::new();
+        // Limbs whose CanCollide a state change set.
+        let mut collide_set: Vec<Ref> = Vec::new();
         let mut sit_spent: Vec<Ref> = Vec::new();
         let mut ps_spent: Vec<Ref> = Vec::new();
         for (model, humanoid, root, root_xf, root_v, root_w, floor, floor_reused) in sensed.into_iter().flatten() {
@@ -1317,7 +1320,14 @@ impl Game {
                     view.applied_freefall = Some((body, freefall));
                 }
             }
-            super::hum_glue::sync_loose_limbs(&mut self.doc, &mut s.physics, model, root, state_after, true);
+            let loose = super::hum_glue::limbs_loose(&self.doc, model, root, state_after, true);
+            if change.is_some() {
+                collide_set.extend(super::hum_glue::set_state_collide(&mut self.doc, model, state_after, loose));
+            }
+            super::hum_glue::sync_loose_limbs(&mut self.doc, &mut s.physics, model, root, state_after, loose);
+        }
+        for part in collide_set {
+            self.record(RepOp::Prop(part, "CanCollide".into()));
         }
         for humanoid in jump_spent {
             if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
@@ -2172,6 +2182,108 @@ mod tests {
             local far = (r.head.Position - r.torso.Position).Magnitude
             assert(math.abs(far - 1.5) < 0.1, "the head is not back on: " .. far)
         "#, 0);
+    }
+
+    /// The Physics state on characters the server simulates, an NPC and a player's
+    /// in a single thread: in one piece on colliding limbs, posed by their joints.
+    /// A limb whose joint is destroyed comes off. As observed in Studio 0.751.
+    #[test]
+    fn a_body_left_to_physics_stands_on_its_limbs() {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 20);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local floor = Instance.new("Part")
+            floor.Anchored, floor.Size, floor.CFrame = true, Vector3.new(100, 1, 100), CFrame.new(0, 499.5, 0)
+            floor.Parent = workspace
+            local m = Instance.new("Model")
+            m.Name = "Npc"
+            local function part(name, size, x, y)
+                local p = Instance.new("Part")
+                p.Name, p.Size, p.CFrame, p.Parent = name, size, CFrame.new(x, 503 + y, 0), m
+                return p
+            end
+            local function joint(a, b, c0, c1)
+                local j = Instance.new("Motor6D")
+                j.Name, j.Part0, j.Part1, j.C0, j.C1, j.Parent = b.Name, a, b, c0, c1 or CFrame.identity, a
+                return j
+            end
+            local root = part("HumanoidRootPart", Vector3.new(2, 2, 1), 0, 0)
+            local torso = part("Torso", Vector3.new(2, 2, 1), 0, 0)
+            joint(root, torso, CFrame.identity)
+            joint(torso, part("Head", Vector3.new(1, 1, 1), 0, 1.5), CFrame.new(0, 1.5, 0))
+            joint(torso, part("Right Arm", Vector3.new(1, 2, 1), 1.5, 0), CFrame.new(1.5, 0, 0))
+            joint(torso, part("Left Leg", Vector3.new(1, 2, 1), -0.5, -2), CFrame.new(-0.5, -2, 0))
+            joint(torso, part("Right Leg", Vector3.new(1, 2, 1), 0.5, -2), CFrame.new(0.5, -2, 0))
+            local arm = part("Left Arm", Vector3.new(1, 2, 1), -1.5, 0)
+            local shoulder = joint(torso, arm, CFrame.new(-1.5, 0.5, 0), CFrame.new(0, 0.5, 0))
+            local h = Instance.new("Humanoid")
+            h.RigType = Enum.HumanoidRigType.R6
+            h.Parent = m
+            m.PrimaryPart = root
+            m.Parent = workspace
+            root:SetNetworkOwner(nil)
+            _G.npc = { h = h, root = root, arm = arm, shoulder = shoulder }
+        "#), None);
+        tick(&mut game, 60);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            _G.npc.shoulder.Transform = CFrame.Angles(math.rad(90), 0, 0)
+            _G.npc.h:ChangeState(Enum.HumanoidStateType.Physics)
+        "#), None);
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local h = game.Players.LocalPlayer.Character.Humanoid
+            _G.y = h.RootPart.Position.Y
+            h:ChangeState(Enum.HumanoidStateType.Physics)
+        "#), None);
+        tick(&mut game, 30);
+        let limbs = r#"
+            local function limbs(model, want)
+                for _, p in model:GetChildren() do
+                    if p.Name:find("^Left") or p.Name:find("^Right") then
+                        assert(p.CanCollide == want, `{model.Name}: {p.Name} is {p.CanCollide}`)
+                    end
+                end
+            end
+        "#;
+        let mut check = |game: &mut Game, side, code: &str| assert_eq!(game.run_luau(side, &format!("{limbs}{code}")), None);
+        check(&mut game, Side::Server, r#"
+            local n = _G.npc
+            assert(n.h:GetState().Name == "Physics", n.h:GetState().Name)
+            limbs(workspace.Npc, true)
+            limbs(game.Players:GetPlayers()[1].Character, true)
+            assert(math.abs(n.root.Position.Y - 503) < 0.2, `on its legs: {n.root.Position.Y}`)
+            local hand = n.root.CFrame:PointToObjectSpace(n.arm.Position)
+            assert(hand.Z < -0.4 and hand.Y > 0.3, `the arm's pose: {hand}`)
+        "#);
+        check(&mut game, Side::Client, r#"
+            limbs(workspace.Npc, true)
+            local ch = game.Players.LocalPlayer.Character
+            limbs(ch, true)
+            local y = ch.HumanoidRootPart.Position.Y
+            assert(math.abs(y - _G.y) < 0.2, `on its feet: {y} from {_G.y}`)
+        "#);
+        // The arm comes off with its joint.
+        check(&mut game, Side::Server, "_G.npc.shoulder:Destroy()");
+        tick(&mut game, 1);
+        check(&mut game, Side::Server, "_G.npc.arm.AssemblyLinearVelocity = Vector3.new(-20, 10, 0)");
+        tick(&mut game, 30);
+        check(&mut game, Side::Server, r#"
+            local far = (_G.npc.arm.Position - _G.npc.root.Position).Magnitude
+            assert(far > 4, `the arm is {far} studs away`)
+            workspace.Npc:Destroy()
+            game.Players:GetPlayers()[1].Character.Humanoid:ChangeState(Enum.HumanoidStateType.Running)
+        "#);
+        assert_eq!(game.run_luau(Side::Client, "game.Players.LocalPlayer.Character.Humanoid:ChangeState(Enum.HumanoidStateType.Running)"), None);
+        tick(&mut game, 5);
+        check(&mut game, Side::Client, "limbs(game.Players.LocalPlayer.Character, false)");
+        check(&mut game, Side::Server, "limbs(game.Players:GetPlayers()[1].Character, false)");
     }
 
     /// A timed knockdown ragdoll using `Humanoid.PlatformStand = true` plus

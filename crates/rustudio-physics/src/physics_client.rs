@@ -2502,6 +2502,51 @@ mod tests {
         assert!((xf.pos - (to.pos + WriteScene::DRIFTED)).length() < 0.01, "at {}", xf.pos);
     }
 
+    /// A script that turns a loose part by its CFrame and drives it by its
+    /// velocity every frame doesn't hold it back, at any frame rate and through
+    /// either part of a welded assembly (Studio 0.751: 66.7 studs in 2 s at 32
+    /// studs/s, as without the CFrame). The turn eases out, as a Lerp does.
+    #[test]
+    fn a_part_turned_every_frame_keeps_its_speed() {
+        for hz in [60, 144, 240] {
+            for written in [0, 1] {
+                let start = WriteScene::HERE + Vec3::X * 12.;
+                let mut parts = Vec::new();
+                let mut scene = WriteScene::new(|cd, _, _| {
+                    let ws = cd.workspace().unwrap();
+                    let mut part = |pos, priority: i32| cd.dom.insert(ws, InstanceBuilder::new("Part")
+                        .with_property("RootPriority", priority)
+                        .with_property("CFrame", WriteScene::at(pos).to_cframe()));
+                    parts.extend([part(start, 100), part(start + Vec3::Y * 4., 0)]);
+                    cd.dom.insert(parts[0], InstanceBuilder::new("Weld")
+                        .with_property("Part0", parts[0])
+                        .with_property("Part1", parts[1])
+                        .with_property("C0", WriteScene::at(Vec3::Y * 4.).to_cframe()));
+                });
+                let dt = 1. / hz as f32;
+                scene.step();
+                let from = xform_of(&scene.cd, parts[written]).unwrap().pos;
+                for _ in 0..hz {
+                    // As the engine writes it: the whole assembly goes with the part.
+                    let old = parts.iter().map(|&r| xform_of(&scene.cd, r).unwrap()).collect::<Vec<_>>();
+                    let angle = glam::Quat::from_mat3(&old[written].rot).to_scaled_axis().z;
+                    let turn = Mat3::from_rotation_z((0.3 - angle) * 6. * dt);
+                    for (&r, at) in parts.iter().zip(&old) {
+                        let xf = Xform { pos: old[written].pos + turn * (at.pos - old[written].pos), rot: turn * at.rot };
+                        scene.cd.set_prop_live(r, ustr("CFrame"), Variant::CFrame(xf.to_cframe()));
+                    }
+                    let v = [(parts[0], Vec3::Z * 32.)];
+                    scene.sim.step_with_surfaces(None, &mut scene.cd, &scene.c2s, &v, &HashMap::default(), dt);
+                }
+                let to = xform_of(&scene.cd, parts[written]).unwrap();
+                let moved = to.pos - from;
+                assert!((moved - Vec3::Z * 32.).length() < 0.6, "{hz} Hz, part {written}: moved {moved}");
+                let turned = glam::Quat::from_mat3(&to.rot).to_scaled_axis().z;
+                assert!((turned - 0.3).abs() < 0.02, "{hz} Hz, part {written}: turned {turned}");
+            }
+        }
+    }
+
     /// The CFrame of a loose part the client simulates, moved along with its
     /// character: one only the client has, a welded assembly written through
     /// either part, and a replicated part it owns.

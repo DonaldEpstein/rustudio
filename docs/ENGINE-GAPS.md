@@ -588,3 +588,6 @@ What still differs, as observed in Studio 0.751:
   part in Studio, not here.
 - **A part moved to nil and back later.** Studio keeps the client's instance, with
   what the client changed on it; here the client gets a new one.
+- **CanCollide of a character's parts.** Jumping turns the torso's off for one step
+  in Studio, not here. Another player's client doesn't get the CanCollide that a
+  state gives the arms and legs of a character it doesn't own.

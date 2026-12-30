@@ -669,15 +669,19 @@ impl StudioSolver {
         Some((span.from_pos.lerp(span.to_pos, u), span.from_rot.slerp(span.to_rot, u).normalize()))
     }
 
-    /// Turns a body's last solve with the body (a script's turn between two
-    /// solves): `shown_pose` goes on along it, turned.
-    pub fn turn_span(&mut self, b: rp::RigidBodyHandle, turn: Quat) {
+    /// Turns a body's last solve with the body, about `at` in the body's frame (a
+    /// script's turn between two solves): `shown_pose` goes on along it, turned.
+    /// Returns the turned pose the solve ended at.
+    pub fn turn_span(&mut self, b: rp::RigidBodyHandle, turn: Quat, at: Vec3) -> Option<(Vec3, Quat)> {
         let (i, g) = b.into_raw_parts();
-        let Some(p) = self.bodies.persist.get_mut(i as usize).filter(|p| p.live && p.generation == g) else { return };
-        if let Some(span) = p.span.as_mut() {
-            span.from_rot = (turn * span.from_rot).normalize();
-            span.to_rot = (turn * span.to_rot).normalize();
-        }
+        let span = self.bodies.persist.get_mut(i as usize).filter(|p| p.live && p.generation == g)?.span.as_mut()?;
+        let turned = |pos: Vec3, rot: Quat| {
+            let to = (turn * rot).normalize();
+            (pos + rot * at - to * at, to)
+        };
+        (span.from_pos, span.from_rot) = turned(span.from_pos, span.from_rot);
+        (span.to_pos, span.to_rot) = turned(span.to_pos, span.to_rot);
+        Some((span.to_pos, span.to_rot))
     }
 
     /// Touching pairs narrow.rs made alone (Stats.ContactsCount adds them to rapier's).

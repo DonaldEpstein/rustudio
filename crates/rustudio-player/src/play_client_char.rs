@@ -36,6 +36,11 @@ fn client_rig_type(cd: &Document, humanoid: Ref) -> RigType {
     }
 }
 
+/// Which of the character's parts collide, as the client's copy has them now.
+fn collide_map(cd: &Document, parts: &[(Ref, Xform)]) -> HashMap<Ref, bool> {
+    parts.iter().map(|&(r, _)| (r, !matches!(cd.prop(r, "CanCollide"), Some(Variant::Bool(false))))).collect()
+}
+
 /// Computes `seat * C0 * C1^-1` for a `SeatWeld` on `seat` in `cd`.
 fn client_seat_root_xform(cd: &Document, seat: Ref) -> Option<Xform> {
     use rustudio_engine::ltypes::{cf_inv, cf_mul};
@@ -913,17 +918,15 @@ impl ClientCharSim {
                 Some(Variant::String(g)) if !g.is_empty() => g,
                 _ => rustudio_core::collision_groups::DEFAULT.to_string(),
             };
-            let mut collide_map = std::collections::HashMap::new();
             let mut group_vec: Vec<(Ref, String)> = Vec::new();
             for &(pr, _) in &parts {
-                collide_map.insert(pr, !matches!(cd.prop(pr, "CanCollide"), Some(Variant::Bool(false))));
                 let g = match cd.prop(pr, "CollisionGroup") {
                     Some(Variant::String(g)) if !g.is_empty() => g,
                     _ => rustudio_core::collision_groups::DEFAULT.to_string(),
                 };
                 group_vec.push((pr, g));
             }
-            p.sync_humanoid_collide(model, &collide_map);
+            p.sync_humanoid_collide(model, &collide_map(cd, &parts));
             p.sync_humanoid_groups(model, group_vec.iter().map(|(r, g)| (*r, g.as_str())));
             let at = anchored.then(|| xform_of(cd, root).or(self.last_root)).flatten();
             p.anchor_humanoid(model, at);
@@ -1087,13 +1090,15 @@ impl ClientCharSim {
             return;
         }
 
-        // Ragdoll / Physics articulation.
-        let disabled_rig_joint = (!eval_sm || matches!(state_after, State::Ragdoll | State::PlatformStanding))
-            && hum_glue::has_disabled_rig_joint_in_doc(cd, model, root);
-        let want_art = matches!(state_after, State::Ragdoll | State::Physics) || disabled_rig_joint;
+        // The state's limbs: their CanCollide, and whether they come loose.
+        let want_art = hum_glue::limbs_loose(cd, model, root, state_after, eval_sm);
+        if change.is_some() && !hum_glue::set_state_collide(cd, model, state_after, want_art).is_empty() {
+            p.sync_humanoid_collide(model, &collide_map(cd, &parts));
+        }
         let is_art = p.is_humanoid_articulated(model);
         if want_art {
-            let ragdoll_synth = state_after == State::Ragdoll && !disabled_rig_joint;
+            let ragdoll_synth =
+                state_after == State::Ragdoll && !hum_glue::has_disabled_rig_joint_in_doc(cd, model, root);
             let _ = p.set_humanoid_articulated(cd, model, root, true, ragdoll_synth);
         } else if is_art {
             if let Some((rxf, v_avg)) = p.set_humanoid_articulated(cd, model, root, false, false) {
