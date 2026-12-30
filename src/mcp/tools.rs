@@ -106,7 +106,7 @@ pub static TOOLS: &[ToolDef] = &[
         "Records the 3D view for `seconds` and returns its frames on one contact-sheet PNG (left to right, top to bottom), to see an animation, an effect or the game playing. Records what is in view: the edit view (a clip preview or a plugin's animation too), or the client or server in front in Play. The JSON gives each frame's measured time (times_s), the size of one frame, columns, rows and the mode; a slow machine takes fewer frames and says so. Waits once for what is in sight to load (up to 20 s), then records.",
         r#"{"seconds": {"type": "number", "minimum": 0.1, "maximum": 20, "description": "How long to record (default 2)"},
             "frames": {"type": "integer", "minimum": 1, "maximum": 48, "description": "How many frames, evenly spaced: the first at once, the last at the end (default 12)"},
-            "path": {"type": "string", "description": "Also save the frames, at most 800 px on their longest side (absolute path): ending in .gif, an animated GIF at the real speed; without an extension, a folder of 0000.png, 0001.png, ... (made if missing; refuses to overwrite). Not on the web"}}"#, []),
+            "path": {"type": "string", "description": "Also save the frames, at most 800 px on their longest side (absolute path): ending in .mp4 or .webm (needs ffmpeg installed) or .gif, a film at the real speed; without an extension, a folder of 0000.png, 0001.png, ... (made if missing; refuses to overwrite). Not on the web"}}"#, []),
     tool!("list_plugins", Read, false, false,
         "The Studio plugins loaded in this window: id, name, file, whether running, errors.",
         "{}", []),

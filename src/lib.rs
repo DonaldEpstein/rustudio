@@ -37,6 +37,7 @@ pub mod ui_pointer;
 pub mod update;
 pub mod account_ui;
 pub mod char_builder;
+mod clip;
 mod ugc;
 pub mod ribbon_quick;
 #[cfg(target_os = "macos")]
@@ -183,6 +184,7 @@ rustudio — edit Roblox places (.rbxl/.rbxlx) and models (.rbxm/.rbxmx)
 
 usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT.json]
                 [--bench OUT.json [--seconds N]]
+       rustudio FILE --fast-play [--seconds N] [--shots T1,T2 --screenshot OUT.png] [--record OUT.mp4]
 
   FILE                 open a place or model on start
   --demo               start with the sample scene
@@ -217,6 +219,11 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
   --play-connect IP:PORT --play-invite FILE
                        join a trusted Rustudio host with its private invite
   --play-only          --no-ui --play
+  --fast-play          play the place as fast as the machine allows, in simulated
+                       time and without a window: --headless --play-only
+                       --from-play --no-plugins --fixed-dt 1/60. With --seconds,
+                       --shots or --record to end it; --fixed-dt DT and
+                       --no-render still choose the step and no pictures
   --playtest-only P    open place P straight into Play Solo in one window with
                        only the game view (no editor UI); the run ends on Leave
                        or window close and never saves P
@@ -260,6 +267,16 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
   --shot-after S       with --screenshot: take it S seconds after start
   --shots T1,T2,…      with --screenshot: a shot (window and viewport) at each time,
                        the Output log and frame times with each (FILE-<t>s.png …)
+  --record FILE[@START[:SECONDS]]  film the window (with --no-ui: the game) from
+                       START (default 0) for SECONDS (default: to the end of the
+                       run) on the harness clock: .mp4 or .webm (needs ffmpeg on
+                       PATH), .gif, or without an extension a new folder of
+                       0000.png, 0001.png, ... Under --fixed-dt the pictures are
+                       evenly spaced in game time however fast the machine is;
+                       else a late one is preceded by copies of the last
+  --record-fps N       its pictures a second (1 to 60, default 30). Under
+                       --fixed-dt the nearest rate with a whole number of steps
+                       between two pictures
   --from-play          harness times (shots, --luau, --key) count from Play start
   --write-corpus DIR   write the fidelity corpus places (demo, control) and exit
   --plugin FILE        load this Studio plugin (.lua/.luau/.rbxm/.rbxmx) once the place
@@ -385,10 +402,8 @@ fn rerun_headless() -> Option<i32> {
     use std::os::unix::fs::OpenOptionsExt;
     let argv: Vec<String> = std::env::args().collect();
     let testing = is_test_run(&argv);
-    // (--headless / --no-render need no display at all: src/offscreen.rs)
-    let offscreen = argv.iter().any(|a| a == "--headless" || a == "--no-render");
     if !testing
-        || offscreen
+        || headless_arg(&argv)
         || std::env::var_os("RUSTUDIO_HEADLESS_CHILD").is_some()
         || std::env::var_os("RUSTUDIO_VISIBLE_TESTS").is_some()
     {
@@ -577,14 +592,20 @@ fn open_project(command: &str, file: &std::path::Path) -> Result<(rustudio_core:
 #[cfg(not(target_arch = "wasm32"))]
 fn is_test_run(argv: &[String]) -> bool {
     let has = |f: &str| argv.iter().any(|a| a == f);
-    ["--screenshot", "--self-test", "--bench", "--profile-capture", "--ui-shots", "--result", "--fail-on-error"].iter().any(|f| has(f))
-        || ((has("--no-ui") || has("--play-only") || has("--playtest-only")) && has("--seconds"))
+    ["--screenshot", "--record", "--self-test", "--bench", "--profile-capture", "--ui-shots", "--result", "--fail-on-error"].iter().any(|f| has(f))
+        || ((has("--no-ui") || has("--play-only") || has("--playtest-only") || has("--fast-play")) && has("--seconds"))
+}
+
+/// A run that needs no display at all (src/offscreen.rs).
+#[cfg(not(target_arch = "wasm32"))]
+fn headless_arg(argv: &[String]) -> bool {
+    argv.iter().any(|a| a == "--headless" || a == "--no-render" || a == "--fast-play")
 }
 
 /// A run without a window, or inside the test runs' headless compositor.
 #[cfg(not(target_arch = "wasm32"))]
 fn offscreen_run(argv: &[String]) -> bool {
-    argv.iter().any(|a| a == "--headless" || a == "--no-render") || std::env::var_os("RUSTUDIO_HEADLESS_CHILD").is_some()
+    headless_arg(argv) || std::env::var_os("RUSTUDIO_HEADLESS_CHILD").is_some()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -652,7 +673,7 @@ pub fn run() -> eframe::Result<()> {
             }
         }
         // Headless runs are silent unless --audio (before any thread starts).
-        let headless = argv.iter().any(|a| a == "--headless" || a == "--no-render");
+        let headless = headless_arg(&argv);
         if headless && !argv.iter().any(|a| a == "--audio") && std::env::var_os("RUSTUDIO_NO_AUDIO").is_none() {
             std::env::set_var("RUSTUDIO_NO_AUDIO", "1");
         }
@@ -918,6 +939,9 @@ pub fn run() -> eframe::Result<()> {
     let mut show_core_ui: Option<bool> = None;
     let mut seconds_given = false;
     let mut fixed_dt: Option<f64> = None;
+    let mut record: Option<clip::Record> = None;
+    let mut record_fps: Option<f64> = None;
+    let mut fast_play = false;
     let mut fail_on_error = false;
     let mut result: Option<PathBuf> = None;
     let mut plugin_files: Vec<PathBuf> = Vec::new();
@@ -953,6 +977,21 @@ pub fn run() -> eframe::Result<()> {
                     .unwrap_or_default()
             }
             "--from-play" => from_play = true,
+            "--record" => match clip::Record::parse(&args.next().unwrap_or_default()) {
+                Ok(r) => record = Some(r),
+                Err(e) => {
+                    eprintln!("--record: {e}");
+                    std::process::exit(2);
+                }
+            },
+            "--record-fps" => {
+                let v = args.next().unwrap_or_default();
+                record_fps = v.parse().ok().filter(|f| (1.0..=60.0).contains(f));
+                if record_fps.is_none() {
+                    eprintln!("--record-fps: can't read {v:?} (1 to 60)");
+                    std::process::exit(2);
+                }
+            }
             "--bench-vsync" => bench_vsync = true,
             "--log" => log_out = args.next().map(PathBuf::from),
             "--ui-click" => {
@@ -1361,6 +1400,15 @@ pub fn run() -> eframe::Result<()> {
                 start_play = true;
                 playtest_only = true;
             }
+            "--fast-play" => {
+                fast_play = true;
+                no_ui = true;
+                start_play = true;
+                headless = true;
+                from_play = true;
+                no_plugins = true;
+                fixed_dt.get_or_insert(1.0 / 60.0);
+            }
             "--overlays" => overlays = true,
             "--headless" => headless = true,
             "--no-render" => {
@@ -1440,8 +1488,22 @@ pub fn run() -> eframe::Result<()> {
         eprintln!("--no-ui: --self-test and --ui-shots drive the editor's UI; run them without --no-ui");
         std::process::exit(2);
     }
+    if let Some(r) = &mut record {
+        r.fps = record_fps.unwrap_or(r.fps);
+        let problem = if no_render {
+            Err("--no-render draws nothing to record".to_string())
+        } else if r.seconds.is_none() && !(no_ui && seconds_given) && shots.is_empty() {
+            Err("say how long: FILE@START:SECONDS, or end the run with --seconds (with --no-ui) or --shots".into())
+        } else {
+            r.prepare()
+        };
+        if let Err(e) = problem {
+            eprintln!("--record: {e}");
+            std::process::exit(2);
+        }
+    }
     // The screenshot shows the editor with something in it to look at.
-    if screenshot.is_some() && open.is_none() {
+    if (screenshot.is_some() || record.is_some()) && open.is_none() {
         demo = true;
     }
 
@@ -1515,6 +1577,9 @@ pub fn run() -> eframe::Result<()> {
         no_addons,
         device: device.map(|id| (id, portrait)),
         start_play_multi,
+        needs_place: playtest_only || fast_play,
+        record,
+        recorded: None,
     };
     // No vsync when measuring, so frame times show the real cost.
     // (--fixed-dt: as fast as the machine allows)

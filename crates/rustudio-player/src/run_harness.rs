@@ -138,15 +138,16 @@ impl RunHarness {
 
     /// Seconds on the harness clock (None before Play when --from-play).
     pub fn now(&self) -> Option<f32> {
+        self.seconds().map(|t| t as f32)
+    }
+
+    /// `now`, exact to the step in long runs too.
+    pub fn seconds(&self) -> Option<f64> {
         if self.from_play {
-            if self.play_started.is_some() {
-                if let Some(t) = self.play_game_time {
-                    return Some(t as f32);
-                }
-            }
-            self.play_started.map(|t| rustudio_core::sim_clock::since(t).as_secs_f32())
+            let started = self.play_started?;
+            Some(self.play_game_time.unwrap_or_else(|| rustudio_core::sim_clock::since(started).as_secs_f64()))
         } else {
-            Some(self.unheld_now() - self.held)
+            Some(rustudio_core::sim_clock::since(self.started).as_secs_f64() - f64::from(self.held))
         }
     }
 
@@ -491,7 +492,10 @@ impl RunHarness {
         }
         let shot = ctx.input(|i| {
             i.raw.events.iter().find_map(|e| match e {
-                egui::Event::Screenshot { image, .. } if self.screenshot_requested => Some(image.clone()),
+                // (one with data is another's: a recording's picture of the frame before)
+                egui::Event::Screenshot { image, user_data, .. } if self.screenshot_requested && user_data.data.is_none() => {
+                    Some(image.clone())
+                }
                 _ => None,
             })
         });

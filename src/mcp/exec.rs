@@ -133,6 +133,9 @@ impl Editor {
 
     fn mcp_tool(&mut self, ctx: &egui::Context, tool: &str, a: &J) -> Step {
         let r: R<Step> = match tool {
+            "screenshot" | "record_view" | "frame_shot" | "shot_path" | "inspect_pixel" if self.harness.run.no_render => {
+                Err("This run draws nothing (--no-render): start one that does for pictures".into())
+            }
             "bee_inspect" | "bee_open" | "bee_edit" | "bee_sample" | "bee_seek" | "bee_clip" =>
                 self.mcp_writable().and_then(|_| self.mcp_bee(tool, a)).map(|j| ToolResult::text(j.to_string()).into()),
             "session_info" => Ok(self.mcp_session_info().into()),
@@ -1336,9 +1339,17 @@ impl Editor {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn mcp_send_input(&mut self, a: &J) -> R<Step> {
+        let now = self.harness.run.now().ok_or("The input clock isn't running (a --from-play run before Play)")?;
+        let until = self.mcp_queue_input(a, now)?;
+        Ok(Step::Wait(Op::Input { until: until + 0.1 }, super::wall_limit((until - now) as f64, 30)))
+    }
+
+    /// Queues the input `steps`, timed from `now` on the harness clock: when
+    /// the last of it happens.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_queue_input(&mut self, a: &J, now: f32) -> R<f32> {
         use crate::app::HarnessAction as H;
         let steps = a.get("steps").and_then(|s| s.as_array()).ok_or("steps: a list")?;
-        let now = self.harness.run.now().ok_or("The input clock isn't running (a --from-play run before Play)")?;
         let mut out = Vec::new();
         let mut until = now;
         for (i, st) in steps.iter().enumerate() {
@@ -1374,7 +1385,7 @@ impl Editor {
             until = until.max(at);
         }
         self.harness.run.input.actions.extend(out);
-        Ok(Step::Wait(Op::Input { until: until + 0.1 }, Duration::from_secs_f32(until - now + 30.0)))
+        Ok(until)
     }
 
     fn mcp_set_camera(&mut self, a: &J) -> R<ToolResult> {
@@ -1954,7 +1965,7 @@ impl Editor {
         );
         Ok(Step::Wait(
             Op::Profile {
-                started: Instant::now(),
+                started: rustudio_core::sim_clock::now(),
                 duration: Duration::from_secs_f64(seconds),
                 top,
                 spikes,
@@ -1962,7 +1973,7 @@ impl Editor {
                 capture_scripts,
                 guard,
             },
-            Duration::from_secs_f64(seconds + 30.0),
+            super::wall_limit(seconds, 30),
         ))
     }
 
@@ -2302,7 +2313,7 @@ impl Editor {
             },
             Op::Profile { started, duration, top, spikes, save_path, capture_scripts, guard } => {
                 ctx.request_repaint();
-                if started.elapsed() < *duration {
+                if rustudio_core::sim_clock::since(*started) < *duration {
                     return None;
                 }
                 rustudio_core::profiler::pause();
@@ -2574,7 +2585,8 @@ impl Editor {
             }
             *requested = true;
             *settled = ready && !loading;
-            let direct = self.mcp_read_view(|r, rs| r.read_frame(rs));
+            // (--no-ui: the frame is the view, with the game's GUI in it)
+            let direct = (!self.harness.run.no_ui).then(|| self.mcp_read_view(|r, rs| r.read_frame(rs))).flatten();
             if let Some((w, h, rgba)) = direct {
                 return Some(shot_result(w, h, rgba, save.as_deref(), *settled));
             }
@@ -2586,7 +2598,7 @@ impl Editor {
         }
         let image = ctx.input(|i| {
             i.raw.events.iter().find_map(|e| match e {
-                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                egui::Event::Screenshot { image, user_data, .. } if user_data.data.is_none() => Some(image.clone()),
                 _ => None,
             })
         });
@@ -3130,6 +3142,7 @@ mod tests {
             crate::app::Harness::test_empty(),
             false,
         );
+        app.ed.harness.run.no_render = false;
         let before = app.ed.game.cam.pos;
         match app.ed.mcp_call(&ctx, "frame_shot", &json!({ "point": [10, 5, -20], "path": "relative.png" })) {
             Step::Done(r) => {
@@ -3236,6 +3249,7 @@ mod tests {
         use crate::mcp::Step;
         let ctx = egui::Context::default();
         let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, crate::app::Harness::test_empty(), false);
+        app.ed.harness.run.no_render = false;
         let ed = &mut app.ed;
         let dir = std::env::temp_dir().join(format!("rustudio-hidden-shot-test-{}", std::process::id()));
         let path = json!({ "poses": [{ "position": [0, 10, 20], "look_at": [0, 0, 0] }], "dir": dir.to_string_lossy() });

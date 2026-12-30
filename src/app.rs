@@ -180,6 +180,14 @@ pub struct Harness {
     pub device: Option<(String, bool)>,
     /// `--play-multi N`: start Server & Clients with `N` clients right after loading.
     pub start_play_multi: Option<usize>,
+    /// The run is about the place it is given: ending it (exit 2) when that
+    /// doesn't open, not playing an empty one.
+    pub needs_place: bool,
+    /// `--record FILE`: the film being taken, and what became of it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub record: Option<crate::clip::Record>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub recorded: Option<Result<serde_json::Value, String>>,
 }
 
 #[cfg(test)]
@@ -245,6 +253,11 @@ impl Harness {
             no_addons: true,
             device: None,
             start_play_multi: None,
+            needs_place: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            record: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            recorded: None,
         }
     }
 }
@@ -859,6 +872,7 @@ impl RustudioApp {
             no_addons: false,
             device: None,
             start_play_multi: None,
+            needs_place: false,
         };
         Self::new(cc, None, harness, demo)
     }
@@ -1939,8 +1953,8 @@ impl Editor {
             }
             Err(e) => {
                 // A playtest run has no editor to show the error in: report it on stderr and exit.
-                if self.harness.run.playtest_only {
-                    eprintln!("--playtest-only: could not open {}: {e}", path.display());
+                if self.harness.needs_place {
+                    eprintln!("rustudio: could not open {}: {e}", path.display());
                     std::process::exit(2);
                 }
                 if dropped_previous {
@@ -6713,6 +6727,7 @@ impl RustudioApp {
         }
         // (the whole frame, for --bench: the editor's and --no-ui's alike)
         let _frame_scope = rustudio_core::bench::scope("frame");
+        crate::clip::deliver(ui.ctx());
         rustudio_core::sim_clock::advance();
         #[cfg(not(target_arch = "wasm32"))]
         if std::env::var_os("RUSTUDIO_GAME_CLOCK").is_none() {
@@ -8489,12 +8504,66 @@ impl Editor {
             return;
         }
         crate::plugin_host::widgets_ui::on_exit();
-        let extras = self.harness.run.result.as_ref().map(|_| [
-            ("plugins", self.plugins.result_json()),
-            ("plugin_toolbars", self.plugin_ui_json()),
-            ("toolbox", self.toolbox.result_json()),
-        ]);
-        self.harness.run.finish_run(&self.game, ctx, reason, extras.into_iter().flatten());
+        if let Some(rec) = self.harness.record.take() {
+            self.recorded(rec);
+        }
+        let mut extras = Vec::new();
+        if self.harness.run.result.is_some() {
+            extras = vec![
+                ("plugins", self.plugins.result_json()),
+                ("plugin_toolbars", self.plugin_ui_json()),
+                ("toolbox", self.toolbox.result_json()),
+            ];
+            if let Some(Ok(film)) = &self.harness.recorded {
+                extras.push(("record", film.clone()));
+            }
+        }
+        self.harness.run.finish_run(&self.game, ctx, reason, extras);
+        if matches!(self.harness.recorded, Some(Err(_))) {
+            EXIT_CODE.fetch_max(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// `--record` is over: its file is written.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn recorded(&mut self, rec: crate::clip::Record) {
+        let film = rec.finish();
+        match &film {
+            Ok(film) => {
+                let line = format!("[record] {}", film["path"].as_str().unwrap_or_default());
+                println!("{line}");
+                self.harness.run.shot_lines.push(line);
+            }
+            Err(e) => eprintln!("--record: {e}"),
+        }
+        self.harness.recorded = Some(film);
+    }
+
+    /// `--record`'s frame, and why the run is over if it is. `reason`: the
+    /// shots', which a recording with a length of its own outlasts.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn record_tick(&mut self, ctx: &egui::Context, reason: Option<&'static str>) -> Option<&'static str> {
+        let Some(mut rec) = self.harness.record.take() else { return reason };
+        rec.ended = rec.ended.or(reason);
+        match self.harness.run.seconds().map_or(Ok(false), |now| rec.tick(ctx, now)) {
+            Ok(false) => {
+                let over = rec.ended.filter(|_| rec.seconds.is_none());
+                self.harness.record = Some(rec);
+                over
+            }
+            Ok(true) => {
+                let run = &self.harness.run;
+                let last = run.screenshot.is_none() && run.end_after.is_none();
+                let over = rec.ended.or(last.then_some("recorded"));
+                self.recorded(rec);
+                over
+            }
+            Err(e) => {
+                eprintln!("--record: {e}");
+                self.harness.recorded = Some(Err(e));
+                Some("record-failed")
+            }
+        }
     }
 }
 
@@ -8563,6 +8632,7 @@ impl Editor {
                 }
             }
         });
+        let reason = self.record_tick(ctx, reason);
         if let Some(reason) = reason {
             self.finish_run(ctx, reason);
         }

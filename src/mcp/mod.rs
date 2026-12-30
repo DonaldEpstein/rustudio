@@ -22,6 +22,10 @@
 //! loop while the window is hidden and gets no frames): most answer at once,
 //! the rest (yielding Luau, Play, screenshots, loads, waits) are polled each
 //! tick until done.
+//!
+//! What a call lets the game do is measured on the run's clock (sim_clock.rs),
+//! so under `--fixed-dt` a key held a second is held a simulated one. Limits
+//! that only keep a call from hanging are wall time (`wall_limit`).
 
 #[cfg(not(target_arch = "wasm32"))]
 mod badges;
@@ -324,6 +328,14 @@ pub(crate) enum Op {
         requested: bool,
         start_seq: u64,
     },
+}
+
+/// The wall time a call may take that lets the game go on for `game` seconds,
+/// `spare` more in real time. A simulated second takes what the machine needs
+/// for it.
+fn wall_limit(game: f64, spare: u64) -> Duration {
+    let game = if rustudio_core::sim_clock::on() { game * 20.0 } else { game };
+    Duration::from_secs_f64(game) + Duration::from_secs(spare)
 }
 
 pub(crate) struct Pending {
