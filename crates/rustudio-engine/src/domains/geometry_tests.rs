@@ -1186,3 +1186,109 @@ fn editor_non_manifold_corner_union_falls_back_to_tangent_complete_mesh_data2() 
     assert!(!parsed.positions.is_empty());
     assert!(parsed.projection_tags.iter().all(|&t| (1..=6).contains(&t)));
 }
+
+/// Read/WritePixelsBuffer refuse a position or size that is not a finite
+/// number with the bounds error (a NaN passed the float comparisons and
+/// sliced past the image), and the image is left as it was.
+#[test]
+fn editable_image_buffers_refuse_non_finite_rects() {
+    let out = run(r#"
+local AS=game:GetService("AssetService")
+local img=AS:CreateEditableImage({Size=Vector2.new(1,1)})
+img:WritePixelsBuffer(Vector2.zero,Vector2.one,buffer.create(4))
+local nan=0/0
+for _,c in {{Vector2.new(nan,nan),Vector2.new(2,1)},{Vector2.new(nan,0),Vector2.new(1,1)},{Vector2.new(math.huge,0),Vector2.new(1,1)},{Vector2.new(0,0),Vector2.new(nan,nan)},{Vector2.new(-0.5,0),Vector2.new(1,1)}} do
+    local n=math.max(0,math.floor(c[2].X))*math.max(0,math.floor(c[2].Y))*4
+    local b=buffer.create(n==n and n or 0) buffer.fill(b,0,255)
+    local okw,ew=pcall(img.WritePixelsBuffer,img,c[1],c[2],b)
+    local okr,er=pcall(img.ReadPixelsBuffer,img,c[1],c[2])
+    print("w",okw,ew) print("r",okr,er)
+end
+print("px",buffer.readu32(img:ReadPixelsBuffer(Vector2.zero,Vector2.one),0))
+print(pcall(img.WritePixelsBuffer,img,Vector2.zero,Vector2.new(1e30,1),buffer.create(4)))
+"#);
+    let lines: Vec<&str> = out.lines().collect();
+    for l in &lines[..10] {
+        assert!(l.contains("false") && l.contains("within EditableImage bounds"), "{l}\n{out}");
+    }
+    assert!(lines[10].starts_with("px 0 "), "{out}");
+    assert!(lines[11].starts_with("false") && lines[11].contains("buffer length"), "{out}");
+}
+
+/// Huge coordinates and radii draw only what lies on the image and return
+/// at once (the loops used to walk every row and column of the shape).
+#[test]
+fn editable_image_huge_shapes_return_at_once() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(run(r#"
+local AS=game:GetService("AssetService")
+local function count(img)
+    local b,n=img:ReadPixelsBuffer(Vector2.zero,Vector2.new(4,4)),0
+    for i=3,buffer.len(b)-1,4 do if buffer.readu8(b,i)>0 then n+=1 end end
+    return n
+end
+local white,O=Color3.new(1,1,1),Enum.ImageCombineType.Overwrite
+local a=AS:CreateEditableImage({Size=Vector2.new(4,4)})
+a:DrawLine(Vector2.new(0,0),Vector2.new(1e30,0),white,0,O)
+local b=AS:CreateEditableImage({Size=Vector2.new(4,4)})
+b:DrawLine(Vector2.new(0,0),Vector2.new(1e30,0),white,0,O,Enum.AntiAliasing.Disabled)
+local c=AS:CreateEditableImage({Size=Vector2.new(4,4)})
+c:DrawCircle(Vector2.new(1,1),1e12,white,0,O)
+local d=AS:CreateEditableImage({Size=Vector2.new(4,4)})
+d:DrawCircle(Vector2.new(-1e30,-1e30),1e30,white,0,O)
+local e=AS:CreateEditableImage({Size=Vector2.new(4,4)})
+e:DrawRectangle(Vector2.new(1e30,1e30),Vector2.new(1e30,1e30),white,0,O)
+e:DrawRectangle(Vector2.new(-1e30,-1e30),Vector2.new(1e30,1e30),white,0,O)
+print("counts",count(a),count(b),count(c),count(e))
+"#));
+    });
+    let out = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the draws returned");
+    assert!(out.contains("counts 4 4 16 0"), "{out}");
+}
+
+/// Valid draws give the same pixels as before the bounds above were
+/// added: a checksum of lines (steep, shallow, anti-aliased or not), circles,
+/// rectangles partly off the image and fractional buffer rects (the value
+/// the drawing code gave before those bounds).
+#[test]
+fn editable_image_valid_draws_keep_their_pixels() {
+    let out = run(r#"
+local AS=game:GetService("AssetService")
+local img=AS:CreateEditableImage({Size=Vector2.new(37,23)})
+local B,O,A=Enum.ImageCombineType.BlendSourceOver,Enum.ImageCombineType.Overwrite,Enum.ImageCombineType.AlphaBlend
+local off=Enum.AntiAliasing.Disabled
+img:DrawRectangle(Vector2.new(-5,-3),Vector2.new(20,12),Color3.new(0.2,0.4,0.6),0.1,O)
+img:DrawRectangle(Vector2.new(30.7,18.2),Vector2.new(20,20),Color3.new(0.9,0.1,0.3),0.5,B)
+img:DrawCircle(Vector2.new(18.4,11.6),7.3,Color3.new(1,0.5,0),0.25,B)
+img:DrawCircle(Vector2.new(2,20),5,Color3.new(0,1,0.5),0,O,off)
+img:DrawCircle(Vector2.new(40,-2),9,Color3.new(0.3,0.3,1),0.4,A)
+img:DrawLine(Vector2.new(0,0),Vector2.new(36,22),Color3.new(1,1,1),0,B)
+img:DrawLine(Vector2.new(3,22),Vector2.new(9,0),Color3.new(1,0,1),0.3,B)
+img:DrawLine(Vector2.new(1.5,5.5),Vector2.new(60,9),Color3.new(0,1,1),0,O,off)
+img:DrawLine(Vector2.new(20,1),Vector2.new(22,80),Color3.new(1,1,0),0.2,B,off)
+img:DrawLine(Vector2.new(5,17),Vector2.new(5,17),Color3.new(1,0,0),0,O)
+local b=buffer.create(3*2*4) for i=0,buffer.len(b)-1 do buffer.writeu8(b,i,(i*37)%256) end
+img:WritePixelsBuffer(Vector2.new(10.6,3.2),Vector2.new(3.9,2.5),b)
+local r=img:ReadPixelsBuffer(Vector2.new(0.4,0.3),Vector2.new(36.5,22.6))
+local h=0
+for i=0,buffer.len(r)-1 do h=(h*31+buffer.readu8(r,i))%2147483647 end
+print("hash",buffer.len(r),h)
+"#);
+    assert!(out.contains("hash 3168 2055526165 "), "{out}");
+}
+
+/// A datatype key that is not UTF-8 names no member: it errors as an
+/// unknown member instead of matching one.
+#[test]
+fn non_utf8_datatype_keys_name_no_member() {
+    let out = run(r#"
+print(pcall(function() return Vector3.zero["Magnitude\255"] end))
+print(pcall(function() return CFrame.new()["Position\192"] end))
+"#);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "{out}");
+    for l in lines {
+        assert!(l.starts_with("false") && l.contains("valid member"), "{out}");
+    }
+}

@@ -12746,7 +12746,47 @@ mod client_start_order_tests {
             _G.out = tostring(_G.fine) .. " " .. tostring(_G.damaged) .. " " .. tostring(char and char:FindFirstChild("Humanoid") ~= nil)
         "#);
         assert_eq!(out, "true nil true");
-        assert!(game.log.iter().any(|l| l.text.contains("Damaged: malformed bytecode")), "{:?}", game.log.iter().map(|l| &l.text).collect::<Vec<_>>());
+        assert!(game.log.iter().any(|l| l.text.contains("binary chunk")), "{:?}", game.log.iter().map(|l| &l.text).collect::<Vec<_>>());
+    }
+
+    /// Script source is text: a ModuleScript whose Source is valid compiled
+    /// bytecode fails to load when required in Play, and its code never runs.
+    #[test]
+    fn a_module_holding_bytecode_does_not_run() {
+        let mut game = Game::new(None);
+        let root = game.doc.dom.root_ref();
+        let rs = game.doc.find_child(root, "ReplicatedStorage")
+            .unwrap_or_else(|| game.doc.dom.insert(root, InstanceBuilder::new("ReplicatedStorage").with_name("ReplicatedStorage")));
+        let sp = game.doc.find_child(root, "StarterPlayer")
+            .unwrap_or_else(|| game.doc.dom.insert(root, InstanceBuilder::new("StarterPlayer").with_name("StarterPlayer")));
+        let sps = game.doc.find_child(sp, "StarterPlayerScripts")
+            .unwrap_or_else(|| game.doc.dom.insert(sp, InstanceBuilder::new("StarterPlayerScripts").with_name("StarterPlayerScripts")));
+        let ss = game.doc.find_child(root, "ServerScriptService")
+            .unwrap_or_else(|| game.doc.dom.insert(root, InstanceBuilder::new("ServerScriptService").with_name("ServerScriptService")));
+        // Valid bytecode that is valid UTF-8 (a String Source): the first key
+        // name whose chunk compiles so (a field's hash byte varies with it).
+        let (key, text) = (0..20_000)
+            .find_map(|i| {
+                let key = format!("ran{i}");
+                let b = rustudio_engine::bytecode_cache::compiler().compile(&format!("_G.{key} = true return 42")).ok()?;
+                String::from_utf8(b).ok().map(|text| (key, text))
+            })
+            .expect("a key whose chunk compiles to UTF-8 bytecode");
+        game.doc.dom.insert(rs, InstanceBuilder::new("ModuleScript").with_name("Compiled").with_property("Source", text));
+        let require = r#"local ok, e = pcall(require, game:GetService("ReplicatedStorage"):WaitForChild("Compiled")) _G.req = tostring(ok) .. " " .. tostring(e)"#;
+        game.doc.dom.insert(sps, InstanceBuilder::new("LocalScript").with_name("Requirer").with_property("Source", require.to_string()));
+        game.doc.dom.insert(ss, InstanceBuilder::new("Script").with_name("Requirer").with_property("Source", require.to_string()));
+        game.start_play_joined();
+        tick(&mut game, 60);
+        // (require fails as a module that errored while loading; the Output
+        // names why)
+        let out = client_string(&mut game, &format!("_G.out = tostring(_G.{key}) .. '|' .. tostring(_G.req)"));
+        assert!(out.starts_with("nil|false "), "{out}");
+        let e = game
+            .run_luau(Side::Server, &format!("error('OUT[' .. tostring(_G.{key}) .. '|' .. tostring(_G.req) .. ']', 0)"))
+            .unwrap_or_default();
+        assert!(e.contains("OUT[nil|false "), "{e}");
+        assert!(game.log.iter().any(|l| l.text.contains("attempt to load a binary chunk")), "{:?}", game.log.iter().map(|l| &l.text).collect::<Vec<_>>());
     }
 
     #[test]

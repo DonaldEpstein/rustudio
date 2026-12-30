@@ -20446,7 +20446,8 @@ fn compile_script(lua: &Lua, r: Ref, vm: Option<&Table>) -> mlua::Result<Functio
             .set_name(chunk_label)
             .set_environment(env)
             .into_function(),
-        None => match lua.load(&source)
+        // (Source is text: a Source that looks like bytecode is refused.)
+        None => match lua.load(&source).set_mode(mlua::chunk::ChunkMode::Text)
             .set_name(chunk_label.clone())
             .set_environment(env.clone())
             .into_function()
@@ -20521,6 +20522,7 @@ pub(crate) fn load_module_for_debug(lua: &Lua, args: Variadic<Value>) -> mlua::R
     let chunk_label = place_chunk_name(&name);
     let loaded = match lua
         .load(&source)
+        .set_mode(mlua::chunk::ChunkMode::Text)
         .set_name(chunk_label.clone())
         .set_environment(env.clone())
         .into_function()
@@ -22052,6 +22054,94 @@ mod tests {
         let (_, ws, n): (f64, mlua::Value, String) = load(&good).unwrap().call(()).unwrap();
         assert!(ws.is_nil());
         assert_eq!(n, "1000000");
+    }
+
+    /// Valid bytecode that is also valid UTF-8 text, as a script's Source can
+    /// hold it: `_G.<key> = true return 42` for the first key name whose
+    /// compiled form is UTF-8 (a field's hash byte varies with its name).
+    fn bytecode_as_text() -> (String, String) {
+        (0..20_000)
+            .find_map(|i| {
+                let key = format!("ran{i}");
+                let b = crate::bytecode_cache::compiler().compile(&format!("_G.{key} = true return 42")).ok()?;
+                String::from_utf8(b).ok().map(|text| (key, text))
+            })
+            .unwrap_or_else(|| {
+                let b = crate::bytecode_cache::compiler().compile("_G.ran0 = true return 42").unwrap();
+                let high: Vec<(usize, u8)> = b.iter().copied().enumerate().filter(|(_, v)| *v >= 0x80).collect();
+                panic!("no key compiles to UTF-8 bytecode; bytes >= 0x80 in the first: {high:?} of {b:?}")
+            })
+    }
+
+    /// Only a load that asks for bytecode takes it: text that is valid
+    /// bytecode (a Source) is refused by a plain load and by a script's
+    /// compile, and does not run.
+    #[test]
+    fn source_that_is_bytecode_is_refused() {
+        let (key, text) = bytecode_as_text();
+        let lua = Lua::new();
+        let err = lua.load(&text).into_function().unwrap_err().to_string();
+        assert!(err.contains("attempt to load a binary chunk"), "{err}");
+        let err = lua.load(&text).eval::<i32>().unwrap_err().to_string();
+        assert!(err.contains("attempt to load a binary chunk"), "{err}");
+        let err = lua.load(&text).set_mode(mlua::chunk::ChunkMode::Text).into_function().unwrap_err().to_string();
+        assert!(err.contains("attempt to load a binary chunk"), "{err}");
+        assert!(lua.globals().get::<mlua::Value>(key.as_str()).unwrap().is_nil());
+        // An explicit binary load still works (rustudio's own cache).
+        assert_eq!(lua.load(text.as_bytes()).set_mode(mlua::chunk::ChunkMode::Binary).eval::<i32>().unwrap(), 42);
+        // Source text: expressions and statements, with and without a
+        // compiler set on the state.
+        let lua = Lua::new();
+        assert_eq!(lua.load("1 + 2").eval::<i32>().unwrap(), 3);
+        lua.set_compiler(crate::bytecode_cache::compiler());
+        assert_eq!(lua.load("1 + 2").eval::<i32>().unwrap(), 3);
+        assert_eq!(lua.load("local x = 6 return x * 7").eval::<i32>().unwrap(), 42);
+    }
+
+    /// While a scoped app-data accessor's closure runs (the engine's hot
+    /// World / Cache accessors), app data can't be added: that would move or
+    /// free the value the closure holds. After it returns, it can.
+    #[test]
+    fn app_data_is_fixed_while_a_scoped_accessor_runs() {
+        let lua = Lua::new();
+        lua.set_app_data(1u32);
+        let refused = unsafe { lua.with_app_data_mut::<u32, _>(|_| lua.try_set_app_data(2u8).is_err()) };
+        assert_eq!(refused, Some(true));
+        let refused = unsafe { lua.with_app_data_ref::<u32, _>(|_| lua.try_set_app_data(2u8).is_err()) };
+        assert_eq!(refused, Some(true));
+        // (slot 7: no engine type uses it)
+        for _ in 0..2 {
+            let refused = unsafe { lua.with_fast_slot_mut::<7, u32, _>(|_| lua.try_set_app_data(2u8).is_err()) };
+            assert_eq!(refused, Some(true));
+            let refused = unsafe { lua.with_fast_slot_ref::<7, u32, _>(|_| lua.try_set_app_data(2u8).is_err()) };
+            assert_eq!(refused, Some(true));
+        }
+        assert!(lua.try_set_app_data(2u8).is_ok());
+        assert_eq!(*lua.app_data_ref::<u32>().unwrap(), 1);
+    }
+
+    /// LogService:ExecuteScript (RobloxScriptSecurity) is refused to game
+    /// and plugin scripts, and the code does not run.
+    #[test]
+    fn log_service_execute_script_is_refused_to_game_and_plugin_scripts() {
+        for id in [security::GAME, security::PLUGIN_IDENT] {
+            let rt = Runtime::new().unwrap();
+            rt.enter(World::new(rustudio_core::doc::Document::new_place(), RunMode::Run));
+            rt.bind_globals().unwrap();
+            let out = security::with_main_identity(&rt.lua, id, || {
+                rt.lua
+                    .load(
+                        r#"
+                        local ls = game:GetService("LogService")
+                        local ok, e = pcall(function() return ls:ExecuteScript("rawset(_G, 'executed', true)") end)
+                        return tostring(ok) .. " " .. tostring(e) .. " " .. tostring(rawget(_G, "executed"))
+                        "#,
+                    )
+                    .eval::<String>()
+            })
+            .unwrap();
+            assert!(out.starts_with("false ") && out.contains("lacking capability") && out.ends_with(" nil"), "{id}: {out}");
+        }
     }
 
     /// Properties newer than the bundled reflection database resolve their enum

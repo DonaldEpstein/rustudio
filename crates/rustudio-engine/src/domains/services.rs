@@ -1295,7 +1295,7 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         ("LogService", "ExecuteScript") => {
             if let Ok(code) = arg_str(args, 1, "string") {
                 if !code.trim().is_empty() {
-                    let _ = lua.load(&code).set_name("=DevConsoleCommand").exec();
+                    let _ = lua.load(&code).set_mode(mlua::chunk::ChunkMode::Text).set_name("=DevConsoleCommand").exec();
                 }
             }
             nothing()

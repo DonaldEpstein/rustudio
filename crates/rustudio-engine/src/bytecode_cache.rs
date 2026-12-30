@@ -228,7 +228,7 @@ fn dir() -> PathBuf {
 /// disk for big sources). None: compile it the usual way (small, a syntax
 /// error, or the cache is off).
 pub fn get(source: &str, level: u8) -> Option<Arc<Vec<u8>>> {
-    // (A Source holding bytecode already is loaded as such by mlua.)
+    // (A Source that looks like bytecode goes the usual way, which refuses it.)
     if !enabled() || source.len() < MIN_MEMORY || source.as_bytes()[0] < 0x09 {
         return None;
     }

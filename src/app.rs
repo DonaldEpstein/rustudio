@@ -817,6 +817,7 @@ impl RustudioApp {
         if open.is_some() {
             rustudio_player::play::prefetch_for_play();
         }
+        crate::links::install(&cc.egui_ctx);
         let mut app = Self::new_in(&cc.egui_ctx, cc.wgpu_render_state.clone(), wayland, open, harness, demo);
         app.ed.plugins.set_repaint_context(cc.egui_ctx.clone());
         app.ed.plugin_store.set_repaint_context(cc.egui_ctx.clone());

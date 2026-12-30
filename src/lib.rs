@@ -46,6 +46,7 @@ pub mod cloud_ui;
 pub mod collaborate_ui;
 pub mod game_settings_ui;
 pub mod join_ui;
+pub mod links;
 pub mod app;
 mod viewport_fullscreen;
 #[cfg(not(target_arch = "wasm32"))]
