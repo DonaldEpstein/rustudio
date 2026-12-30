@@ -787,9 +787,13 @@ side {
     /// Instances something ever connected to (or waited on) for a touch event
     /// (`TOUCH_EVENTS`): Studio gives such a part a TouchTransmitter and only then
     /// tests its overlaps; a Humanoid here wants its limbs' touches (Humanoid.Touched).
-    /// Kept after a disconnect (testing a pair nobody hears changes nothing).
     pub touch_refs: rustc_hash::FxHashSet<Ref>,
-    /// Bumped when `touch_refs` grows.
+    /// Those of them whose last listener went away in this step. They leave with
+    /// `forget_unheard_touches`, unless a script listens again first
+    /// (`while part.Touched:Wait()`): the next handler then hears the touches the
+    /// part has as new ones, as observed in Studio 0.751.
+    pub touch_unheard: rustc_hash::FxHashSet<Ref>,
+    /// Bumped when `touch_refs` or `touch_unheard` changes.
     pub touch_rev: u64,
     /// Something connected to (or waits on) game.ItemChanged: every
     /// property change then becomes a Changed fire and an ItemChanged
@@ -2115,6 +2119,7 @@ fn prune_listener(lua: &Lua, r: Ref) {
         w.listening.remove(&r);
         w.forget_layout_listener(r);
     }
+    w.note_touch_unheard(r);
 }
 
 
@@ -2618,6 +2623,7 @@ impl World {
             once_fired: Default::default(),
             dyn_sigs: Default::default(),
             touch_refs: Default::default(),
+            touch_unheard: Default::default(),
             touch_rev: 0,
             item_changed: false,
             class_watches: Vec::new(),
@@ -2942,12 +2948,29 @@ impl World {
     }
 
     pub fn note_touch_interest(&mut self, r: Ref, name: &str) {
+        if !self.touch_unheard.is_empty() {
+            self.touch_unheard.remove(&r);
+        }
         // FlagStand.FlagCaptured comes from the stand's touches (world_misc.rs).
         if (TOUCH_EVENTS.contains(&name) || name == "FlagCaptured") && self.touch_refs.insert(r) {
             self.touch_rev += 1;
             if let Some(ids) = &mut self.guest_touch_interest {
                 ids.push(r);
             }
+        }
+    }
+
+    /// `r`'s last listener went away.
+    fn note_touch_unheard(&mut self, r: Ref) {
+        if self.touch_refs.contains(&r) && self.touch_unheard.insert(r) {
+            self.touch_rev += 1;
+        }
+    }
+
+    /// Once a step: the parts nobody listens to any more stop being tested.
+    pub fn forget_unheard_touches(&mut self) {
+        for r in self.touch_unheard.drain() {
+            self.touch_refs.remove(&r);
         }
     }
 
@@ -3732,6 +3755,7 @@ impl UserData for LConn {
                                                     if w.listening.remove(&conn.key.0) {
                                                         w.forget_layout_listener(conn.key.0);
                                                     }
+                                                    w.note_touch_unheard(conn.key.0);
                                                 });
                                             }
                                         }
@@ -18642,6 +18666,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                             if !s.has_listener(key.0) {
                                 if let Some(w) = &mut w {
                                     w.listening.remove(&key.0);
+                                    w.note_touch_unheard(key.0);
                                 }
                             }
                         }

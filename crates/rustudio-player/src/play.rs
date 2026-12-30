@@ -285,6 +285,13 @@ pub struct SideState {
 
 impl SideState {
     /// `f` on this side's World, entered or not.
+    fn with_world_mut<R>(&mut self, f: impl FnOnce(&mut World) -> R) -> Option<R> {
+        match &mut self.world {
+            Some(w) => Some(f(w)),
+            None => self.runtime.world_mut().map(|mut w| f(&mut w)),
+        }
+    }
+
     fn with_world<R>(&self, f: impl FnOnce(&World) -> R) -> Option<R> {
         match &self.world {
             Some(w) => Some(f(w)),
@@ -762,7 +769,11 @@ impl ServerPhase {
                     }
                     continue;
                 }
-                if !rt.world_mut().is_some_and(|w| w.d().exists(a) && w.d().exists(b)) {
+                // (A destroyed part's touches end on the other one.)
+                if !rt.world_mut().is_some_and(|w| {
+                    let (a, b) = (w.d().exists(a), w.d().exists(b));
+                    if touch.began { a && b } else { a || b }
+                }) {
                     continue;
                 }
                 rt.fire(a, ev, vec![rt.inst(b)]);
@@ -1190,6 +1201,10 @@ pub struct PlaySession {
     /// Server revision and sum of all client touch revisions. The sum
     /// grows independently of slot swaps. Removing a slot invalidates it.
     touch_seen: Option<(u64, u64)>,
+    /// The parts a server script hears touches of, at the last `sync_touch_interest`.
+    touch_heard: rustc_hash::FxHashSet<Ref>,
+    /// Touches a server script's first handler starts anew, for the server alone.
+    server_touches: Vec<(Ref, Ref, bool)>,
     /// Incremental index of SpawnLocations and Tools for `sync_touch_interest`.
     touch_index: rustudio_core::doc::ClassIndex,
     pub character: Option<Character>,
@@ -1455,6 +1470,8 @@ impl PlaySession {
             close_done: false,
             server_phase: None,
             touch_seen: None,
+            touch_heard: Default::default(),
+            server_touches: Vec::new(),
             touch_index: rustudio_core::doc::ClassIndex::new(rustudio_core::doc::Reader::TouchInterest),
             character: None,
             player: Ref::none(),
@@ -10063,10 +10080,12 @@ impl Game {
                 } else if let Some(ended) = map.get_mut(&pair) {
                     *ended = true;
                 }
-            } else if self.doc.exists(a) && self.doc.exists(b) {
+            } else if self.doc.exists(a) && (self.doc.exists(b) || !began) || self.doc.exists(b) && !began {
                 part_touches.push(PlayTouch { a, b, began, character: false });
             }
         }
+        // Parts the server destroyed while they touched, not a client's own.
+        let gone: HashSet<Ref> = part_touches.iter().flat_map(|t| [t.a, t.b]).filter(|&r| !self.doc.exists(r)).collect();
         let mut client_only = HashSet::new();
         for (idx, model, mut now) in char_touches_list {
             self.swap_client(idx);
@@ -10101,7 +10120,7 @@ impl Game {
             part_touches
                 .iter()
                 .flat_map(|t| [t.a, t.b])
-                .filter(|&r| self.doc.dom.get_by_ref(r).is_none()),
+                .filter(|&r| self.doc.dom.get_by_ref(r).is_none() && !gone.contains(&r)),
         );
         let velocities = self
             .play
@@ -10134,6 +10153,7 @@ impl Game {
         let sc = rustudio_core::bench::scope("p4_server_lua");
         let root = self.doc.dom.root_ref();
         let run_service = self.doc.find_child(root, "RunService");
+        let first_touches = self.play.as_mut().map(|s| std::mem::take(&mut s.server_touches)).unwrap_or_default();
         let mut phase = ServerPhase {
             mode, dt, realtime, part_touches, client_only, velocities,
             state_names, npc_events, hum_events, server_out: Default::default(), sim_frames,
@@ -10150,6 +10170,13 @@ impl Game {
                     &rt.lua,
                     phase.state_names.keys().copied(),
                 );
+                for (a, b, began) in first_touches {
+                    if rt.world_mut().is_some_and(|w| w.d().exists(a) && w.d().exists(b)) {
+                        let event = if began { "Touched" } else { "TouchEnded" };
+                        rt.fire(a, event, vec![rt.inst(b)]);
+                        rt.fire(b, event, vec![rt.inst(a)]);
+                    }
+                }
                 phase.fire_touches(rt, None);
                 phase.fire_humanoid_all(rt, None, false);
                 // Server NPC events already fired in PreAnimation right after npc_pre.
@@ -12191,6 +12218,9 @@ impl Game {
     /// the physics when a side's set grew.
     fn sync_touch_interest(&mut self) {
         let Some(s) = self.play.as_mut() else { return };
+        for side in [s.server.as_mut(), s.client.as_mut()].into_iter().chain(s.client_slots.iter_mut().flatten().map(|c| c.side.as_mut())) {
+            side.and_then(|side| side.with_world_mut(World::forget_unheard_touches));
+        }
         let Some(server) = s.server.as_ref() else { return };
         let srev = server.with_world(|w| w.touch_rev).unwrap_or(0);
         let clients = std::iter::once((s.client.as_ref(), s.other_doc.as_ref(), &s.map))
@@ -12201,40 +12231,23 @@ impl Game {
             return;
         }
         s.touch_seen = Some((srev, crev));
-        let mut parts: rustc_hash::FxHashSet<Ref> = Default::default();
-        let mut add = |d: &Document, r: Ref, map: Option<&RepMap>| {
-            let mut insert = |part| {
-                parts.insert(part);
-                if let Some(sr) = map.and_then(|m| m.c2s.get(&part)) {
-                    parts.insert(*sr);
-                }
-            };
-            let Some(i) = d.dom.get_by_ref(r) else { return };
-            insert(r);
-            if i.class == "Humanoid" {
-                if let Some(model) = d.dom.get_by_ref(i.parent()) {
-                    for &c in model.children() {
-                        if d.dom.get_by_ref(c).is_some_and(|ci| doc::is_a(&ci.class, "BasePart")) {
-                            insert(c);
-                        }
-                    }
-                }
-            }
-        };
-        server.with_world(|w| {
-            for &r in &w.touch_refs {
-                add(&self.doc, r, None);
-            }
-        });
+        let mut parts = server.with_world(|w| heard_parts(&self.doc, &w.touch_refs)).unwrap_or_default();
+        let first: rustc_hash::FxHashSet<Ref> = parts.difference(&s.touch_heard).copied().collect();
+        let heard = std::mem::replace(&mut s.touch_heard, parts.clone());
         for (side, doc, map) in clients {
-            if let (Some(side), Some(doc)) = (side, doc) {
-                side.with_world(|w| {
-                    for &r in &w.touch_refs {
-                        add(doc, r, Some(map));
-                    }
-                });
-            }
+            let Some(own) = side.zip(doc).and_then(|(side, doc)| side.with_world(|w| heard_parts(doc, &w.touch_refs))) else { continue };
+            parts.extend(own.iter().filter_map(|r| map.c2s.get(r)));
+            parts.extend(own);
         }
+        let shown = s.active_client;
+        for idx in 0..s.client_slots.len().max(1) {
+            s.swap_client(idx);
+            s.hear_client_touches();
+        }
+        s.swap_client(shown);
+        let solid = |r: Ref| !matches!(self.doc.prop(r, "CanCollide"), Some(Variant::Bool(false)));
+        let told = first_heard(&s.physics, &first, false, |a, b| heard.contains(&a) || heard.contains(&b) || solid(a) && solid(b));
+        s.server_touches.extend(told);
         // Workspace loose Tool handles and team-changing SpawnLocations:
         // Roblox handles both on character touch even when no Lua script
         // connected `Touched`. Maintained via a filtered ClassIndex instead of
@@ -12288,6 +12301,83 @@ impl Game {
         }
         s.physics.set_touch_interest(parts);
     }
+}
+
+/// The parts whose touches `refs` hear: the parts themselves, and every part of a
+/// character whose Humanoid.Touched is heard.
+fn heard_parts(d: &Document, refs: &rustc_hash::FxHashSet<Ref>) -> rustc_hash::FxHashSet<Ref> {
+    let mut parts = rustc_hash::FxHashSet::default();
+    for &r in refs {
+        let Some(i) = d.dom.get_by_ref(r) else { continue };
+        parts.insert(r);
+        if i.class == "Humanoid" {
+            if let Some(model) = d.dom.get_by_ref(i.parent()) {
+                parts.extend(model.children().iter().copied()
+                    .filter(|&c| d.dom.get_by_ref(c).is_some_and(|c| doc::is_a(&c.class, "BasePart"))));
+            }
+        }
+    }
+    parts
+}
+
+impl PlaySession {
+    /// The active client's first handlers on touches. A client tests its own copies
+    /// of the parts: a touch the server's world already has begins for a client that
+    /// only now listens, on that client alone.
+    fn hear_client_touches(&mut self) {
+        let (Some(side), Some(cd)) = (self.client.as_mut(), self.other_doc.as_ref()) else { return };
+        let Some(own) = side.with_world(|w| heard_parts(cd, &w.touch_refs)) else { return };
+        let old = self.client_sim.set_touch_interest(own.clone());
+        let starts = old.as_ref().is_none_or(|o| o.is_empty());
+        let old = old.unwrap_or_default();
+        let map = &self.map;
+        let first = own.difference(&old).filter_map(|r| map.c2s.get(r)).copied().collect();
+        let heard = |r: Ref| map.s2c.get(&r).is_some_and(|c| old.contains(c));
+        let solid = |r: Ref| map.s2c.get(&r).is_some_and(|&c| !matches!(cd.prop(c, "CanCollide"), Some(Variant::Bool(false))));
+        let told: Vec<_> = first_heard(&self.physics, &first, starts, |a, b| heard(a) || heard(b) || solid(a) && solid(b))
+            .into_iter()
+            .filter_map(|(a, b, began)| Some((*map.s2c.get(&a)?, *map.s2c.get(&b)?, began)))
+            .collect();
+        if told.is_empty() {
+            return;
+        }
+        // (A client on its own thread or machine gets them with the frame's others.)
+        let sent = side.with_world_mut(|w| w.play_peer.as_mut().map(|peer| {
+            peer.touches.extend(told.iter().map(|&(a, b, began)| PlayTouch { a, b, began, character: false }));
+        }));
+        if sent.flatten().is_none() {
+            self.client_touches.extend(told);
+        }
+    }
+}
+
+/// What a side of the game hears of the touches its `first` handlers (server refs)
+/// are on. One it tested before (`tested`) starts anew. Another begins if it is
+/// awake, and all do when the side starts. Not a character's: those come from its
+/// own list of touches.
+fn first_heard(
+    physics: &Physics,
+    first: &rustc_hash::FxHashSet<Ref>,
+    starts: bool,
+    tested: impl Fn(Ref, Ref) -> bool,
+) -> Vec<(Ref, Ref, bool)> {
+    let mut told = Vec::new();
+    if first.is_empty() {
+        return told;
+    }
+    for (a, b, awake) in physics.touches_of(first) {
+        if physics.hums.of_part.contains_key(&a) || physics.hums.of_part.contains_key(&b) {
+            continue;
+        }
+        let anew = !starts && tested(a, b);
+        if anew {
+            told.push((a, b, false));
+        }
+        if anew || starts || awake {
+            told.push((a, b, true));
+        }
+    }
+    told
 }
 
 /// One mouse-as-touch event for the client's scripts (library.luau

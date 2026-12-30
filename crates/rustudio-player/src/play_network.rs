@@ -1113,6 +1113,8 @@ pub(crate) struct Guest {
     simulation: simulation::Guest,
     link: GuestLink,
     bodies: bodies::Guest,
+    /// `World::touch_rev` of the touch handlers `client_sim` knows of.
+    touch_rev: u64,
     char_sim: client_char::ClientCharSim,
     terrain: wire::TerrainMirror,
     tracks: Option<(Ref, Vec<ClientTrackSnap>)>,
@@ -1223,6 +1225,7 @@ impl Guest {
         Self {
             simulation: Default::default(),
             link,
+            touch_rev: 0,
             bodies: Default::default(),
             char_sim: Default::default(),
             terrain: Default::default(),
@@ -1930,6 +1933,11 @@ impl Peer {
                         if s.map.c2s.contains_key(&id) && doc.dom.get_by_ref(id).is_some_and(|i| {
                             i.class == "Humanoid" || doc::is_a(&i.class, "BasePart")
                         }) {
+                            // (Sent again: its last handler went away meanwhile.)
+                            if w.touch_refs.contains(&id) {
+                                s.client_sim.forget_touch_interest(id);
+                                w.touch_rev += 1;
+                            }
                             w.note_touch_interest(id, "Touched");
                         }
                     }
@@ -3476,6 +3484,11 @@ impl Guest {
             char_lin_vel_state = char_hum
                 .map(|h| w.humanoid_states.get(&h).copied().unwrap_or("Running"))
                 .and_then(State::from_name);
+            w.forget_unheard_touches();
+            if self.touch_rev != w.touch_rev {
+                self.touch_rev = w.touch_rev;
+                s.client_sim.set_touch_interest(super::heard_parts(doc_ref, &w.touch_refs));
+            }
             if let Some(pending) = &mut w.guest_touch_interest {
                 if !pending.is_empty() {
                     let mut ids = pending.drain(..).filter_map(|r| s.map.c2s.get(&r).copied());
@@ -6317,6 +6330,75 @@ mod parallel_solo_parity_tests {
             ),
             None
         );
+    }
+
+    /// A loose part without collisions that is inside an anchored one from the
+    /// start touches it once for the server's scripts and once for the client's,
+    /// though those listen later (as observed in Studio 0.751). TouchEnded comes
+    /// when the other part is destroyed, Touched again for a handler connected anew.
+    #[test]
+    fn overlap_from_the_start_is_heard_once_on_both_sides() {
+        let script = |side: &str| format!(r#"
+            local a = workspace:WaitForChild("Trigger")
+            workspace:SetAttribute("{side}", "")
+            local function note(what) workspace:SetAttribute("{side}", workspace:GetAttribute("{side}") .. what) end
+            a.Touched:Connect(function(o) note("+" .. o.Name) end)
+            a.TouchEnded:Connect(function(o) note("-" .. o.Name) end)
+        "#);
+        let mut pair = LocalSoloPair::new(|doc| {
+            let ws = doc.workspace().unwrap();
+            doc.set_prop_live(ws, ustr("Gravity"), Variant::Float32(0.0));
+            for (name, y, anchored) in [("Block", 50.0, true), ("Trigger", 52.0, false), ("Flush", 56.0, true)] {
+                doc.dom.insert(ws, InstanceBuilder::new("Part")
+                    .with_name(name)
+                    .with_property("Anchored", anchored)
+                    .with_property("CanCollide", anchored)
+                    // (Smooth: the default studs would join the flush faces.)
+                    .with_property("TopSurface", rbx_dom_weak::types::Enum::from_u32(0))
+                    .with_property("BottomSurface", rbx_dom_weak::types::Enum::from_u32(0))
+                    .with_property("Size", Vector3::new(4.0, 4.0, 4.0))
+                    .with_property("CFrame", CFrame::new(Vector3::new(500.0, y, 0.0), CFrame::identity().orientation)));
+            }
+            let service = |doc: &Document, name: &str| doc.find_child(doc.dom.root_ref(), name).unwrap();
+            let (sss, sp) = (service(doc, "ServerScriptService"), service(doc, "StarterPlayer"));
+            doc.dom.insert(sss, InstanceBuilder::new("Script").with_property("Source", script("OnServer")));
+            let local = InstanceBuilder::new("LocalScript").with_property("Source", script("OnClient"));
+            match doc.find_child(sp, "StarterPlayerScripts") {
+                Some(scripts) => doc.dom.insert(scripts, local),
+                None => doc.dom.insert(sp, InstanceBuilder::new("StarterPlayerScripts").with_child(local)),
+            };
+        });
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+        let mut run = |on_client: bool, code: &str| {
+            for _ in 0..10 {
+                pair.step(&kb);
+            }
+            let (game, side) = if on_client { (&mut pair.guest_game, Side::Client) } else { (&mut pair.host, Side::Server) };
+            assert_eq!(game.run_luau(side, code), None);
+        };
+        run(true, r#"local l = workspace:GetAttribute("OnClient") assert(l == "+Block", l)"#);
+        run(false, r#"
+            local l = workspace:GetAttribute("OnServer") assert(l == "+Block", l)
+            local parts = workspace.Block:GetTouchingParts()
+            assert(#parts == 1 and parts[1] == workspace.Trigger, #parts)
+            parts = workspace.Trigger:GetTouchingParts()
+            assert(#parts == 1 and parts[1] == workspace.Block, #parts)
+            local n = 0
+            _G.conn = workspace.Block.Touched:Connect(function() n += 1 workspace:SetAttribute("Block", n) end)
+        "#);
+        run(false, r#"assert(workspace:GetAttribute("Block") == 1) _G.conn:Disconnect()"#);
+        run(false, r#"
+            local l = workspace:GetAttribute("OnServer") assert(l == "+Block-Block+Block", l)
+            _G.conn = workspace.Block.Touched:Connect(function() workspace:SetAttribute("Block", 2) end)
+        "#);
+        run(false, r#"
+            assert(workspace:GetAttribute("Block") == 2)
+            workspace:SetAttribute("OnServer", "")
+            workspace.Block:Destroy()
+        "#);
+        run(false, r#"local l = workspace:GetAttribute("OnServer") assert(l == "-Block", l)"#);
+        run(true, r#"local l = workspace:GetAttribute("OnClient") assert(l == "+Block", l)"#);
     }
 
     #[test]

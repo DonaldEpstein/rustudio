@@ -21,6 +21,8 @@ pub mod client;
 pub mod client_link;
 #[path = "physics_joints.rs"]
 mod joints;
+#[path = "physics_touches.rs"]
+mod touches;
 #[path = "physics_humanoid.rs"]
 pub mod hum_body;
 
@@ -1492,6 +1494,12 @@ fn clamp_axes(v: Vec3, max: Vec3) -> Vec3 {
 #[derive(Default)]
 struct Collector(Mutex<Vec<(rp::ColliderHandle, rp::ColliderHandle, bool)>>);
 
+impl Collector {
+    fn clear(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
 impl rp::EventHandler for Collector {
     fn handle_collision_event(
         &self,
@@ -1821,6 +1829,7 @@ pub struct Physics {
     joints: HashMap<Ref, (Ref, Ref)>,
     adj: HashMap<Ref, Vec<Ref>>,
     collector: Collector,
+    touches: touches::Touches,
     accum: f32,
     /// Parts the physics leaves alone (the character's own parts).
     pub skip: HashSet<Ref>,
@@ -2249,6 +2258,7 @@ fn new_world(gravity: f32) -> rp::PhysicsWorld {
     // rapier's tolerances and sleep thresholds assume metre-sized objects;
     // Roblox parts are measured in studs with 20× Earth gravity.
     world.integration_parameters.length_unit = mech::PHYSICS_LENGTH_UNIT;
+    world.narrow_phase.min_overlap = mech::TOUCHING_MIN_DEPTH;
     // On wasm32, rapier's profiler counters call performance.now() ~30 times
     // per physics substep via JS FFI; leave them disabled there.
     #[cfg(not(target_arch = "wasm32"))]
@@ -2356,6 +2366,7 @@ impl Physics {
             joints: HashMap::default(),
             adj: HashMap::default(),
             collector: Collector::default(),
+            touches: Default::default(),
             accum: 0.0,
             skip: HashSet::default(),
             dead_parts: HashSet::default(),
@@ -2719,6 +2730,7 @@ impl Physics {
             joints: HashMap::default(),
             adj: HashMap::default(),
             collector: Collector::default(),
+            touches: Default::default(),
             accum: 0.0,
             skip: HashSet::default(),
             dead_parts: HashSet::default(),
@@ -2884,6 +2896,8 @@ impl Physics {
     pub fn reconcile(&mut self, doc: &Document) {
         self.world = new_world(self.gravity);
         self.broadphase_dirty = true;
+        self.collector.clear();
+        self.touches.new_world();
         // A new world numbers its bodies and colliders from (0, 0) again, so
         // whatever is kept by handle belonged to the old one and starts over:
         // the Studio solver's records (one-part mass records, boxes, sleep and
@@ -3020,11 +3034,18 @@ impl Physics {
     /// A collision pass outside the solver's step, so queries find the colliders
     /// where they are now. It uses up rapier's list of edited bodies, which the
     /// solver reads scripts' writes from: without passing that list on, the next
-    /// step carries a body on from where it was before the write.
+    /// step carries a body on from where it was before the write. A pair's start is
+    /// reported once too, to the pass that finds it, so the contacts it finds are
+    /// kept for `report_touches`.
     pub(crate) fn detect_between_steps(&mut self) {
-        self.world.detect_collisions(&(), &());
-        if let Some(sv) = self.studio.as_mut() {
-            sv.bodies.note_edits(&self.world.bodies, self.world.collision_pipeline.processed_bodies());
+        let owner_hooks = hum_body::OwnerHooks(&self.hums.roles, self.gravity, &self.hums.mid, &self.link, &self.by_collider);
+        let hooks: &dyn rp::PhysicsHooks = if self.hums.by_model.is_empty() && self.link.is_empty() { &() } else { &owner_hooks };
+        match self.studio.as_mut() {
+            Some(sv) => {
+                sv.detect(&mut self.world, hooks, &self.collector);
+                sv.bodies.note_edits(&self.world.bodies, self.world.collision_pipeline.processed_bodies());
+            }
+            None => self.world.detect_collisions(hooks, &self.collector),
         }
     }
 
@@ -3038,11 +3059,17 @@ impl Physics {
             self.world.step_with_events(&(), &self.collector);
             self.world.integration_parameters.dt = 1.0 / step_rate().0;
         }
-        self.collector
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+    }
+
+    /// `read_joint` of a joint that may have changed: parts welded together or
+    /// apart touch what they touch anew.
+    fn reread_joint(&mut self, doc: &Document, ws: Ref, j: Ref) -> Vec<Ref> {
+        let before = self.joints.get(&j).copied();
+        let ends = self.read_joint(doc, ws, j);
+        if self.joints.get(&j).copied() != before {
+            self.touches.restarted.extend(&ends);
+        }
+        ends
     }
 
     /// (Re)reads a joint's parts; returns the parts it joined before and after.
@@ -3963,6 +3990,16 @@ impl Physics {
                             self.read_conveyor(doc, r, p.collider, true);
                         }
                     }
+                    match name.as_str() {
+                        "CanCollide" | "CollisionGroup" | "CollisionGroupId" | "Shape" | "CanQuery" => {
+                            self.touches.restarted.insert(r);
+                        }
+                        "CanTouch" => {
+                            self.touches.can_touch.insert(r);
+                            self.wake_part(r);
+                        }
+                        _ => {}
+                    }
                     if matches!(name.as_str(), "C0" | "C1" | "Transform" | "CurrentAngle")
                         && self.joints.contains_key(&r)
                     {
@@ -3991,7 +4028,7 @@ impl Physics {
                         if self.joints.contains_key(&r)
                             || doc.class_of(r).is_some_and(|c| is_rigid_joint(&c))
                         {
-                            ends.extend(self.read_joint(doc, ws, r));
+                            ends.extend(self.reread_joint(doc, ws, r));
                         } else {
                             seeds.insert(r);
                         }
@@ -4010,7 +4047,7 @@ impl Physics {
                         if self.joints.contains_key(&d)
                             || doc.class_of(d).is_some_and(|c| is_rigid_joint(&c))
                         {
-                            ends.extend(self.read_joint(doc, ws, d));
+                            ends.extend(self.reread_joint(doc, ws, d));
                         } else {
                             seeds.insert(d);
                         }
@@ -4109,6 +4146,7 @@ impl Physics {
             let Some(xf) = xform_of(doc, r) else { continue };
             self.teleport(r, &xf);
         }
+        self.wake_restarted();
         self.sync_terrain_colliders();
     }
 
@@ -6278,6 +6316,9 @@ impl Physics {
         self.sync(mirror);
         self.sync_terrain_colliders();
         self.detect_between_steps();
+        // (never stepped: nobody asks for its touches)
+        self.collector.clear();
+        self.touches = Default::default();
     }
 
     /// A grant is valid for one body lifetime. Rebuilding a body clears
@@ -6706,6 +6747,11 @@ impl Physics {
         }
     }
 
+    /// Parts whose touches got their first handler: those they have start anew.
+    pub fn note_heard(&mut self, parts: impl IntoIterator<Item = Ref>) {
+        self.touches.restarted.extend(parts);
+    }
+
     fn register_collider(&mut self, handle: rp::ColliderHandle, part: Ref) {
         self.by_collider.insert(handle, part);
         // Insert into the query broad phase immediately so floor raycasts see
@@ -7031,24 +7077,9 @@ impl Physics {
             self.mover_events(doc);
         }
         self.publish_live(doc.id);
-        let events: Vec<_> =
-            std::mem::take(&mut *self.collector.0.lock().unwrap_or_else(|e| e.into_inner()));
-        let has_proxies = !self.link.proxy_colliders.is_empty();
-        let is_player = |h: rp::ColliderHandle| {
-            self.link.player.is_some()
-                && self.world.colliders.get(h).and_then(|c| c.parent()) == self.link.player
-        };
-        for (a, b, started) in events {
-            if has_proxies {
-                let pa = self.link.proxy_colliders.contains(&a);
-                let pb = self.link.proxy_colliders.contains(&b);
-                if (pa || pb) && ((pa && pb) || !(if pa { is_player(b) } else { is_player(a) })) {
-                    continue;
-                }
-            }
-            if let (Some(ra), Some(rb)) = (self.by_collider.get(&a), self.by_collider.get(&b)) {
-                out.touches.push((*ra, *rb, started));
-            }
+        // (Contacts found with no step since stay for the frame that has one.)
+        if frame.stepped {
+            out.touches = self.report_touches(doc);
         }
         let cframe = ustr("CFrame");
         // UI and plugin edits can arrive while a step is running. Keep them

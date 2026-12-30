@@ -4619,6 +4619,17 @@ fn terrain_hits_shape(
     Ok(hit.flatten())
 }
 
+fn can_touch(d: &Document, r: Ref) -> bool {
+    !matches!(d.prop(r, "CanTouch"), Some(Variant::Bool(false)))
+}
+
+/// Whether the part has a TouchTransmitter: a script connected to its touch events.
+fn tests_touch(w: &World, r: Ref) -> bool {
+    let d = w.d();
+    w.touch_refs.contains(&r)
+        || d.dom.get_by_ref(r).is_some_and(|i| i.children().iter().any(|&c| d.class_of(c).as_deref() == Some("TouchTransmitter")))
+}
+
 /// Parts (and optionally Terrain) within `root` (Workspace or WorldModel) whose
 /// bounds overlap `shape` (with `filter.tolerance` outward expansion).
 fn overlap_in(
@@ -11796,22 +11807,18 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 let d = w.d();
                 let root = query_root(d, this);
                 let this_collide = !matches!(d.prop(this, "CanCollide"), Some(Variant::Bool(false)));
-                let has_ti = d.dom.get_by_ref(this).is_some_and(|i| {
-                    i.children().iter().any(|&c| d.class_of(c).as_deref() == Some("TouchTransmitter"))
-                });
+                let has_ti = tests_touch(&w, this);
                 let cls = d.class_of(this).unwrap_or_default();
                 let sz = rustudio_render::scene::vec3_of(d.prop(this, "Size")).unwrap_or(Vec3::new(4.0, 1.0, 2.0));
                 let cf = rustudio_render::scene::xform_of(d, this)
                     .unwrap_or(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY });
                 let kind = rustudio_physics::query_shapes::kind_of(d, this, &cls);
-                (root, this_collide, has_ti, cf, sz, kind)
+                let sz = (sz - Vec3::splat(2.0 * mech::TOUCHING_MIN_DEPTH)).max(Vec3::ZERO);
+                (root, this_collide, has_ti && can_touch(d, this), cf, sz, kind)
             };
             let Some(root) = root else {
                 return one(Value::Table(list(lua, Vec::new())?));
             };
-            if !this_collide && !has_ti {
-                return one(Value::Table(list(lua, Vec::new())?));
-            }
             let probe_part = QPart {
                 r: this,
                 xf,
@@ -11851,7 +11858,9 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                             d.class_of(r).and_then(|cls| world_root_part(d, r, &cls))
                         };
                         let Some(q) = q else { return false };
-                        if !q.collide && !has_ti {
+                        // Two parts that collide count, and any two that CanTouch
+                        // lets touch if a script hears one of them.
+                        if !(this_collide && q.collide || can_touch(d, this) && can_touch(d, r) && (has_ti || tests_touch(&w, r))) {
                             return false;
                         }
                         if let Some(q_pieces) = &q.cvx {

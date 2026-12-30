@@ -290,6 +290,35 @@ impl rp::PhysicsHooks for ExternalHooks<'_> {
 pub const STAGES: [&str; 5] = ["sv_collide", "sv_gather", "sv_islands", "sv_solve", "sv_integrate"];
 
 impl StudioSolver {
+    /// rapier's collision detection as every step runs it: the same pairs left to
+    /// narrow.rs, the same filters. A pass outside a step has to use it too, or the
+    /// next step finds some of its contacts ended and begun again.
+    pub fn detect(&self, world: &mut rp::PhysicsWorld, hooks: &dyn rp::PhysicsHooks, events: &dyn rp::EventHandler) {
+        world.collision_pipeline.contact_recycle_distance = if recycle() { world.integration_parameters.contact_recycle_distance() } else { 0.0 };
+        // Pairs narrow.rs makes get no parry manifolds (rapier pairs them, filters them, and
+        // stops there): `ExternalHooks`.
+        let ext_hooks = ExternalHooks { inner: hooks, class: &self.shape_class };
+        static COLLISION_STATS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let collision_stats = *COLLISION_STATS.get_or_init(|| std::env::var_os("RUSTUDIO_SOLVER_COLLISION_STATS").is_some());
+        world.collision_pipeline.measure_stages = collision_stats;
+        // A body between its solve ticks (level 2 / 4) is not moved (STEP §1.5), and a
+        // pair of two unmoved colliders refreshes to the manifold it already holds:
+        // keep it, and ContactStore reuses its rows. RUSTUDIO_SOLVER_REFRESH_ALL=1
+        // recomputes every pair every tick.
+        static REFRESH_ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        world.narrow_phase.skip_unmoved_pairs = !*REFRESH_ALL.get_or_init(|| std::env::var_os("RUSTUDIO_SOLVER_REFRESH_ALL").is_some());
+        // RUSTUDIO_SOLVER_NO_CYLINDER_AXES=1: every contact-free cylinder pair goes to
+        // Parry's manifold query, without the separating-axis test first.
+        static CYLINDER_AXES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        world.narrow_phase.cylinder_separation_test = !*CYLINDER_AXES.get_or_init(|| std::env::var_os("RUSTUDIO_SOLVER_NO_CYLINDER_AXES").is_some());
+        world.detect_collisions(&ext_hooks, events);
+        if collision_stats {
+            for (name, ms) in ["sv_broad_wall", "sv_narrow_wall", "sv_sensor_wall"].into_iter().zip(world.collision_pipeline.stage_times_ms()) {
+                rustudio_core::bench::add(name, ms, 1);
+            }
+        }
+    }
+
     /// One 240 Hz tick: collision detection by rapier, everything else here.
     pub fn step(&mut self, world: &mut rp::PhysicsWorld, gravity: Vec3, hooks: &dyn rp::PhysicsHooks, events: &dyn rp::EventHandler) {
         let h = world.integration_parameters.dt;
@@ -319,30 +348,8 @@ impl StudioSolver {
         // an active body's pairs as moved every step. A pair is recomputed only
         // when one of its colliders moved (BodySet::scatter) or changed.
         debug_assert!(world.islands.active_bodies().next().is_none());
-        world.collision_pipeline.contact_recycle_distance = if recycle() { world.integration_parameters.contact_recycle_distance() } else { 0.0 };
-        // Pairs narrow.rs makes get no parry manifolds (rapier pairs them, filters them, and
-        // stops there): `ExternalHooks`.
-        let ext_hooks = ExternalHooks { inner: hooks, class: &self.shape_class };
         input_hash(self, world);
-        static COLLISION_STATS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let collision_stats = *COLLISION_STATS.get_or_init(|| std::env::var_os("RUSTUDIO_SOLVER_COLLISION_STATS").is_some());
-        world.collision_pipeline.measure_stages = collision_stats;
-        // A body between its solve ticks (level 2 / 4) is not moved (STEP §1.5), and a
-        // pair of two unmoved colliders refreshes to the manifold it already holds:
-        // keep it, and ContactStore reuses its rows. RUSTUDIO_SOLVER_REFRESH_ALL=1
-        // recomputes every pair every tick.
-        static REFRESH_ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        world.narrow_phase.skip_unmoved_pairs = !*REFRESH_ALL.get_or_init(|| std::env::var_os("RUSTUDIO_SOLVER_REFRESH_ALL").is_some());
-        // RUSTUDIO_SOLVER_NO_CYLINDER_AXES=1: every contact-free cylinder pair goes to
-        // Parry's manifold query, without the separating-axis test first.
-        static CYLINDER_AXES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        world.narrow_phase.cylinder_separation_test = !*CYLINDER_AXES.get_or_init(|| std::env::var_os("RUSTUDIO_SOLVER_NO_CYLINDER_AXES").is_some());
-        let ((), c0) = rustudio_core::bench::measure(|| world.detect_collisions(&ext_hooks, events));
-        if collision_stats {
-            for (name, ms) in ["sv_broad_wall", "sv_narrow_wall", "sv_sensor_wall"].into_iter().zip(world.collision_pipeline.stage_times_ms()) {
-                rustudio_core::bench::add(name, ms, 1);
-            }
-        }
+        let ((), c0) = rustudio_core::bench::measure(|| self.detect(world, hooks, events));
         let ((), c1) = rustudio_core::bench::measure(|| {
             let _gather = rustudio_core::bench::scope("sv_body_gather");
             self.bodies.gather(&world.bodies, Some(world.collision_pipeline.processed_bodies()));

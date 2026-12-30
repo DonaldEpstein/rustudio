@@ -649,6 +649,9 @@ pub struct ClientSim {
     /// replicated parts (including streamed arrivals and client-moved parts) without
     /// constructing a full mirror Rapier world.
     broadphase: ClientBroadphase,
+    /// The parts (client refs) a client script hears touches of. None: every part's
+    /// are reported (nobody says).
+    heard: Option<HashSet<Ref>>,
 }
 
 /// Read in place (a missing Anchored is the class default, false): the
@@ -723,6 +726,25 @@ impl ClientSim {
         self.physics.as_ref()
     }
 
+    /// The part's handlers went away since: the next one is a first one.
+    pub fn forget_touch_interest(&mut self, r: Ref) {
+        if let Some(heard) = &mut self.heard {
+            heard.remove(&r);
+        }
+    }
+
+    /// The parts a client script hears touches of (`Physics::set_touch_interest`).
+    /// Returns those heard before, None the first time.
+    pub fn set_touch_interest(&mut self, parts: HashSet<Ref>) -> Option<HashSet<Ref>> {
+        if let Some(p) = &mut self.physics {
+            if let Some(old) = &self.heard {
+                p.note_heard(parts.difference(old).copied());
+            }
+            p.set_touch_interest(parts.clone());
+        }
+        self.heard.replace(parts)
+    }
+
     pub fn physics_mut(&mut self) -> Option<&mut Physics> {
         self.physics.as_mut()
     }
@@ -743,6 +765,7 @@ impl ClientSim {
     ) -> &mut Physics {
         self.broadphase.sync(cd);
         let local_unanchored = &mut self.local_unanchored;
+        let heard = self.heard.as_ref();
         let p = self.physics.get_or_insert_with(|| {
             let mut skip: HashSet<Ref> = HashSet::default();
             if let Some(ws) = cd.workspace() {
@@ -759,6 +782,9 @@ impl ClientSim {
             p.fresh = Some(Vec::new());
             p.anchored_marks = Some(Vec::new());
             p.follower_eps = (FOLLOWER_EPS_POS, FOLLOWER_EPS_ROT);
+            if let Some(heard) = heard {
+                p.set_touch_interest(heard.clone());
+            }
             p
         });
         p.enable_prediction_surfaces();
@@ -1173,6 +1199,7 @@ impl ClientSim {
             return StepResult::default();
         }
         let local_unanchored = &mut self.local_unanchored;
+        let heard = self.heard.as_ref();
         let p = self.physics.get_or_insert_with(|| {
             // Everything replicated stays out until a client body comes near,
             // except parts locally unanchored on the client while anchored on server.
@@ -1199,6 +1226,9 @@ impl ClientSim {
             p.fresh = Some(Vec::new());
             p.anchored_marks = Some(Vec::new());
             p.follower_eps = (FOLLOWER_EPS_POS, FOLLOWER_EPS_ROT);
+            if let Some(heard) = heard {
+                p.set_touch_interest(heard.clone());
+            }
             p
         });
         p.char_group = server.char_group.clone();

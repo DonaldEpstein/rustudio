@@ -636,6 +636,11 @@ pub const PHYSICS_SERIAL_MAX_AWAKE: usize = 512; // awake bodies up to which a w
 pub const MAX_PHYSICS_STEPS: usize = 12;
 pub const THROTTLED_MAX_PHYSICS_STEPS: usize = 4;
 pub const PHYSICS_CARRY_MAX_STEPS: f32 = 3.99999;
+/// How deep (studs, each side) two parts overlap before they touch without
+/// colliding and before `GetTouchingParts` lists them. As observed in Studio 0.751,
+/// flush faces don't count and a block at rest on another does. The value is
+/// between the two: such a block sinks in by 0.0034 here, a tick of fall.
+pub const TOUCHING_MIN_DEPTH: f32 = 0.001;
 pub const PHYSICS_LENGTH_UNIT: f32 = 5.0; // rapier length scale in studs (sleep thresholds, contact tolerances) (estimated)
 pub const MAX_FRAME_DT: f32 = 1.0 / 15.0; // Play's game step per frame at most (Studio 0.746: PreAnimation dt and DistributedGameTime stop at 0.0667 s however long the frame; waits keep wall time)
 pub const PLAY_STEP_WAIT_MS: f32 = 1000.0 / 15.0; // each display frame waits at most this long for the gameplay step in flight before it shows the last frame again: a Roblox frame draws the state its own DataModel step left; the bound is one MAX_FRAME_DT (estimated: a step this slow is a hitch either way)
