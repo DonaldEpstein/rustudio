@@ -1206,10 +1206,9 @@ impl Editor {
         match result {
             Ok(SaveOutcome::Saved { version }) => {
                 self.cloud.last_saved = Some((version, job.vt));
-                let moved = current
-                    && job.relink
-                    && self.live_team_create_ids().is_none()
-                    && job.origin.is_some();
+                // (the place saved: aside when Play started since)
+                let relink = job.relink && self.live_team_create_ids().is_none();
+                let moved = self.game.edit_doc().id == job.document && relink && job.origin.is_some();
                 let still_editing = (job.is_save_as && !moved && !job.source_place_name.is_empty())
                     .then_some(job.source_place_name.as_str());
                 self.system(format_cloud_save_message(
@@ -1224,24 +1223,25 @@ impl Editor {
                 } else {
                     self.cloud.toasts.show_saved(&place_name);
                 }
-                if current {
-                    if job.relink && self.live_team_create_ids().is_none() {
+                let doc = self.game.edit_doc_mut();
+                if doc.id == job.document {
+                    if relink {
                         if let Some(origin) = job.origin {
-                            self.game.doc.title.clone_from(&origin.name);
-                            self.game.doc.cloud = Some(origin);
+                            doc.title.clone_from(&origin.name);
+                            doc.set_cloud(origin);
+                            doc.mark_saved_at(job.revision);
                             self.cloud.status = None;
-                            self.game.doc.mark_saved_at(job.revision);
                             self.save_camera_state_now();
                         }
-                    } else if let Some(origin) = self.game.doc.cloud.as_mut().filter(|origin| {
+                    } else if let Some(origin) = doc.cloud.clone().filter(|origin| {
                         (origin.universe_id, origin.place_id) == (job.universe, job.place)
                     }) {
-                        origin.version = version;
-                        self.game.doc.mark_saved_at(job.revision);
+                        doc.set_cloud(rustudio_account::CloudOrigin { version, ..origin });
+                        doc.mark_saved_at(job.revision);
                     }
-                    if job.from_dialog && self.cloud_upload_mode().is_some() {
-                        self.cloud.upload_result = Some(Ok(Some(version)));
-                    }
+                }
+                if current && job.from_dialog && self.cloud_upload_mode().is_some() {
+                    self.cloud.upload_result = Some(Ok(Some(version)));
                 }
             }
             Ok(SaveOutcome::Conflict { opened, server }) => {
@@ -1339,7 +1339,7 @@ impl Editor {
                     match rustudio_core::doc::Document::from_place_bytes(&bytes, title.clone()) {
                         Ok(mut doc) => {
                             crate::start_page::templates::migrate_lighting(&mut doc);
-                            doc.cloud = Some(origin.clone());
+                            doc.set_cloud(origin.clone());
                             self.cloud.cache.remember_recent(origin.clone());
                             self.set_document(doc);
                             self.info(format!(

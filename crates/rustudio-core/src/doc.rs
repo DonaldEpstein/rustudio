@@ -5086,6 +5086,24 @@ impl Document {
         self.saved_revision = place_revision;
     }
 
+    /// Ties the place to the one on Roblox it was opened from or saved to:
+    /// what `game.PlaceId`, `GameId`, `CreatorId`, `CreatorType` and
+    /// `PlaceVersion` read. Not an edit of the place.
+    pub fn set_cloud(&mut self, origin: CloudOrigin) {
+        let root = self.dom.root_ref();
+        if let Some(i) = self.dom.get_by_ref_mut(root) {
+            i.properties.insert(ustr("PlaceId"), Variant::Int64(origin.place_id as i64));
+            i.properties.insert(ustr("GameId"), Variant::Int64(origin.universe_id as i64));
+            i.properties.insert(ustr("CreatorId"), Variant::Int64(origin.creator_id as i64));
+            i.properties.insert(
+                ustr("CreatorType"),
+                Variant::Enum(rbx_dom_weak::types::Enum::from_u32(origin.creator_type.enum_value())),
+            );
+            i.properties.insert(ustr("PlaceVersion"), Variant::Int32(origin.version as i32));
+        }
+        self.cloud = Some(origin);
+    }
+
     /// Marks the document as having unsaved changes (used when opening a
     /// crash-recovered auto-save so Ctrl+S saves back to the original file
     /// and closing warns before discarding).

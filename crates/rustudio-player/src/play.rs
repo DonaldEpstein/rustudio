@@ -2141,20 +2141,11 @@ pub(crate) fn set_play_universe(universe: u64) {
 /// its real ones, as in Studio (an unpublished one keeps 0: runtime_ext's
 /// DataModel defaults).
 pub(crate) fn set_place_ids(doc: &mut Document, live_ids: Option<(u64, u64)>) {
-    use rbx_dom_weak::types::Enum;
-    let cloud = doc.cloud.clone();
+    if let Some(o) = doc.cloud.take() {
+        doc.set_cloud(o);
+    }
     let root = doc.dom.root_ref();
     let Some(i) = doc.dom.get_by_ref_mut(root) else { return };
-    if let Some(o) = cloud {
-        i.properties.insert(ustr("PlaceId"), Variant::Int64(o.place_id as i64));
-        i.properties.insert(ustr("GameId"), Variant::Int64(o.universe_id as i64));
-        i.properties.insert(ustr("CreatorId"), Variant::Int64(o.creator_id as i64));
-        i.properties.insert(
-            ustr("CreatorType"),
-            Variant::Enum(Enum::from_u32(o.creator_type.enum_value())),
-        );
-        i.properties.insert(ustr("PlaceVersion"), Variant::Int32(o.version as i32));
-    }
     // Direct live joins have no REST CloudOrigin. Their session still
     // supplies the published identity required by game initialization.
     if let Some((universe, place)) = live_ids {
