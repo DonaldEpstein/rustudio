@@ -53,6 +53,11 @@ const MARKER: &[u8] = b"\x01rustudio.web_social";
 pub fn is_engine_msg(args: &[Xfer]) -> bool {
     matches!(args.first(), Some(Xfer::Str(s)) if s.as_ref() == MARKER)
 }
+/// The server's word that this client's player can't teleport.
+pub fn is_teleport_refusal(args: &[Xfer]) -> bool {
+    let says = |i: usize, what: &[u8]| matches!(args.get(i), Some(Xfer::Str(s)) if s.as_ref() == what);
+    is_engine_msg(args) && says(1, b"__teleport") && says(2, b"refused")
+}
 pub fn engine_message(
     rt: &Runtime,
     inst: Ref,

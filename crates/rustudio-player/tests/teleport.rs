@@ -117,6 +117,15 @@ struct Threaded {
 }
 
 impl Threaded {
+    fn new(doc: Document, in_background: bool) -> Self {
+        let (tx, models) = channel();
+        let mut game = Game::new(None);
+        game.default_player_scripts = false;
+        game.keep_game_settings = false;
+        game.doc = doc;
+        Self { game, host: Host(tx), models, seen: 0, in_background }
+    }
+
     fn start(&mut self, clients: Option<usize>) {
         self.seen = self.game.log.len();
         let (game, host) = (&mut self.game, &mut self.host);
@@ -188,16 +197,10 @@ impl Threaded {
 #[test]
 fn every_teleport_and_restart_on_threads_is_a_session_of_its_own() {
     let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    for (clients, in_background) in [(None, false), (None, true), (Some(2), false), (Some(2), true)] {
-        let count = clients.unwrap_or(1);
-        let (tx, models) = channel();
-        let mut game = Game::new(None);
-        game.default_player_scripts = false;
-        game.keep_game_settings = false;
-        game.doc = place(5);
-        let mut play = Threaded { game, host: Host(tx), models, seen: 0, in_background };
-        play.start(clients);
-        let first = play.runs(5, count);
+    for in_background in [false, true] {
+        let mut play = Threaded::new(place(5), in_background);
+        play.start(None);
+        let first = play.runs(5, 1);
         assert!(play.game.has_play_worker());
 
         // (signed out: the place can't be loaded)
@@ -208,16 +211,11 @@ fn every_teleport_and_restart_on_threads_is_a_session_of_its_own() {
         });
         assert!(play.game.is_playing() && first.may_speak().is_ok() && first.may_send().is_ok());
 
-        // A server script's, to the open place. (With several clients
-        // TeleportAsync refuses the test players' negative ids.)
-        if clients.is_some() {
-            play.ask(5);
-        } else {
-            assert_eq!(play.game.run_luau(Side::Server, r#"
-                local Players = game:GetService('Players')
-                game:GetService('TeleportService'):TeleportAsync(5, { Players:GetPlayers()[1] })
-            "#), None);
-        }
+        // A server script's, to the open place.
+        assert_eq!(play.game.run_luau(Side::Server, r#"
+            local Players = game:GetService('Players')
+            game:GetService('TeleportService'):TeleportAsync(5, { Players:GetPlayers()[1] })
+        "#), None);
         play.until("the open place is ready", |game| game.poll_teleport());
         play.arrive(&first);
         let second = play.runs(5, 1);
@@ -233,8 +231,8 @@ fn every_teleport_and_restart_on_threads_is_a_session_of_its_own() {
         let back = play.runs(5, 1);
 
         play.game.stop_play(&mut play.host);
-        play.start(clients);
-        let again = play.runs(5, count);
+        play.start(None);
+        let again = play.runs(5, 1);
         play.game.stop_play(&mut play.host);
 
         let all = [first, second, there, back, again];
@@ -242,5 +240,63 @@ fn every_teleport_and_restart_on_threads_is_a_session_of_its_own() {
             assert!(all[..i].iter().all(|b| !a.is_same(b)));
             assert!(a.may_speak().is_err() && a.may_send().is_ok(), "stopped, not cancelled");
         }
+    }
+}
+
+/// Server & Clients: its test players don't teleport, as in Studio. The call
+/// fails for a group; for one alone its client says so. Everyone stays, in
+/// the same session, which goes on; and starting again is a new one.
+#[test]
+fn test_players_stay_in_server_and_clients() {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    const NO_CONTEXT: &str = "Cannot Teleport in the current Studio context.";
+    for (clients, in_background) in [(1, false), (2, false), (2, true)] {
+        let mut play = Threaded::new(place(5), in_background);
+        play.start(Some(clients));
+        let session = play.runs(5, clients);
+        for idx in 0..clients {
+            assert_eq!(play.game.run_luau_client(idx, r#"
+                local me = game:GetService('Players').LocalPlayer
+                me.OnTeleport:Connect(function(state, place) print('state', me.Name, state.Name, place) end)
+                game:GetService('TeleportService').TeleportInitFailed:Connect(function(player, result, why, place, options)
+                    print('failed', me.Name, player.Name, result.Name, why, place, options:GetTeleportData().coins)
+                end)
+            "#), None);
+        }
+        let teleport = |who: &str| {
+            format!(
+                "local options = Instance.new('TeleportOptions') options:SetTeleportData({{ coins = 3 }})
+                game:GetService('TeleportService'):TeleportAsync(5, {who}, options)"
+            )
+        };
+        if clients > 1 {
+            let err = play.game.run_luau(Side::Server, &teleport("game:GetService('Players'):GetPlayers()"));
+            let guest = "TeleportPartyAsync error: Doesn't support a guest.";
+            assert!(err.as_deref().is_some_and(|e| e.contains(guest)), "{err:?}");
+        }
+        assert_eq!(play.game.run_luau(Side::Server, &teleport("{ game:GetService('Players').Player1 }")), None);
+        let lines = [
+            "state Player1 Failed 5".to_string(),
+            format!("raiseTeleportInitFailedEvent: Teleport failed because {NO_CONTEXT} (Failure)"),
+            format!("failed Player1 Player1 Failure {NO_CONTEXT} 5 3"),
+        ];
+        play.until("Player1's client hears that it failed", |game| {
+            assert!(!game.poll_teleport());
+            lines.iter().all(|line| game.log.iter().any(|l| l.text.contains(line)))
+        });
+        // Nobody else's does, nobody left, and the scripts go on.
+        assert!(!play.game.log.iter().any(|l| l.text.contains("failed Player2") || l.text.contains("state Player2")));
+        let everyone = format!("assert(#game:GetService('Players'):GetPlayers() == {clients}) workspace:SetAttribute('On', true)");
+        assert_eq!(play.game.run_luau(Side::Server, &everyone), None);
+        play.until("the session goes on", |game| {
+            (0..clients).all(|idx| game.run_luau_client(idx, "assert(workspace:GetAttribute('On'))").is_none())
+        });
+        assert!(play.game.is_playing() && !play_teleport::in_flight());
+        assert!(session.may_speak().is_ok() && session.may_send().is_ok());
+
+        play.game.stop_play(&mut play.host);
+        play.start(Some(clients));
+        assert!(!play.runs(5, clients).is_same(&session));
+        play.game.stop_play(&mut play.host);
     }
 }

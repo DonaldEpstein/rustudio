@@ -2904,6 +2904,7 @@ impl Guest {
             }
             input::import(rt, map, frame.schemas);
             notify(map, false);
+            use rustudio_engine::runtime::domains::web_social;
             let remap = |r: Ref| map.s2c.get(&r).copied();
             for r in frame.scripts {
                 if let Some(script) = remap(r) {
@@ -2935,6 +2936,10 @@ impl Guest {
                 }
                 let Some(r) = remap(call.inst) else { continue };
                 match call.kind {
+                    // (web_social's other messages don't get here yet)
+                    CallKind::Event if web_social::is_teleport_refusal(&call.args) => {
+                        web_social::engine_message(rt, r, Ref::none(), &call.args, &remap)
+                    }
                     CallKind::Event | CallKind::Unreliable => {
                         rt.deliver_event(r, "OnClientEvent", None, &call.args, &remap)
                     }

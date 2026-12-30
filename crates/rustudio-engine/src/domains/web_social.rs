@@ -48,7 +48,7 @@ mod web_http;
 #[path = "web_social_purchase.rs"]
 pub(crate) mod purchase;
 #[cfg(not(target_arch = "wasm32"))]
-pub use purchase::{engine_message, is_engine_msg};
+pub use purchase::{engine_message, is_engine_msg, is_teleport_refusal};
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod purchase {
     use mlua::{AnyUserData, Function, Lua};
@@ -96,6 +96,8 @@ pub(crate) mod purchase {
 }
 #[cfg(target_arch = "wasm32")]
 pub fn is_engine_msg(_args: &[Xfer]) -> bool { false }
+#[cfg(target_arch = "wasm32")]
+pub fn is_teleport_refusal(_args: &[Xfer]) -> bool { false }
 #[cfg(target_arch = "wasm32")]
 pub fn engine_message(_rt: &Runtime, _inst: Ref, _player: Ref, _args: &[Xfer], _map: &dyn Fn(Ref) -> Option<Ref>) {}
 #[path = "web_social_studio.rs"]
