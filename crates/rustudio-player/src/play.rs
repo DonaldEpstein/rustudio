@@ -1160,6 +1160,9 @@ pub struct PlaySession {
     pub(super) spilled_saved_blobs: Option<rustudio_core::doc::SpilledBlobs>,
     /// `edit_ref -> server_ref` map when `server_doc` was cloned via `clone_for_play_mapped`.
     pub(crate) edit_to_server: Option<rustc_hash::FxHashMap<Ref, Ref>>,
+    /// A client in this process: `server_ref -> client_ref` of what it had
+    /// when it joined, for the view that showed the server's copy until then.
+    pub(crate) server_refs: Option<rustudio_core::RefMap>,
     /// True when `server_doc` reused Edit's refs in place (PlayWorker zero-copy startup).
     pub(crate) server_is_edit_identity: bool,
     /// `displayed_ref -> edit_ref` map maintained on the main thread so Stop Play
@@ -1447,6 +1450,7 @@ impl PlaySession {
             saved_doc: Some(saved_doc),
             spilled_saved_blobs: None,
             edit_to_server: None,
+            server_refs: None,
             server_is_edit_identity: false,
             current_to_edit: None,
             current_is_edit_identity: false,

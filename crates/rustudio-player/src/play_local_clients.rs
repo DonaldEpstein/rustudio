@@ -694,7 +694,14 @@ fn capture_client_frame(
             .and_then(|c| c.world.as_ref())
             .is_some_and(|w| w.shutdown_requested);
     let (snapshot, styled) = if capture_snapshot {
-        let snap = source.capture(&mut game.doc, &game.cam);
+        let mut snap = source.capture(&mut game.doc, &game.cam);
+        if snap.replaces_document() {
+            // (the view showed the server's copy until now: what the client
+            // has of it stays drawn, `apply_main_client_frame`)
+            if let Some(refs) = &s.server_refs {
+                snap = snap.with_rekey(refs.clone());
+            }
+        }
         let styled = rustudio_engine::gui::capture_styled_snapshot(snap.source_document_id());
         (Some(snap), styled)
     } else {

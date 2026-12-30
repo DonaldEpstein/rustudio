@@ -65,6 +65,8 @@ pub(super) enum HostMsg {
         doc: Document,
         player: Ref,
         update: Box<Update>,
+        /// The server's own referents of what `doc` holds (`PlaySession::server_refs`).
+        server_refs: rustudio_core::RefMap,
     },
     Update(Box<Update>),
 }
@@ -190,7 +192,7 @@ impl PeerLink {
         }
     }
 
-    fn send_welcome_doc(&self, doc: Document, player: Ref, update: Update) -> Result<(), String> {
+    fn send_welcome_doc(&self, doc: Document, player: Ref, update: Update, server_refs: rustudio_core::RefMap) -> Result<(), String> {
         match self {
             Self::Local { tx, wake, in_flight, .. } => {
                 in_flight.fetch_add(1, Ordering::AcqRel);
@@ -199,6 +201,7 @@ impl PeerLink {
                         doc,
                         player,
                         update: Box::new(update),
+                        server_refs,
                     })
                     .is_err()
                 {
@@ -1900,7 +1903,7 @@ impl Peer {
         };
         if let Some(welcome_doc) = local_welcome_doc {
             rustudio_core::load_trace::mark("session: join sent");
-            self.link.send_welcome_doc(welcome_doc, player, update)
+            self.link.send_welcome_doc(welcome_doc, player, update, s.map.s2c.clone())
         } else {
             self.link.send_update(update)
         }
@@ -2506,6 +2509,7 @@ impl Guest {
                 mut doc,
                 player,
                 mut update,
+                server_refs,
             } => {
                 if game.play.is_some() && !self.is_early() {
                     return Err("Duplicate Play join".into());
@@ -2517,8 +2521,12 @@ impl Guest {
                 let local_host = self.link.is_local().then_some(host);
                 let avatar = self.link.is_local().then(|| self.local_avatar.clone()).flatten();
                 self.place_reaches(game, doc, player, local_host, avatar)?;
-                if let (Some(tag), Some(s)) = (self.client_tag.as_ref(), game.play.as_mut()) {
-                    s.client_tag.clone_from(tag);
+                if let Some(s) = game.play.as_mut() {
+                    // (what joined keeps the welcome's referents on the client)
+                    s.server_refs = Some(server_refs);
+                    if let Some(tag) = self.client_tag.as_ref() {
+                        s.client_tag.clone_from(tag);
+                    }
                 }
                 let delta = if update.changes.is_empty() {
                     wire::Delta::default()

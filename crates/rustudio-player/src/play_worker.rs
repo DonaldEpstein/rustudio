@@ -4306,14 +4306,25 @@ impl ThreadedPlay {
                 }
             }
             let src_doc_id = snap.source_document_id();
+            let same = self.local_client_receiver.shows(src_doc_id, &main.doc);
             let replaced = snap
                 .apply(&mut self.local_client_receiver, &mut main.doc, &mut main.cam)
                 .expect("client publications arrive in order");
-            if let Some((old_doc, _)) = replaced {
+            if let Some((old_doc, server_to_client)) = replaced {
                 if old_doc.id != main.doc.id {
                     rustudio_engine::gui::clear_styled_doc(old_doc.id);
                     rustudio_engine::runtime::domains::world::misc::clear_wireframe_doc(old_doc.id);
                 }
+                // The parts both copies have keep their draws. Drawn again
+                // from nothing, the map was gone when the client was first
+                // shown, or after it fell behind, until each part had its
+                // turn within the frames' budget: seconds on a busy machine.
+                let rekey = if same {
+                    Some(crate::play::workspace_identity_rekey(&main.doc))
+                } else {
+                    server_to_client.filter(|_| !self.main_showing_local_client)
+                };
+                main.rekey_view(&old_doc, rekey.as_ref());
                 egui_wgpu::prewarm::drop_later(old_doc);
             }
             rustudio_engine::gui::apply_styled_snapshot(main.doc.id, frame.styled);
@@ -5712,6 +5723,44 @@ mod server_mailbox_tests {
             let log: Vec<_> = game.log.iter().map(|l| &l.text).collect();
             assert!(log.iter().any(|l| l.contains(closed)), "{side:?}: {log:?}");
         }
+    }
+
+    /// The view goes from the server's copy to the client's: the parts both
+    /// have stay in the scene as they were drawn, rather than the whole map
+    /// going to be drawn again part by part.
+    #[test]
+    fn the_map_stays_drawn_when_the_client_is_shown() {
+        let mut game = Game::new(None);
+        game.default_player_scripts = false;
+        game.keep_game_settings = false;
+        let ws = game.doc.workspace().unwrap();
+        game.doc.set_prop_live(ws, "StreamingEnabled".into(), rbx_dom_weak::types::Variant::Bool(false));
+        for i in 0..40 {
+            game.doc.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part").with_name(format!("Block{i}")).with_property("Anchored", true));
+        }
+        game.start_play_threaded(RunMode::Play, &mut (), false, None);
+        assert!(game.is_parallel_play());
+        game.show_play_target(Side::Client, 0, &mut ());
+        let ctx = egui::Context::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !game.play_thread.as_ref().is_some_and(|t| t.main_showing_local_client) {
+            assert!(std::time::Instant::now() < deadline, "the client is shown");
+            game.scene.sync(&mut game.doc);
+            let _ = game.scene.take_changes();
+            game.frame_no += 1;
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            game.drain_play_clients_for_render(None);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        game.scene.sync(&mut game.doc);
+        let changes = game.scene.take_changes();
+        assert!(!changes.full, "the scene started over");
+        let ws = game.doc.workspace().unwrap();
+        for i in 0..40 {
+            let block = game.doc.find_named(ws, &format!("Block{i}")).expect("on the client");
+            assert!(game.scene.get(block).is_some() && !changes.changed.contains(&block), "Block{i} waits to be drawn again");
+        }
+        game.stop_play(&mut ());
     }
 
     /// The client's thread and the server's stand still for a while, so what

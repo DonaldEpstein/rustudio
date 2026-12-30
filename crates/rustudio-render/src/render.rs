@@ -18495,6 +18495,24 @@ impl Renderer {
         self.caster_gen += 1;
     }
 
+    /// The world's items (no ViewportFrame's) that `pick` names, and whether
+    /// any other is left.
+    pub fn world_items_where(&self, pick: impl Fn(Ref) -> bool) -> (Vec<Ref>, bool) {
+        let mut left = false;
+        let picked = self
+            .items
+            .keys()
+            .copied()
+            .filter(|r| !self.vf.layer_of.contains_key(r))
+            .filter(|&r| {
+                let picked = pick(r);
+                left |= !picked;
+                picked
+            })
+            .collect();
+        (picked, left)
+    }
+
     /// Releases all per-place GPU resources (part textures, material texture
     /// arrays, loaded mesh pool slabs, terrain chunks, ViewportFrame targets,
     /// skybox cubemap, skinning buffers, world GUI mip copies, and oversized

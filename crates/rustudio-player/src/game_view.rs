@@ -1838,17 +1838,30 @@ impl Game {
         let (device, queue) = (rs.device.clone(), rs.queue.clone());
         let dir = doc_dir.as_deref();
         let use2022 = scene::use_2022_materials(&self.doc);
+        let budgeted = !rustudio_core::sim_clock::on() && (!changes.full || playing);
         if changes.full {
-            if layered {
-                renderer.clear_layered_items();
-            } else {
-                renderer.clear_items();
+            // Parts resolved over several frames (`budgeted`) stay drawn as
+            // they were until their turn: a rebuild of the same DataModel (a
+            // MaterialVariant edited, a journal overrun) took the whole map
+            // away and gave it back group by group.
+            let gone = (budgeted && !layered).then(|| renderer.world_items_where(|r| scene.get(r).is_none()));
+            match gone {
+                Some((gone, true)) => changes.removed.extend(gone),
+                _ => {
+                    if layered {
+                        renderer.clear_layered_items();
+                    } else {
+                        renderer.clear_items();
+                    }
+                    *draw_cache = DrawCache::default();
+                }
+            }
+            if !layered {
                 // Re-sync Terrain properties (water look, materials) after a full rebuild;
                 // streamed solid & water terrain chunks live outside `renderer.items` and stay resident.
                 *terrain_water_look = None;
                 scene.terrain_dirty = true;
             }
-            *draw_cache = DrawCache::default();
         }
         for r in &changes.removed {
             if layered {
@@ -2012,8 +2025,7 @@ impl Game {
         // editor still resolves a whole new scene at once (its shots wait
         // on `waiting` only); runs on the simulated clock (--fixed-dt
         // captures) resolve all.
-        let budget = (!rustudio_core::sim_clock::on() && (!changes.full || playing))
-            .then(|| std::time::Duration::from_secs_f32(rustudio_core::mech::DRAW_SYNC_BUDGET_MS / 1000.0));
+        let budget = budgeted.then(|| std::time::Duration::from_secs_f32(rustudio_core::mech::DRAW_SYNC_BUDGET_MS / 1000.0));
         let (queued, waiting_turn) = draw_cache.queue(fresh, scene, cam_pos, budget.is_some());
         draw_cache.follow(&waiting_turn, scene, renderer);
         redo("count: sd_queued", queued.len());
@@ -5395,9 +5407,26 @@ impl Game {
         keep_old: bool,
         host: &mut dyn crate::game::GameHost,
     ) -> Option<rustudio_core::doc::Document> {
+        self.rekey_view(&old_doc, rekey_map.as_ref());
+        host.document_changed(&self.doc);
+        if keep_old {
+            Some(old_doc)
+        } else {
+            egui_wgpu::prewarm::drop_later(old_doc);
+            None
+        }
+    }
+
+    /// The viewport's part of `apply_rekeyed_document`: what it draws, from
+    /// `old_doc` to `self.doc`.
+    pub(crate) fn rekey_view(
+        &mut self,
+        old_doc: &rustudio_core::doc::Document,
+        rekey_map: Option<&rustc_hash::FxHashMap<Ref, Ref>>,
+    ) {
         let _p = rustudio_core::bench::scope("scene_rekey");
-        let rekeyed = if let Some(map) = rekey_map.as_ref() {
-            if let Some(res) = self.scene.rekey_and_diff(&old_doc, &mut self.doc, map) {
+        let rekeyed = if let Some(map) = rekey_map {
+            if let Some(res) = self.scene.rekey_and_diff(old_doc, &mut self.doc, map) {
                 self.draw_cache.rekey(&res.surviving, map, self.renderer.as_deref_mut());
                 rustudio_render::skin::rekey_parts(map);
                 if let Some(rend) = self.renderer.as_mut() {
@@ -5436,13 +5465,6 @@ impl Game {
         };
         if !rekeyed {
             self.scene = Default::default();
-        }
-        host.document_changed(&self.doc);
-        if keep_old {
-            Some(old_doc)
-        } else {
-            egui_wgpu::prewarm::drop_later(old_doc);
-            None
         }
     }
 }
@@ -9200,6 +9222,80 @@ mod sky_turn_tests {
         let put_off = game.draw_cache.put_off(glam::Vec3::new(4.0, 5.0, 0.0), limb);
         game.draw_cache.follow(&[put_off], &game.scene, game.renderer.as_mut().unwrap());
         assert!((drawn_x(&game) - 4.0).abs() < 1e-4, "drawn at x {}", drawn_x(&game));
+    }
+
+    /// In Play a whole scene is drawn again within a budget a frame. When it
+    /// is the same DataModel's (a MaterialVariant edited, the journal
+    /// overrun), every part stays drawn until its turn: the map vanished and
+    /// came back group by group. What left the scene goes at once.
+    #[test]
+    fn a_scene_rebuilt_in_play_stays_drawn() {
+        let instance = egui_wgpu::wgpu::Instance::default();
+        let Some(adapter) = rustudio_render::gpu_caps::block_on(
+            instance.request_adapter(&egui_wgpu::wgpu::RequestAdapterOptions::default()),
+        )
+        .ok() else {
+            return;
+        };
+        let desc = egui_wgpu::wgpu::DeviceDescriptor {
+            required_limits: rustudio_render::gpu_caps::required_limits(&adapter.limits()),
+            required_features: adapter.features()
+                & egui_wgpu::wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+            ..Default::default()
+        };
+        let (device, queue) =
+            rustudio_render::gpu_caps::block_on(adapter.request_device(&desc)).expect("gpu device");
+        let caps = rustudio_render::gpu_caps::GpuCaps::of_adapter(&adapter, &device);
+        let renderer = rustudio_render::render::Renderer::with_caps(&device, &queue, &caps);
+        let format = egui_wgpu::wgpu::TextureFormat::Rgba8Unorm;
+        let egui_renderer = egui_wgpu::Renderer::new(&device, format, Default::default());
+        let rs = egui_wgpu::RenderState {
+            adapter,
+            available_adapters: Vec::new(),
+            instance,
+            device,
+            queue,
+            target_format: format,
+            renderer: std::sync::Arc::new(egui::mutex::RwLock::new(egui_renderer)),
+            surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
+        };
+        let mut game = Game::new(Some(rs));
+        game.renderer = Some(Box::new(renderer));
+        game.default_player_scripts = false;
+        game.keep_game_settings = false;
+        let ws = game.doc.workspace().expect("Workspace");
+        for i in 0..4000 {
+            let at = Xform { pos: glam::Vec3::new((i % 80) as f32 * 5.0, 5.0, (i / 80) as f32 * 5.0), rot: glam::Mat3::IDENTITY };
+            game.doc.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part").with_name("Block")
+                .with_property("Anchored", true)
+                .with_property("CFrame", Variant::CFrame(at.to_cframe())));
+        }
+        game.start_play(rustudio_engine::runtime::RunMode::Run, &mut (), false, None);
+        let ctx = egui::Context::default();
+        let blocks = |game: &Game| -> Vec<Ref> {
+            let ws = game.doc.workspace().expect("Workspace");
+            let kids = game.doc.dom.get_by_ref(ws).expect("Workspace").children();
+            kids.iter().copied().filter(|r| game.doc.dom.get_by_ref(*r).is_some_and(|i| i.name == "Block")).collect()
+        };
+        let drawn = |game: &Game, r: Ref| game.renderer.as_ref().unwrap().item_draws(r).is_some_and(|d| !d.is_empty());
+        let all = blocks(&game);
+        assert_eq!(all.len(), 4000);
+        let mut frames = 0;
+        while frames == 0 || !all.iter().all(|r| drawn(&game, *r)) {
+            assert!(frames < 5000, "the parts are drawn at last");
+            frames += 1;
+            game.scene.sync(&mut game.doc);
+            game.sync_view_draws(&ctx);
+        }
+        // (one part leaves as everything is read again)
+        let gone = all[17];
+        game.doc.dom.destroy(gone);
+        game.doc.mark_all();
+        game.scene.sync(&mut game.doc);
+        game.sync_view_draws(&ctx);
+        assert!(!drawn(&game, gone), "a part that left is still drawn");
+        let missing = blocks(&game).iter().filter(|r| !drawn(&game, **r)).count();
+        assert_eq!(missing, 0, "parts of 3999 not drawn while they wait their turn");
     }
 
     /// Solid terrain and water chunks must stream only the chunks nearest to the
