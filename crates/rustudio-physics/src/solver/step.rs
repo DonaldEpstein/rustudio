@@ -71,6 +71,9 @@ pub struct StudioSolver {
     pub ticks: u64,
     /// Calls of `step` (harness skips count here, not in `ticks`).
     calls: u64,
+    /// Hits `ccd_clamp` reported as touches, with the ticks they have left to become
+    /// contacts (`end_swept`).
+    swept: Vec<(rp::ColliderHandle, rp::ColliderHandle, u8)>,
     queue: Vec<LevelChange>,
     /// Rate increases awaiting the last phase already integrated by a
     /// coarse NextGen solve. These reuse the normal generation-checked queue.
@@ -115,6 +118,7 @@ impl StudioSolver {
             anchored_vel: Default::default(),
             ticks: 0,
             calls: 0,
+            swept: Vec::new(),
             queue: Vec::new(),
             deferred_levels: Vec::new(),
             sleep: Default::default(),
@@ -366,6 +370,7 @@ impl StudioSolver {
             self.contacts.update(&self.bodies, &world.bodies, &world.colliders, &world.narrow_phase, &self.prim_id);
             drop(_contacts);
             self.touch_events(world, events);
+            self.end_swept(world, events);
             // (JOINTS: the constraint Instances' connectors, physics_joints.rs studio_constraints)
             self.joints.gather_studio(&self.bodies);
             // SLEEP §2: postContactStepSleepStage (contact wakes, decisions, transitions).
@@ -448,6 +453,23 @@ impl StudioSolver {
             let e = if started { rp::CollisionEvent::Started(c1, c2, rp::CollisionEventFlags::empty()) } else { rp::CollisionEvent::Stopped(c1, c2, rp::CollisionEventFlags::empty()) };
             events.handle_collision_event(&world.bodies, &world.colliders, e, None);
         }
+    }
+
+    /// Ends the touches a sweep reported (`ccd_clamp`) that made no contact: the part
+    /// bounced off. A contact made ends by itself.
+    fn end_swept(&mut self, world: &rp::PhysicsWorld, events: &dyn rp::EventHandler) {
+        let contacts = &self.contacts;
+        self.swept.retain_mut(|(c1, c2, left)| {
+            if contacts.has_active_pair(*c1, *c2) {
+                return false;
+            }
+            *left -= 1;
+            if *left == 0 {
+                let e = rp::CollisionEvent::Stopped(*c1, *c2, rp::CollisionEventFlags::empty());
+                events.handle_collision_event(&world.bodies, &world.colliders, e, None);
+            }
+            *left > 0
+        });
     }
 
     /// Zero-overhead continuous collision detection (CCD) pass before pose scatter:
@@ -589,6 +611,8 @@ impl StudioSolver {
                     }
                 }
             }
+            self.swept.retain(|&(a, b, _)| (a, b) != (hit_self, hit_other) && (b, a) != (hit_self, hit_other));
+            self.swept.push((hit_self, hit_other, rustudio_core::mech::SWEPT_TOUCH_TICKS));
             events.handle_collision_event(
                 &world.bodies,
                 &world.colliders,
@@ -729,6 +753,7 @@ impl StudioSolver {
         self.sleep.regions.clear();
         self.sleep.changed.clear();
         self.queue.clear();
+        self.swept.clear();
         for p in &mut self.bodies.persist {
             if !p.live {
                 continue;

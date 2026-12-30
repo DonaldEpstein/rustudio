@@ -458,6 +458,22 @@ mod tests {
         assert_eq!(Scene::apart((LOOSE, false), (ANCHORED, true), 3.99).frames(5), "+");
     }
 
+    /// A part too fast for one step's overlap is stopped by a sweep, which reports the
+    /// contact as well: it is one touch, and it ends, also when the part bounces off.
+    #[test]
+    fn a_fast_part_touches_a_wall_once_and_leaves_it() {
+        let mut s = Scene::apart((LOOSE, true), (ANCHORED, true), 60.);
+        s.set(s.b, "Size", Vector3::new(40., 0.5, 40.));
+        let a = s.a;
+        s.frame();
+        s.p.set_velocity(a, Vec3::new(0., -900., 0.));
+        let hit = s.frames(20);
+        assert!(hit.starts_with('+') && !hit.contains("++"), "{hit}");
+        s.set(a, "CFrame", Scene::at(400.));
+        let all = hit + &s.frames(5);
+        assert_eq!(all, "+-");
+    }
+
     /// CanCollide on an anchored part wakes the sleeping one inside it: it is
     /// pushed out, and heard.
     #[test]

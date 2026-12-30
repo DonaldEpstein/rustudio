@@ -641,6 +641,10 @@ pub const PHYSICS_CARRY_MAX_STEPS: f32 = 3.99999;
 /// flush faces don't count and a block at rest on another does. The value is
 /// between the two: such a block sinks in by 0.0034 here, a tick of fall.
 pub const TOUCHING_MIN_DEPTH: f32 = 0.001;
+/// How many 240 Hz ticks a hit found by the sweep of a fast part may take to become a
+/// contact before the touch it reported ends: one 60 Hz frame. (The sweep stops the
+/// part just short of the surface; one that bounces off never makes a contact.)
+pub const SWEPT_TOUCH_TICKS: u8 = 4;
 pub const PHYSICS_LENGTH_UNIT: f32 = 5.0; // rapier length scale in studs (sleep thresholds, contact tolerances) (estimated)
 pub const MAX_FRAME_DT: f32 = 1.0 / 15.0; // Play's game step per frame at most (Studio 0.746: PreAnimation dt and DistributedGameTime stop at 0.0667 s however long the frame; waits keep wall time)
 pub const PLAY_STEP_WAIT_MS: f32 = 1000.0 / 15.0; // each display frame waits at most this long for the gameplay step in flight before it shows the last frame again: a Roblox frame draws the state its own DataModel step left; the bound is one MAX_FRAME_DT (estimated: a step this slow is a hitch either way)
