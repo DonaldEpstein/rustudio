@@ -249,6 +249,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             };
             (k, domain)
         } else {
+            // (0 in a place that was never published, as observed in Studio 0.751)
             let domain = world(lua)
                 .ok()
                 .and_then(|w| {
@@ -263,9 +264,6 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                         })
                 })
                 .unwrap_or(0);
-            if domain == 0 {
-                return Err(rt_err("User: universe ID is not set"));
-            }
             (EXPERIENCE, domain)
         };
         let user_id = if id <= LAST_USER_ID { id } else { 0 };
@@ -486,5 +484,23 @@ end
         assert_eq!(u.encode(), "U1.AwAAAAAAAAAIAAAAAAAAAHs");
         assert_eq!(DomainUser::decode_bytes(u.encode().as_bytes())?, u);
         Ok(())
+    }
+
+    /// User.fromId(id) takes the place's universe, 0 in one that was never
+    /// published (as observed in Studio 0.751).
+    #[test]
+    fn a_user_from_an_id_is_of_the_places_universe() {
+        for (universe, text) in [(0, "U1.AQAAAAAAAAAAAAAAAAAAAAE"), (7, "U1.AQAAAAAAAAAHAAAAAAAAAAE")] {
+            let rt = crate::runtime::Runtime::new().unwrap();
+            let mut doc = rustudio_core::doc::Document::new_place();
+            if universe != 0 {
+                doc.dom.root_mut().properties.insert("GameId".into(), Variant::Int64(universe));
+            }
+            rt.enter(crate::runtime::World::new(doc, crate::runtime::RunMode::Play));
+            rt.bind_globals().unwrap();
+            let user = "local u = User.fromId(1) return tostring(u), u.Id, u.DomainId";
+            let got: (String, i64, i64) = rt.lua.load(user).eval().unwrap();
+            assert_eq!(got, (text.to_string(), 1, universe));
+        }
     }
 }
