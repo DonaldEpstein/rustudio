@@ -1225,7 +1225,9 @@ struct Sched {
     legacy_count: usize,
     ready: VecDeque<(u64, Timer)>,
     deferred: VecDeque<(u64, SchedThread, Vec<Value>, DeferPoint)>,
-    /// O(1) active state lookup by thread pointer (`co as usize`).
+    /// O(1) active state lookup by thread pointer (`co as usize`). An entry
+    /// goes with its timer or deferred resumption, which keeps the thread
+    /// alive: a new thread at a collected one's address never finds one.
     thread_states: rustc_hash::FxHashMap<usize, (&'static str, u64)>,
     /// Lazy tombstones for cancelled entries currently sitting in `ready` or `deferred`.
     cancelled: rustc_hash::FxHashSet<u64>,
@@ -1375,14 +1377,27 @@ impl Sched {
 
     #[inline]
     fn thread_state(&self, th: &Thread) -> Option<&'static str> {
-        if self.thread_states.is_empty() {
-            return None;
+        // SAFETY: `th` keeps its lua_State alive.
+        unsafe { self.thread_state_raw(th.state()) }
+    }
+
+    /// The task library state of thread `co`, if it has one.
+    ///
+    /// # Safety
+    /// `co` is a live thread.
+    #[inline]
+    unsafe fn thread_state_raw(&self, co: *mut mlua::ffi::lua_State) -> Option<&'static str> {
+        if !self.thread_states.is_empty() {
+            if let Some((st, _)) = self.thread_states.get(&(co as usize)) {
+                return Some(st);
+            }
         }
-        self.thread_states.get(&(th.to_pointer() as usize)).map(|(st, _)| *st)
+        unsafe { security::spent_delay(co) }.then_some("delayed")
     }
 
     fn cancel_thread(&mut self, th: &Thread) -> Option<i32> {
-        let key = th.to_pointer() as usize;
+        let key = th.state() as usize;
+        unsafe { security::set_spent_delay(th.state(), false) };
         let mut freed_slot = None;
         if let Some((_, id)) = self.thread_states.remove(&key) {
             if let Some(t) = self.timer_map.remove(&id) {
@@ -1422,11 +1437,16 @@ impl Sched {
 
     /// Zero-allocation raw-pointer cancel when no legacy timers are pending.
     /// Returns `Some(freed_slot)` if handled completely, `None` if legacy timers require full check.
+    ///
+    /// # Safety
+    /// `co` is a live thread.
     #[inline]
-    fn cancel_thread_ptr(&mut self, key: usize) -> Option<Option<i32>> {
+    unsafe fn cancel_thread_ptr(&mut self, co: *mut mlua::ffi::lua_State) -> Option<Option<i32>> {
         if self.legacy_count > 0 {
             return None;
         }
+        let key = co as usize;
+        unsafe { security::set_spent_delay(co, false) };
         let mut freed_slot = None;
         if let Some((_, id)) = self.thread_states.remove(&key) {
             if let Some(t) = self.timer_map.remove(&id) {
@@ -1527,13 +1547,17 @@ impl Sched {
                 continue;
             }
             let key = t.thread.ptr_usize();
-            // (a task.delay coming due on a thread that cannot run, dead or
-            // raised, leaves it "delayed": REE callback_threads
-            // "refused-states", "delay-wait")
-            if self.thread_states.get(&key).is_some_and(|(_, eid)| *eid == id)
-                && !(t.args.is_some() && !t.legacy && unsafe { cannot_run(key as *mut mlua::ffi::lua_State) })
-            {
+            if self.thread_states.get(&key).is_some_and(|(_, eid)| *eid == id) {
                 self.thread_states.remove(&key);
+                // (a task.delay coming due on a thread that cannot run, dead
+                // or raised, leaves it "delayed": REE callback_threads
+                // "refused-states", "delay-wait")
+                // SAFETY: `t` keeps its thread alive.
+                unsafe {
+                    if t.args.is_some() && !t.legacy && cannot_run(t.thread.state()) {
+                        security::set_spent_delay(t.thread.state(), true);
+                    }
+                }
             }
             return Some((id, t));
         }
@@ -15000,7 +15024,7 @@ impl Runtime {
                         && (st == ffi::LUA_COSUS || st == ffi::LUA_COFIN || st == ffi::LUA_COERR)
                     {
                         if let Some(Some(freed_slot)) =
-                            Lua::rs_fast_app_mut::<SLOT_SCHED, Sched, _>(l, |s| s.cancel_thread_ptr(tptr))
+                            Lua::rs_fast_app_mut::<SLOT_SCHED, Sched, _>(l, |s| s.cancel_thread_ptr(co))
                         {
                             if let Some(slot) = freed_slot {
                                 ffi::lua_pushnil(l);
@@ -15599,9 +15623,7 @@ impl Runtime {
                             let lua = Lua::get_or_init_from_ptr(l);
                             let tptr = l as usize;
                             let already = lua
-                                .with_app_data_ref::<Sched, _>(|s| {
-                                    !s.thread_states.is_empty() && s.thread_states.contains_key(&tptr)
-                                })
+                                .with_app_data_ref::<Sched, _>(|s| s.thread_state_raw(l).is_some())
                                 .unwrap_or(true);
                             if !already {
                                 if let Some(now) = lua.with_app_data_ref::<World, _>(|w| w.time) {
@@ -21605,6 +21627,10 @@ pub fn check_syntax(source: &str, name: &str) -> Option<(usize, String)> {
 #[cfg(test)]
 #[path = "actor_tests.rs"]
 mod actor_tests;
+
+#[cfg(test)]
+#[path = "selftest/lua_lifetimes.rs"]
+mod lua_lifetime_tests;
 
 #[cfg(test)]
 mod tests {

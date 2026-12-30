@@ -538,6 +538,10 @@ fn state_of(th: &Thread) -> *mut ffi::lua_State {
 /// Packed in bit 30 beside the owning-script slot (bits 8..30) and identity
 /// (bits 0..8, `id + 1`) so all three fit in 32-bit `usize` (wasm32).
 const SANDBOXED_BIT: usize = 1 << 30;
+/// Thread data bit: a task.delay came due on this thread once it could no
+/// longer run, which leaves it "delayed" (`Sched::thread_state`). Kept on the
+/// thread, so it ends with it. Never inherited.
+const SPENT_DELAY_BIT: usize = 1 << 31;
 const SLOT_SHIFT: usize = 8;
 const SLOT_MASK: usize = (SCRIPT_SLOT_MAX as usize) << SLOT_SHIFT;
 
@@ -623,6 +627,19 @@ pub fn is_sandboxed(lua: &Lua) -> bool {
 unsafe fn set_sandboxed_bit(l: *mut ffi::lua_State, on: bool) {
     let cur = unsafe { ffi::lua_getthreaddata(l) } as usize;
     let next = if on { cur | SANDBOXED_BIT } else { cur & !SANDBOXED_BIT };
+    unsafe { ffi::lua_setthreaddata(l, next as *mut std::ffi::c_void) }
+}
+
+/// Whether a task.delay came due on thread `l` when it could no longer run.
+#[inline(always)]
+pub(crate) unsafe fn spent_delay(l: *mut ffi::lua_State) -> bool {
+    (unsafe { ffi::lua_getthreaddata(l) } as usize & SPENT_DELAY_BIT) != 0
+}
+
+#[inline(always)]
+pub(crate) unsafe fn set_spent_delay(l: *mut ffi::lua_State, on: bool) {
+    let cur = unsafe { ffi::lua_getthreaddata(l) } as usize;
+    let next = if on { cur | SPENT_DELAY_BIT } else { cur & !SPENT_DELAY_BIT };
     unsafe { ffi::lua_setthreaddata(l, next as *mut std::ffi::c_void) }
 }
 
@@ -764,7 +781,7 @@ pub fn is_restricted_event(name: &str) -> bool {
 /// and owning script, and coroutine.create / wrap its environment.
 unsafe extern "C-unwind" fn userthread(parent: *mut ffi::lua_State, child: *mut ffi::lua_State) {
     if !parent.is_null() {
-        let data = unsafe { ffi::lua_getthreaddata(parent) } as usize;
+        let data = unsafe { ffi::lua_getthreaddata(parent) } as usize & !SPENT_DELAY_BIT;
         unsafe { ffi::lua_setthreaddata(child, data as *mut std::ffi::c_void) }
         crate::globals_parity::inherit_memory_category(parent as usize, child as usize);
         unsafe { crate::globals_parity::inherit_if_coroutine(parent) }
