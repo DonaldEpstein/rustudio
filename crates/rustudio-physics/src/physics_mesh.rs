@@ -1716,6 +1716,20 @@ pub fn stored_config(mesh: &rustudio_core::mesh::MeshData, size: Vec3, fidelity:
     config
 }
 
+/// `stored_config` from the mesh's hulls in its unit box, already made.
+pub fn stored_config_from_hulls(mesh: &rustudio_core::mesh::MeshData, unit_hulls: &[Vec<Vec3>], size: Vec3, fidelity: u32) -> PhysicalConfig {
+    let scale = size / (mesh.max - mesh.min).max(Vec3::splat(1e-5));
+    let centre = (mesh.min + mesh.max) * 0.5 * scale;
+    let hulls: Vec<Vec<Vec3>> = unit_hulls.iter().map(|h| h.iter().map(|p| *p * size + centre).collect()).collect();
+    let mut config = build_box_physical_config(size);
+    if let Ok(data) = encode_hulls(fidelity, &hulls) {
+        config.data = data;
+    }
+    let positions: Vec<Vec3> = mesh.positions.iter().map(|p| *p * scale).collect();
+    config.set_mass(integrate_closed_mesh_mass_props(&positions, &[]));
+    config
+}
+
 /// Computes `PhysicalConfigData` (`CSGPHS` v8) and `Unscaled*` mass/inertia
 /// properties for a mesh's triangle-list vertex positions at `initial_size` and
 /// `fidelity` (`Enum.CollisionFidelity`).

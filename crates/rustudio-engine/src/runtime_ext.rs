@@ -2528,7 +2528,7 @@ impl QueryGrid {
 
 /// Computes a `BasePart`'s physics-collider extents `(local_center, extents_size)`
 /// in part-local space.
-fn part_extents_local(d: &Document, r: Ref, class: &str, size: Vec3) -> (Vec3, Vec3) {
+pub(crate) fn part_extents_local(d: &Document, r: Ref, class: &str, size: Vec3) -> (Vec3, Vec3) {
     if class != "MeshPart" && !doc::is_a(class, "PartOperation") {
         return (Vec3::ZERO, size);
     }
@@ -2565,13 +2565,14 @@ fn part_extents_local(d: &Document, r: Ref, class: &str, size: Vec3) -> (Vec3, V
             }
             return (Vec3::ZERO, size);
         }
-        return (rustudio_core::mesh_bvh::union_offset(&id) * size, size);
+        let boxed = fidelity == Some(rustudio_physics::physics_mesh::FIDELITY_BOX);
+        return (rustudio_core::mesh_bvh::collider_offset(&id, boxed) * size, size);
     }
     (Vec3::ZERO, size)
 }
 
-/// Where a part's Size box sits: its CFrame, shifted by any off-centre union
-/// or EditableMesh collider extents.
+/// Where a part's Size box sits: its CFrame, shifted by any off-centre mesh,
+/// union or EditableMesh collider extents.
 fn geometry_box(d: &Document, r: Ref, class: &str, xf: Xform, size: Vec3) -> Xform {
     let (local_center, _) = part_extents_local(d, r, class, size);
     if local_center == Vec3::ZERO {
@@ -13604,15 +13605,10 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                                 _ => None,
                             }
                         };
-                        if let Some(h) = cached_hulls {
-                            Some(rustudio_physics::physics_mesh::build_physical_config_from_hulls(
-                                &h, size, coll_fid,
-                            ))
-                        } else {
-                            parsed_mesh
-                                .as_ref()
-                                .map(|m| rustudio_physics::physics_mesh::build_physical_config(&m.positions, size, coll_fid))
-                        }
+                        parsed_mesh.as_ref().map(|m| match cached_hulls {
+                            Some(h) => rustudio_physics::physics_mesh::stored_config_from_hulls(m, &h, size, coll_fid),
+                            None => rustudio_physics::physics_mesh::stored_config(m, size, coll_fid, 1.0),
+                        })
                     })
                     .flatten()
             };
@@ -17126,6 +17122,8 @@ end
             mp.Size = Vector3.new(20, 20, 10)
             mp.CFrame = CFrame.new(0, 50, 0)
             mp.Parent = workspace
+            -- (the prism's file doesn't centre it)
+            local middle = mp.ExtentsCFrame
 
             local ov = OverlapParams.new()
             ov.FilterType = Enum.RaycastFilterType.Include
@@ -17138,11 +17136,11 @@ end
 
             -- Inside the empty upper-right notch (+5, +5, 0) of the 20x20x10 L-prism:
             -- inside the AABB, outside every convex hull piece.
-            probe.CFrame = CFrame.new(5, 55, 0)
+            probe.CFrame = middle * CFrame.new(5, 5, 0)
             local notchHits = #workspace:GetPartsInPart(probe, ov)
 
             -- Inside the solid lower-left arm (-5, -5, 0): must overlap.
-            probe.CFrame = CFrame.new(-5, 45, 0)
+            probe.CFrame = middle * CFrame.new(-5, -5, 0)
             local solidHits = #workspace:GetPartsInPart(probe, ov)
 
             print("OVERLAP", notchHits, solidHits)

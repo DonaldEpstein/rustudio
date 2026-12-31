@@ -1007,12 +1007,16 @@ fn collider_with_mesh(sig: &Sig, mesh: Option<(rp::SharedShape, bool)>) -> (rp::
         .unwrap_or_else(|| rp::ColliderBuilder::cuboid(h.x, h.y, h.z)),
         _ => rp::ColliderBuilder::cuboid(h.x, h.y, h.z),
     };
-    // An off-centre union or EditableMesh Box/flat collider: its shape sits
-    // where its geometry is. (Stored pieces are already placed about CFrame.)
+    // An off-centre mesh, union or EditableMesh Box/flat collider: its shape
+    // sits where its geometry is. (Stored pieces are already placed about CFrame.)
     let off = if sig.pieces.is_none() && sig.box_offset != Vec3::ZERO {
         sig.box_offset
     } else {
-        sig.mesh.as_deref().filter(|_| sig.pieces.is_none()).map(rustudio_core::mesh_bvh::union_offset).unwrap_or(Vec3::ZERO) * sig.size
+        sig.mesh
+            .as_deref()
+            .filter(|_| sig.pieces.is_none())
+            .map_or(Vec3::ZERO, |m| rustudio_core::mesh_bvh::collider_offset(m, sig.fidelity == crate::collision::FIDELITY_BOX))
+            * sig.size
     };
     if off != Vec3::ZERO {
         offset = rp::Pose::from_parts(rp::Vector::new(off.x, off.y, off.z), rp::Rotation::IDENTITY);
@@ -11753,10 +11757,11 @@ mod tests {
                 .with_name("L")
                 .with_property("Anchored", true)
                 .with_property("Size", Vector3::new(8.0, 8.0, 8.0))
+                // (the mesh starts at its own origin: the L is at 6..14, 0.01..8.01, -4..4)
                 .with_property(
                     "CFrame",
                     CFrame::new(
-                        Vector3::new(10.0, 4.01, 0.0),
+                        Vector3::new(6.0, 0.01, -4.0),
                         CFrame::identity().orientation,
                     ),
                 )

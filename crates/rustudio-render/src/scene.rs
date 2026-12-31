@@ -3266,8 +3266,8 @@ fn part_draw_with_ctx(
             draw_offset = rustudio_core::mesh_bvh::union_offset_for_initial(&a.id, crate::skin::initial_size_of(doc, r), true) * size;
         }
     }
-    // GeometryService's MeshParts (fragments) and EditableMesh MeshParts keep
-    // raw mesh coordinates in part space.
+    // A MeshPart shows its mesh in the mesh's own coordinates. A mesh file
+    // not parsed yet gets its place when it is drawn (`update_draw_bounds`).
     if class == "MeshPart" {
         if let Some(a) = &mesh_asset {
             let initial = crate::skin::initial_size_of(doc, r);

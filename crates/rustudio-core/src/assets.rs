@@ -8251,12 +8251,20 @@ mod tests {
     }
 }
 
-/// Keep the normalization scale with the triangles. A second parse can
-/// miss in-memory assets and would block the viewport on a second file read.
-type MeshGeometry = (Arc<Vec<[Vec3; 3]>>, Vec3);
+/// Keep the normalization (the bounds' extent and centre) with the triangles.
+/// A second parse can miss in-memory assets and would block the viewport on a
+/// second file read.
+type MeshGeometry = (Arc<Vec<[Vec3; 3]>>, Vec3, Vec3);
 
 pub fn mesh_extent(id: &str) -> Option<Vec3> {
-    mesh_geometry(id).map(|(_, extent)| extent)
+    mesh_geometry(id).map(|(_, extent, _)| extent)
+}
+
+/// A mesh's own bounds, once its triangles are parsed. Never reads an asset.
+pub fn parsed_mesh_bounds(id: &str) -> Option<(Vec3, Vec3)> {
+    let cache = MESH_TRIANGLES_CACHE.lock().ok()?;
+    let (_, extent, center) = cache.as_ref()?.get(id)?;
+    Some((*center - *extent * 0.5, *center + *extent * 0.5))
 }
 
 static MESH_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -8282,7 +8290,7 @@ pub fn mesh_triangles_bytes() -> usize {
         .and_then(|g| {
             g.as_ref().map(|m| {
                 m.values()
-                    .map(|(v, _)| v.len() * std::mem::size_of::<[Vec3; 3]>())
+                    .map(|(v, _, _)| v.len() * std::mem::size_of::<[Vec3; 3]>())
                     .sum()
             })
         })
@@ -8299,7 +8307,7 @@ pub fn clear_mesh_triangles_cache() {
 }
 
 pub fn mesh_triangles(id: &str) -> Option<Arc<Vec<[Vec3; 3]>>> {
-    mesh_geometry(id).map(|(triangles, _)| triangles)
+    mesh_geometry(id).map(|(triangles, _, _)| triangles)
 }
 
 pub(crate) fn mesh_geometry(id: &str) -> Option<MeshGeometry> {
@@ -8335,7 +8343,7 @@ pub(crate) fn mesh_geometry(id: &str) -> Option<MeshGeometry> {
                 .map(|t| [(t[0] - c) / ext, (t[1] - c) / ext, (t[2] - c) / ext])
                 .collect::<Vec<_>>(),
         );
-        (triangles, ext)
+        (triangles, ext, c)
     });
     // A mesh can still be downloading when decals first ask for geometry.
     // Retain successful parses only, so the overlay can follow the mesh once
@@ -8348,7 +8356,7 @@ pub(crate) fn mesh_geometry(id: &str) -> Option<MeshGeometry> {
                 const IOS_TRIS_CAP: usize = 16 << 20;
                 let cur: usize = map
                     .values()
-                    .map(|(v, _)| v.len() * std::mem::size_of::<[Vec3; 3]>())
+                    .map(|(v, _, _)| v.len() * std::mem::size_of::<[Vec3; 3]>())
                     .sum();
                 if cur > IOS_TRIS_CAP {
                     map.clear();

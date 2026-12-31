@@ -494,6 +494,78 @@ g.Size=g.Size*2 local cf=m:GetBoundingBox() print("scaled",r3(g.Position),r3(cf.
     }
 }
 
+/// A mesh file (version 1.01) of the box `lo`..`hi`, in its own coordinates.
+fn box_mesh_file(lo: glam::Vec3, hi: glam::Vec3) -> Vec<u8> {
+    let corner = |i: usize| glam::Vec3::from_array(std::array::from_fn(|a| if i >> a & 1 == 0 { lo[a] } else { hi[a] }));
+    let mut text = String::from("version 1.01\n12\n");
+    for q in [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]] {
+        for i in [q[0], q[1], q[2], q[0], q[2], q[3]] {
+            let p = corner(i);
+            text += &format!("[{},{},{}][0,1,0][0,0,0]", p.x, p.y, p.z);
+        }
+    }
+    text.into_bytes()
+}
+
+/// A MeshPart made from a mesh file that isn't centred collides where the
+/// file's own coordinates put it around the CFrame, at every fidelity, and
+/// stretches about the CFrame (as observed in Studio 0.751).
+#[test]
+fn off_centre_mesh_part_collides_in_the_meshs_own_place() {
+    let id = "rbxtemp://rustudio/test/off-centre-box";
+    rustudio_core::assets::register_generated(id, box_mesh_file(glam::Vec3::new(1.0, 0.0, -0.5), glam::Vec3::new(3.0, 1.0, 0.5)));
+    let out = run_with(&r#"
+local AS = game:GetService("AssetService")
+local function ray(p, x)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Include
+    params.FilterDescendantsInstances = {p}
+    local h = workspace:Raycast(Vector3.new(x, 50, 0), Vector3.new(0, -100, 0), params)
+    return h and string.format("%.2f", h.Position.Y) or "miss"
+end
+local function at(v) return string.format("%.2f,%.2f,%.2f", v.X, v.Y, v.Z) end
+for _, name in {"Box", "Hull", "Default", "PreciseConvexDecomposition"} do
+    local p = AS:CreateMeshPartAsync(Content.fromUri("ID"), {CollisionFidelity = Enum.CollisionFidelity[name]})
+    p.Anchored = true
+    p.CFrame = CFrame.new(0, 10, 0)
+    p.Parent = workspace
+    print(name, "x1", at(p.ExtentsCFrame.Position), ray(p, 0), ray(p, 2.5))
+    p.Size *= Vector3.new(2, 3, 1)
+    print(name, "stretched", at(p.ExtentsCFrame.Position), ray(p, 1.5), ray(p, 5.5))
+end
+"#.replace("ID", id), |_| {}, 30);
+    for name in ["Box", "Hull", "Default", "PreciseConvexDecomposition"] {
+        assert!(out.contains(&format!("{name} x1 2.00,10.50,0.00 miss 11.00")), "{out}");
+        assert!(out.contains(&format!("{name} stretched 4.00,11.50,0.00 miss 13.00")), "{out}");
+    }
+    rustudio_core::assets::unregister_generated(id);
+}
+
+/// The same part before its collision data is stored: its hulls sit where
+/// the mesh is, its box around the CFrame.
+#[test]
+fn off_centre_mesh_part_without_collision_data() {
+    use glam::Vec3;
+    use rbx_dom_weak::types::{ContentId, Enum, Variant, Vector3};
+    let id = "rbxtemp://rustudio/test/off-centre-box-no-data";
+    rustudio_core::assets::register_generated(id, box_mesh_file(Vec3::new(1.0, 0.0, -0.5), Vec3::new(3.0, 1.0, 0.5)));
+    assert!(rustudio_core::assets::mesh_triangles(id).is_some());
+    let mut doc = Document::new_place();
+    let ws = doc.workspace().unwrap();
+    let size = Vector3::new(4.0, 1.0, 1.0);
+    let part = doc.dom.insert(ws, InstanceBuilder::new("MeshPart")
+        .with_property("MeshId", ContentId::from(id))
+        .with_property("InitialSize", Vector3::new(2.0, 1.0, 1.0))
+        .with_property("Size", size));
+    for (fidelity, x) in [(1, 4.0), (0, 4.0), (2, 0.0)] {
+        doc.set_prop_live(part, rbx_dom_weak::ustr("CollisionFidelity"), Variant::Enum(Enum::from_u32(fidelity)));
+        let (center, extents) = crate::runtime::ext::part_extents_local(&doc, part, "MeshPart", Vec3::new(4.0, 1.0, 1.0));
+        assert!((center.x - x).abs() < 1e-4, "CollisionFidelity {fidelity}: {center}");
+        assert_eq!(extents, Vec3::new(4.0, 1.0, 1.0));
+    }
+    rustudio_core::assets::unregister_generated(id);
+}
+
 /// A GeometryService union (CFrame 0,10,0; geometry x -2..4, top 13 where
 /// x ≥ 0): drawn, ray-tested and collided where its geometry is, also after
 /// a save and reload; a centred union draws at its CFrame as before.

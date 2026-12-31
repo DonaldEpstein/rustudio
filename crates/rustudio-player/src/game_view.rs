@@ -2128,7 +2128,7 @@ impl Game {
             let mut recipe = SkinRecipe::default();
             // The drawn mesh has UVs of its own (MeshCache::authored_uvs).
             let mut mesh_uvs = true;
-            // EditableMesh draw-space offset (mesh bounds center × visual scale).
+            // A MeshPart's draw-space offset (mesh bounds center × visual scale).
             let mut skin_draw_offset = Vec3::ZERO;
             if let Some(asset) = &sp.mesh_asset {
                 waiting = true;
@@ -2171,22 +2171,21 @@ impl Game {
                     // Studio: source mesh units
                     // scale by current Size / stored InitialSize (MeshSize).
                     // The upload normalized by extent, so restore that factor.
-                    if asset.fit_to_part
-                        && self.doc.class_of(sp.r).is_some_and(|c| {
-                            c == "MeshPart" || rustudio_core::doc::is_a(c.as_str(), "PartOperation")
-                        })
-                    {
-                        if let Some(initial) = rustudio_render::skin::initial_size_of(&self.doc, sp.r) {
-                            let scale = sp.size / initial;
-                            d.size = sp.size * (m.extent / initial);
-                            if rustudio_core::editable_source::is_raw_local_mesh(mesh_id) {
-                                // EditableMesh vertices stay in raw local coordinates
-                                // around (0, 0, 0) rather than being centered at CFrame.
-                                let off = m.center * scale;
-                                d.xf.pos = sp.xf.pos + sp.xf.rot * off;
-                                skin_draw_offset = off;
-                                updated_draw_bounds.push((sp.r, off, d.size));
-                            }
+                    let class = self.doc.class_of(sp.r).filter(|_| asset.fit_to_part);
+                    let mesh_part = class.as_deref() == Some("MeshPart");
+                    if mesh_part || class.is_some_and(|c| rustudio_core::doc::is_a(c.as_str(), "PartOperation")) {
+                        let initial = rustudio_render::skin::initial_size_of(&self.doc, sp.r);
+                        let scale = sp.size / initial.unwrap_or(m.extent);
+                        if initial.is_some() {
+                            d.size = m.extent * scale;
+                        }
+                        // A mesh stays where its own coordinates put it around the
+                        // part's CFrame, centred or not (Studio 0.751).
+                        let off = m.center * scale;
+                        if mesh_part && (off != Vec3::ZERO || sp.draw_offset != Vec3::ZERO) {
+                            d.xf.pos = sp.xf.pos + sp.xf.rot * off;
+                            skin_draw_offset = off;
+                            updated_draw_bounds.push((sp.r, off, d.size));
                         }
                     }
                     if !asset.fit_to_part {
@@ -6732,7 +6731,7 @@ struct SkinRecipe {
     /// The part's skinned mesh base: its pose skins every job but the garments.
     base: Option<std::sync::Arc<rustudio_render::skin::Base>>,
     /// Draw-space offset applied to the part's draw transform (non-zero for
-    /// off-center EditableMesh MeshParts).
+    /// a mesh that isn't centred on its own origin).
     draw_offset: Vec3,
     jobs: Vec<SkinJob>,
 }
@@ -9208,6 +9207,87 @@ mod sky_turn_tests {
             "terrain water must survive a full scene rebuild on the same document"
         );
         assert_water_height(&game);
+    }
+
+    /// A MeshPart whose mesh file isn't centred is drawn where the file's own
+    /// coordinates put it around the CFrame, stretched about the CFrame by
+    /// Size over InitialSize, and is picked there (as observed in Studio 0.751).
+    #[test]
+    fn an_off_centre_mesh_part_is_drawn_in_the_meshs_own_place() {
+        use rbx_dom_weak::types::{ContentId, Vector3};
+        let instance = egui_wgpu::wgpu::Instance::default();
+        let Some(adapter) = rustudio_render::gpu_caps::block_on(
+            instance.request_adapter(&egui_wgpu::wgpu::RequestAdapterOptions::default()),
+        )
+        .ok() else {
+            return;
+        };
+        let limits = rustudio_render::gpu_caps::required_limits(&adapter.limits());
+        let desc = egui_wgpu::wgpu::DeviceDescriptor {
+            required_limits: limits,
+            required_features: adapter.features()
+                & egui_wgpu::wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+            ..Default::default()
+        };
+        let (device, queue) =
+            rustudio_render::gpu_caps::block_on(adapter.request_device(&desc)).expect("gpu device");
+        let caps = rustudio_render::gpu_caps::GpuCaps::of_adapter(&adapter, &device);
+        let renderer = rustudio_render::render::Renderer::with_caps(&device, &queue, &caps);
+        let rs = egui_wgpu::RenderState {
+            adapter,
+            available_adapters: Vec::new(),
+            instance,
+            device: device.clone(),
+            queue,
+            target_format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            renderer: std::sync::Arc::new(egui::mutex::RwLock::new(egui_wgpu::Renderer::new(
+                &device,
+                egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+                Default::default(),
+            ))),
+            surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
+        };
+        let id = "rbxtemp://rustudio/test/off-centre-drawn";
+        rustudio_core::assets::register_generated(id,
+            b"version 1.01\n1\n[1,0,0][0,0,1][0,0,0][3,0,0][0,0,1][1,0,0][1,1,1][0,0,1][0,1,0]".to_vec());
+        let turned = Xform { pos: glam::Vec3::new(0.0, 5.0, 0.0), rot: glam::Mat3::from_rotation_y(std::f32::consts::FRAC_PI_2) };
+        let mut game = Game::new(Some(rs));
+        game.renderer = Some(Box::new(renderer));
+        let ws = game.doc.workspace().expect("Workspace");
+        let part = game.doc.insert(ws, rbx_dom_weak::InstanceBuilder::new("MeshPart")
+            .with_property("MeshId", ContentId::from(id))
+            .with_property("InitialSize", Vector3::new(2.0, 1.0, 1.0))
+            .with_property("Size", Vector3::new(4.0, 3.0, 1.0))
+            .with_property("CFrame", Variant::CFrame(turned.to_cframe())));
+        let ctx = egui::Context::default();
+        let drawn = |game: &mut Game| {
+            for _ in 0..500 {
+                game.asset_gen += u64::from(game.meshes.poll());
+                game.scene.sync(&mut game.doc);
+                game.sync_view_draws(&ctx);
+                let draw = game.renderer.as_ref().unwrap().item_draws(part).and_then(|d| d.first()).copied();
+                if let Some(d) = draw.filter(|d| d.custom_mesh.is_some()) {
+                    return d;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("the mesh is drawn at last");
+        };
+        // The mesh's centre (2, 0.5, 0.5), stretched.
+        let offset = glam::Vec3::new(4.0, 1.5, 0.5);
+        let d = drawn(&mut game);
+        assert!(d.xf.pos.abs_diff_eq(turned.apply(offset), 1e-4), "drawn at {}", d.xf.pos);
+        assert!(d.size.abs_diff_eq(glam::Vec3::new(4.0, 3.0, 1.0), 1e-4));
+        // (what picking, culling and the selection outline go by)
+        assert!(game.scene.get(part).unwrap().draw_offset.abs_diff_eq(offset, 1e-4));
+
+        // It stays there as another property changes, and follows Size.
+        game.doc.set_prop_live(part, rbx_dom_weak::ustr("Transparency"), Variant::Float32(0.5));
+        assert!(drawn(&mut game).xf.pos.abs_diff_eq(turned.apply(offset), 1e-4));
+        game.doc.set_prop_live(part, rbx_dom_weak::ustr("Size"), Variant::Vector3(Vector3::new(2.0, 1.0, 1.0)));
+        let d = drawn(&mut game);
+        assert!(d.xf.pos.abs_diff_eq(turned.apply(glam::Vec3::new(2.0, 0.5, 0.5)), 1e-4), "drawn at {}", d.xf.pos);
+        rustudio_core::assets::unregister_generated(id);
     }
 
     /// A part whose redraw the frame's draw budget put off

@@ -135,9 +135,8 @@ fn shape_of_str(doc: &Document, r: Ref) -> Result<Shape, String> {
         // An empty MeshPart is its box.
         return Ok(Shape::Block);
     };
-    let off = rustudio_core::mesh_bvh::union_offset(&id);
     match rustudio_core::assets::mesh_triangles(&id) {
-        Some(t) => Ok(Shape::Mesh(t, off)),
+        Some(t) => Ok(Shape::Mesh(t, rustudio_core::mesh_bvh::union_offset(&id))),
         None => Err("CSG: Improperly formed or stored Union. Missing child data. (error -6)".into()),
     }
 }
