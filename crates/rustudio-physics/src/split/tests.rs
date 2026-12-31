@@ -140,10 +140,14 @@ fn volumes(pieces: &[Piece]) -> Vec<f32> {
     all
 }
 
-/// The mesh stretched so that its longest side is `longest`. (From corners
-/// rounded as in the recorded ones: symmetric meshes hang on it.)
+/// With corners rounded as in the recorded ones: symmetric meshes hang on it.
+fn rounded(mesh: &[Vec3]) -> impl Iterator<Item = Vec3> + Clone + '_ {
+    mesh.iter().map(|p| ((p.as_dvec3() * 1e5).round() / 1e5).as_vec3())
+}
+
+/// The mesh stretched so that its longest side is `longest`.
 fn sized(mesh: &[Vec3], longest: f32) -> Triangles {
-    let mesh = mesh.iter().map(|p| ((p.as_dvec3() * 1e5).round() / 1e5).as_vec3());
+    let mesh = rounded(mesh);
     let (lo, hi) = mesh.clone().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), p| (lo.min(p), hi.max(p)));
     let scale = longest / (hi - lo).max_element();
     mesh.map(|p| p * scale).collect()
@@ -230,7 +234,8 @@ fn any_number_of_threads_gives_the_same_pieces() {
                 let split = split(&mesh);
                 [1.0, 0.7, 0.3].map(|p| split.pieces(p).into_iter().map(|p| (p.points, p.triangles)).collect::<Vec<_>>())
             });
-            (halved, split)
+            let cut = [comb(), torus(), sheet()].map(|mesh| cut(&mesh).into_iter().map(|p| (p.points, p.triangles)).collect::<Vec<_>>());
+            (halved, cut, split)
         })
     };
     let one = all(1);
@@ -269,6 +274,80 @@ fn unions_are_halved_into_studios_pieces() {
     assert_eq!(pieces.len(), 46);
     let volumes = volumes(&pieces);
     assert!((volumes.iter().sum::<f32>() - 629.5).abs() < 1e-2, "{volumes:?}");
+}
+
+fn cut(points: &[Vec3]) -> Vec<Piece> {
+    shells::split(points, &Work::new(u64::MAX, &|| false)).expect("it has a surface")
+}
+
+/// MeshParts at Default.
+#[test]
+fn meshes_are_cut_into_studios_pieces() {
+    let recorded = [
+        ("cube", cuboid([-1.0, -2.0, -3.0], [1.0, 2.0, 3.0], &[]), 1, 0, 48.0),
+        ("open box", cuboid([-2.0; 3], [2.0; 3], &[3]), 1, 0, 64.0),
+        ("l", l_shape(), 8, 0, 15.25),
+        ("plate", plate(), 23, 0, 8.5119),
+        ("star", star(), 15, 0, 47.2189),
+        ("comb", comb(), 55, 0, 197.493),
+        ("table", table(), 20, 0, 28.7195),
+        ("torus", torus(), 20, 0, 111.3207),
+        ("sheet", sheet(), 11, 0, 0.6003),
+        ("fin", fin(), 5, 2, 16.9998),
+    ];
+    for (name, mesh, solid, flat, volume) in recorded {
+        let pieces = cut(&rounded(&mesh).collect::<Vec<_>>());
+        let volumes = volumes(&pieces);
+        let thin = volumes.iter().filter(|v| **v == 0.0).count();
+        assert_eq!((volumes.len() - thin, thin), (solid, flat), "{name}: {volumes:?}");
+        let sum = volumes.iter().sum::<f32>();
+        assert!((sum - volume).abs() < 1e-4 * volume, "{name}: {sum}");
+    }
+
+    // Where the grid of a piece's hull has no step at a height of 1, the corner
+    // is a step lower.
+    let mut corners: Vec<[f32; 3]> = cut(&l_shape())[4].points.iter().map(|p| p.to_array()).collect();
+    corners.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let low = 0.999_902_13;
+    #[rustfmt::skip]
+    let recorded = [
+        [1.0, 0.625, 2.0], [1.0, low, 1.0], [1.0, 1.25, 1.0], [1.0, 1.25, 2.0],
+        [2.0, 0.625, 2.0], [2.0, low, 1.0], [2.0, low, 2.0],
+    ];
+    assert_eq!(corners, recorded);
+}
+
+/// The hull of points on a grid: closed, and around all of them but for a step.
+#[test]
+fn hulls_on_the_grid_are_closed_and_hold_their_points() {
+    let mut seed = 1u32;
+    let mut random = move |most: u32| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((seed >> 8) % most) as f32
+    };
+    // From many points in few places, in line and in one plane, to few in many.
+    for places in [3, 4, 6, 50, 1000] {
+        for count in [8, 30, 200] {
+            let points: Vec<Vec3> = (0..count).map(|_| Vec3::new(random(places), random(places), random(places))).collect();
+            let hull = whole::hull(&points).unwrap();
+            let mut edges: Vec<[u32; 2]> = hull.triangles.iter().flat_map(|&[a, b, c]| [[a, b], [b, c], [c, a]]).collect();
+            edges.sort_unstable();
+            assert!(edges.windows(2).all(|w| w[0] != w[1]) && edges.iter().all(|&[a, b]| edges.binary_search(&[b, a]).is_ok()));
+            let step = 2e-4 * places as f32;
+            for t in &hull.triangles {
+                let [a, b, c] = t.map(|i| hull.points[i as usize]);
+                let normal = (b - a).cross(c - a);
+                // (A narrow one can lean by more than its corners moved.)
+                if normal.length() > 0.1 * (b - a).length().max((c - a).length()) {
+                    let above = points.iter().map(|p| (*p - a).dot(normal.normalize())).fold(f32::MIN, f32::max);
+                    assert!(above < 20.0 * step, "{above} at {places}, {count}");
+                }
+            }
+        }
+    }
+    let square = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::X + Vec3::Y];
+    assert_eq!(whole::hull(&square).unwrap().triangles.len(), 4);
+    assert!(whole::hull(&[Vec3::ZERO, Vec3::X, Vec3::X * 2.0]).is_none());
 }
 
 /// What the hulls of a union fill in stays within its bounds.
@@ -312,12 +391,15 @@ fn broken_meshes_end_without_a_panic() {
         if let Ok(pieces) = halves::split(mesh, &Work::new(1_000_000_000, &|| false)) {
             assert!(pieces.len() <= 256 && pieces.iter().flat_map(|p| &p.points).all(|p| p.is_finite()));
         }
+        let pieces = cut(mesh);
+        assert!(pieces.len() <= 64 && pieces.iter().flat_map(|p| &p.points).all(|p| p.is_finite()));
     }
     let twice = [&cube[..], &cube[..]].concat();
     let inside_out: Triangles = cube.as_chunks::<3>().0.iter().flat_map(|&[a, b, c]| [a, c, b]).collect();
-    for mesh in [twice, inside_out, sized(&cube, 1e-6), sized(&cube, 1e18)] {
+    for (mesh, most) in [(twice, 1), (inside_out, 64), (sized(&cube, 1e-6), 1), (sized(&cube, 1e18), 64)] {
         let _ = split_within(&mesh, 1_000_000_000);
         let _ = halves::split(&mesh, &Work::new(1_000_000_000, &|| false));
+        assert!(cut(&mesh).len() <= most);
     }
     let no_surface: [Triangles; 8] = [
         vec![],
@@ -332,6 +414,7 @@ fn broken_meshes_end_without_a_panic() {
     for (i, mesh) in no_surface.iter().enumerate() {
         assert!(split_within(mesh, u64::MAX).map_or(true, |s| s.pieces(1.0).is_empty()), "{i}");
         let _ = halves::split(mesh, &Work::new(u64::MAX, &|| false));
+        let _ = shells::split(mesh, &Work::new(u64::MAX, &|| false));
     }
 }
 
@@ -352,4 +435,11 @@ fn work_has_a_bound_and_can_be_stopped() {
     let slab = toothed_slab();
     assert_eq!(halves::split(&slab, &Work::new(100_000, &|| false)).err(), Some(Unsplit::TooMuchWork));
     assert_eq!(halves::split(&slab, &Work::new(u64::MAX, &|| true)).err(), Some(Unsplit::Stopped));
+
+    let most = Work::new(u64::MAX, &|| false);
+    assert!(shells::split(&mesh, &most).is_ok());
+    let used = u64::MAX - most.left();
+    assert!(shells::split(&mesh, &Work::new(used, &|| false)).is_ok());
+    assert_eq!(shells::split(&mesh, &Work::new(used - 1, &|| false)).err(), Some(Unsplit::TooMuchWork));
+    assert_eq!(shells::split(&mesh, &Work::new(u64::MAX, &|| true)).err(), Some(Unsplit::Stopped));
 }

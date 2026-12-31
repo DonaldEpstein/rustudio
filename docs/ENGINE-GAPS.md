@@ -623,9 +623,9 @@ again, which is all that files, Team Create and the game have of them. FluidFide
 UsePreciseGeometry is stored together with its AeroMeshData. What still differs from
 the data Studio 0.751 makes:
 
-- **The pieces of a MeshPart's Default and of PreciseConvexDecomposition.** Studio
-  splits these in its own way, so they have other pieces than here, though close to
-  the same shape. On phones and tablets they are coarser still, to save memory.
+- **The pieces of PreciseConvexDecomposition.** Studio splits these in its own way,
+  so they have other pieces than here, though close to the same shape. On phones and
+  tablets they are coarser still, to save memory.
 - **A few pieces of a union's Default.** There are as many as in Studio for every
   union recorded, and most are the same. Where several parts of a symmetric union are
   equally bad, another one of them may be split.
@@ -636,10 +636,11 @@ the data Studio 0.751 makes:
   have their corners stored in another order.
 - **Very complex meshes** at Tunable. Past a fixed amount of work (about 100,000
   triangles of a dense mesh, or a few thousand triangles that all cross each other)
-  the mesh collides as one convex hull with precision 0, and Output says so. (A union's
-  Default has the same bound, but hardly reaches it.) In the
-  browser, where the work is done within a frame, that is so from about a tenth of a
-  second of work: shapes with round holes or many bends already reach it.
+  the mesh collides as one convex hull with precision 0, and Output says so. (Default
+  has the same bound, but hardly reaches it.) In the browser, where the work is done
+  within a frame, that is so from about a tenth of a second of work: at Tunable shapes
+  with round holes or many bends already reach it, at Default a MeshPart's mesh of
+  about 10,000 triangles.
 - **Faces inside a mesh** stay in AeroMeshData. Studio leaves out those that no air
   reaches, so such a mesh can get another air force.
 - **UsePreciseGeometry without its mesh.** When the mesh can't be loaded, the value

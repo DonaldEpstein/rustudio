@@ -1,5 +1,6 @@
 //! Splits a mesh into the convex pieces it collides with: tunable.rs for
-//! Tunable, halves.rs for a union's Default. The other files are their steps.
+//! Tunable, halves.rs for a union's Default, shells.rs for a MeshPart's. The
+//! other files are their steps.
 
 mod cells;
 mod edges;
@@ -9,10 +10,12 @@ mod heap;
 mod hull;
 mod merge;
 mod select;
+pub mod shells;
 mod solids;
 #[cfg(test)]
 mod tests;
 pub mod tunable;
+mod whole;
 mod winding;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,14 +44,13 @@ impl<'a> Work<'a> {
         Work { left: AtomicU64::new(most), stop }
     }
 
-    /// Call before the steps are taken, and from one thread.
+    /// Call before the steps are taken.
     fn spend(&self, steps: usize) -> Result<(), Unsplit> {
         if (self.stop)() {
             return Err(Unsplit::Stopped);
         }
-        let left = self.left.load(Ordering::Relaxed).checked_sub(steps as u64).ok_or(Unsplit::TooMuchWork)?;
-        self.left.store(left, Ordering::Relaxed);
-        Ok(())
+        let took = self.left.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(steps as u64));
+        took.map(|_| ()).map_err(|_| Unsplit::TooMuchWork)
     }
 
     /// The steps not taken.
@@ -58,6 +60,7 @@ impl<'a> Work<'a> {
     }
 }
 
+#[derive(Default)]
 struct Mesh {
     points: Vec<Vec3>,
     triangles: Vec<[u32; 3]>,

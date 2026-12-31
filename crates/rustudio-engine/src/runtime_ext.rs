@@ -13594,12 +13594,15 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                     Some(m) => rustudio_physics::physics_mesh::stored_config(m, size, coll_fid, Default::default()),
                     None => rustudio_physics::physics_mesh::build_box_physical_config(size),
                 })
-            } else if coll_fid == rustudio_physics::physics_mesh::FIDELITY_TUNABLE {
+            } else if matches!(
+                coll_fid,
+                rustudio_physics::physics_mesh::FIDELITY_DEFAULT | rustudio_physics::physics_mesh::FIDELITY_TUNABLE
+            ) {
                 // (Split by now on a worker, which the script waited for.)
                 parsed_mesh.as_ref().map(|m| rustudio_physics::physics_mesh::stored_config(m, size, coll_fid, Default::default()))
             } else {
                 // On single-threaded wasm32, bake fast single-hull PhysicalConfigData
-                // inline, but skip slow V-HACD for Default/Precise so anchored parts
+                // inline, but skip slow V-HACD for Precise so anchored parts
                 // use instant, triangle-exact `col::trimesh` in physics.rs.
                 #[cfg(target_arch = "wasm32")]
                 let compute_cfg = coll_fid == rustudio_physics::physics_mesh::FIDELITY_HULL;

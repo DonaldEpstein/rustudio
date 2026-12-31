@@ -96,6 +96,16 @@ no code of rbx_mesh is copied or built in.
 contributors, Apache-2.0 with LLVM Exceptions (https://llvm.org/LICENSE.txt),
 rewritten in Rust.
 
+## Bullet and ConvexDecomposition
+
+Both rewritten in Rust from [Bullet](https://github.com/bulletphysics/bullet3)
+2.82, with a notice at the top of each derived file:
+
+| rustudio file | Derived from | Licence |
+|---|---|---|
+| `crates/rustudio-physics/src/split/shells.rs` | ConvexDecomposition by John W. Ratcliff ([`Extras/ConvexDecomposition`](https://github.com/bulletphysics/bullet3/tree/2.82/Extras/ConvexDecomposition)), © 2004 Open Dynamics Framework Group | BSD-3-Clause (`crates/rustudio-physics/LICENSE-CONVEXDECOMPOSITION`) |
+| `crates/rustudio-physics/src/split/whole.rs` | [`btConvexHullComputer.cpp`](https://github.com/bulletphysics/bullet3/blob/2.82/src/LinearMath/btConvexHullComputer.cpp), © 2011 Ole Kniemeyer, MAXON | zlib (`crates/rustudio-physics/LICENSE-BULLET`) |
+
 ## ReShade FX language
 
 `crates/rustudio-reshade-fx` compiles ReShade FX effects (`.fx`) to WGSL. Its

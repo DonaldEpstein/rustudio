@@ -1212,7 +1212,7 @@ struct CanonicalHull {
 
 impl CanonicalHull {
     /// A piece of a mesh that is `stretch` times as big as the stored one.
-    fn of(piece: Piece, stretch: Vec3) -> CanonicalHull {
+    fn of(piece: &Piece, stretch: Vec3) -> CanonicalHull {
         CanonicalHull {
             verts: piece.points.iter().map(|p| *p / stretch).collect(),
             // (With each triangle started here, the corners are stored in the same
@@ -1283,8 +1283,10 @@ fn canonicalize_hull(points: &[Vec3]) -> Option<CanonicalHull> {
 }
 
 /// Rossignac Edgebreaker CLERS encoder for a closed genus-0 triangulated hull.
-/// Returns `(ordered_vertices, clers_bits)` where `ordered_vertices.len() == hull.verts.len()`.
-fn edgebreaker_encode(hull: &CanonicalHull) -> (Vec<Vec3>, Vec<u8>) {
+/// Returns `(ordered_vertices, clers_bits)` where `ordered_vertices.len() == hull.verts.len()`,
+/// or None when more than two triangles share an edge: a flat hull's two sides
+/// divided alike.
+fn edgebreaker_encode(hull: &CanonicalHull) -> Option<(Vec<Vec3>, Vec<u8>)> {
     let n_tri = hull.faces.len();
     let n_vert = hull.verts.len();
     let n_corners = n_tri * 3;
@@ -1297,21 +1299,19 @@ fn edgebreaker_encode(hull: &CanonicalHull) -> (Vec<Vec3>, Vec<u8>) {
             cv[c] = f[k];
             let edge = (f[(k + 1) % 3], f[(k + 2) % 3]);
             if half_edges.insert(edge, c).is_some() {
-                manifold = false;
+                return None;
             }
         }
     }
     let mut opp = vec![usize::MAX; n_corners];
-    if manifold {
-        for (ti, f) in hull.faces.iter().enumerate() {
-            for k in 0..3 {
-                let c = ti * 3 + k;
-                let twin = (f[(k + 2) % 3], f[(k + 1) % 3]);
-                if let Some(&oc) = half_edges.get(&twin) {
-                    opp[c] = oc;
-                } else {
-                    manifold = false;
-                }
+    for (ti, f) in hull.faces.iter().enumerate() {
+        for k in 0..3 {
+            let c = ti * 3 + k;
+            let twin = (f[(k + 2) % 3], f[(k + 1) % 3]);
+            if let Some(&oc) = half_edges.get(&twin) {
+                opp[c] = oc;
+            } else {
+                manifold = false;
             }
         }
     }
@@ -1320,7 +1320,7 @@ fn edgebreaker_encode(hull: &CanonicalHull) -> (Vec<Vec3>, Vec<u8>) {
     let next = |c: usize| (c / 3) * 3 + (c + 1) % 3;
     let prev = |c: usize| (c / 3) * 3 + (c + 2) % 3;
 
-    if manifold && n_corners >= 12 {
+    if manifold && n_tri > 0 {
         let mut tri_vis = vec![false; n_tri];
         let mut vert_vis = vec![false; n_vert];
         let mut ordered = Vec::with_capacity(n_vert);
@@ -1381,7 +1381,7 @@ fn edgebreaker_encode(hull: &CanonicalHull) -> (Vec<Vec3>, Vec<u8>) {
             }
         }
         if ordered.len() == n_vert && tri_vis.iter().all(|&x| x) {
-            return (ordered, bits);
+            return Some((ordered, bits));
         }
     }
 
@@ -1389,7 +1389,7 @@ fn edgebreaker_encode(hull: &CanonicalHull) -> (Vec<Vec3>, Vec<u8>) {
     // (`n_vert - 3` C symbols followed by closing E).
     let mut bits = vec![0u8; n_vert.saturating_sub(3)];
     bits.extend_from_slice(&[1, 1, 1]);
-    (hull.verts.clone(), bits)
+    Some((hull.verts.clone(), bits))
 }
 
 fn pack_clers_words(bits: &[u8]) -> Vec<u8> {
@@ -1430,12 +1430,35 @@ pub fn encode_hulls(fidelity: u32, hulls: &[Vec<Vec3>]) -> Result<Vec<u8>, Strin
     encode_canonical(geometry_type(fidelity), 1.0, &canonical)
 }
 
+/// The block for the hulls Edgebreaker can't take (csgphs.rs): their triangles
+/// and corners as they are.
+fn encode_extra(hulls: &[&CanonicalHull]) -> Vec<u8> {
+    if hulls.is_empty() {
+        return Vec::new();
+    }
+    // (`CanonicalHull::of` turned the triangles.)
+    let indices = hulls.iter().map(|h| h.faces.iter().flat_map(|&[c, a, b]| [a, b, c].map(|i| i as u32)).collect::<Vec<u32>>());
+    let corners = hulls.iter().map(|h| h.verts.iter().flat_map(|p| p.to_array().map(f32::to_bits)).collect::<Vec<u32>>());
+    let mut block = Vec::new();
+    for lists in [indices.collect::<Vec<_>>(), corners.collect()] {
+        let mut ends = vec![0];
+        ends.extend(lists.iter().scan(0, |end, list| {
+            *end += list.len() as u32;
+            Some(*end)
+        }));
+        let words = std::iter::once(ends.len() as u32).chain(ends).chain(lists.into_iter().flatten());
+        block.extend(words.flat_map(u32::to_le_bytes));
+    }
+    block
+}
+
 /// `precision`: CollisionPrecision, which only Tunable has.
 fn encode_canonical(geometry_type: u8, precision: f32, canonical: &[CanonicalHull]) -> Result<Vec<u8>, String> {
     if canonical.is_empty() {
         return Err("no valid convex hulls to encode".into());
     }
-    let nhull = canonical.len() as u32;
+    let mut nhull = 0u32;
+    let mut extra: Vec<&CanonicalHull> = Vec::new();
     let mut all_verts: Vec<Vec3> = Vec::new();
     let mut all_bits: Vec<u8> = Vec::new();
     let mut ntri = 0u32;
@@ -1443,16 +1466,20 @@ fn encode_canonical(geometry_type: u8, precision: f32, canonical: &[CanonicalHul
     let mut max_tris = 0u32;
     let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
     for h in canonical {
-        let (ordered, bits) = edgebreaker_encode(h);
+        for &p in &h.verts {
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        let Some((ordered, bits)) = edgebreaker_encode(h) else {
+            extra.push(h);
+            continue;
+        };
+        nhull += 1;
         let nv = ordered.len() as u32;
         let nt = h.faces.len() as u32;
         max_verts = max_verts.max(nv);
         max_tris = max_tris.max(nt);
         ntri += nt;
-        for &p in &ordered {
-            lo = lo.min(p);
-            hi = hi.max(p);
-        }
         all_verts.extend(ordered);
         all_bits.extend(bits);
     }
@@ -1461,14 +1488,16 @@ fn encode_canonical(geometry_type: u8, precision: f32, canonical: &[CanonicalHul
     let clers_words = pack_clers_words(&all_bits);
     let clers_bytes = clers_words.len() as u32;
     let vert_bytes = nvert * 12;
+    let extra = encode_extra(&extra);
 
-    let mut raw = Vec::with_capacity(36 + 24 + clers_words.len() + vert_bytes as usize);
-    for v in [nhull, nvert, ntri, max_verts, max_tris, 0u32, nbits, clers_bytes, vert_bytes] {
+    let mut raw = Vec::with_capacity(36 + 24 + extra.len() + clers_words.len() + vert_bytes as usize);
+    for v in [nhull, nvert, ntri, max_verts, max_tris, extra.len() as u32, nbits, clers_bytes, vert_bytes] {
         raw.extend_from_slice(&v.to_le_bytes());
     }
     for v in [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z] {
         raw.extend_from_slice(&v.to_bits().to_le_bytes());
     }
+    raw.extend_from_slice(&extra);
     raw.extend_from_slice(&clers_words);
     for p in &all_verts {
         raw.extend_from_slice(&p.x.to_bits().to_le_bytes());
@@ -1790,7 +1819,7 @@ pub fn build_physical_config(positions: &[Vec3], initial_size: Vec3, fidelity: u
             }
         }
     }
-    if fidelity == FIDELITY_TUNABLE {
+    if matches!(fidelity, FIDELITY_DEFAULT | FIDELITY_TUNABLE) {
         let finite = || positions.iter().filter(|p| p.is_finite());
         let (lo, hi) = finite().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
         let (centre, extent) = ((lo + hi) * 0.5, (hi - lo).max(Vec3::splat(1e-5)));
@@ -2022,13 +2051,12 @@ fn config_in_part_space(
         &flat_owned
     };
 
-    let halved = tuning.union && fidelity == FIDELITY_DEFAULT;
-    let kind = if halved { HALVED_TYPE } else { geometry_type(fidelity) };
-    let (canonical, precision) = if halved {
-        let Some(pieces) = crate::collision::union_pieces(tri_pos, tuning.stop) else {
+    let kind = if tuning.union && fidelity == FIDELITY_DEFAULT { HALVED_TYPE } else { geometry_type(fidelity) };
+    let (canonical, precision) = if fidelity == FIDELITY_DEFAULT {
+        let Some(pieces) = crate::collision::default_pieces(tri_pos, tuning.union, tuning.stop) else {
             return box_cfg(centre);
         };
-        (pieces.into_iter().map(|p| CanonicalHull::of(p, Vec3::ONE)).collect(), 0.0)
+        (pieces.iter().map(|p| CanonicalHull::of(p, Vec3::ONE)).collect(), 0.0)
     } else if fidelity == FIDELITY_TUNABLE {
         let part = tuning.size.unwrap_or(initial_size);
         let stretch = part / initial_size;
@@ -2037,7 +2065,7 @@ fn config_in_part_space(
         let Some((pieces, precision)) = crate::collision::tunable_pieces(sized, part.max_element(), tuning) else {
             return box_cfg(centre);
         };
-        (pieces.into_iter().map(|p| CanonicalHull::of(p, stretch)).collect(), precision)
+        (pieces.iter().map(|p| CanonicalHull::of(p, stretch)).collect(), precision)
     } else {
         let Some(unit_hulls) = crate::collision::compute_from_positions(tri_pos, fidelity) else {
             return box_cfg(centre);
@@ -2441,7 +2469,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The limit up to which Studio 0.751 takes a mesh for centred.
     /// Default of a union has data of its own kind, which reads as Default too.
     #[test]
     fn a_unions_default_is_stored_as_studio_does() {
@@ -2450,6 +2477,32 @@ pub(crate) mod tests {
             let config = stored_config(&mesh, mesh.max - mesh.min, FIDELITY_DEFAULT, Tuning { union, ..Default::default() });
             assert_eq!((config.data[10], rustudio_core::collision_data::read(&config.data)), (kind, Some((FIDELITY_DEFAULT, 0.0))));
         }
+    }
+
+    /// A piece without thickness is stored with its triangles, as in Studio 0.751.
+    #[test]
+    fn flat_pieces_are_stored_with_both_sides() {
+        // A box with a fin of one sheet on it.
+        let slab = cube_positions(Vec3::new(4.0, 1.0, 4.0)).into_iter().map(|p| p + Vec3::Y * 0.5);
+        let [a, b, c, d] = [(1.0, -2.0), (1.0, 2.0), (3.0, 2.0), (3.0, -2.0)].map(|(y, z)| Vec3::new(0.0, y, z));
+        let positions: Vec<Vec3> = slab.chain([a, b, c, a, c, d]).collect();
+        let config = build_physical_config_in_part_space(&positions, &[], Vec3::new(4.0, 3.0, 4.0), FIDELITY_DEFAULT);
+        let data = crate::csgphs::read(&config.data).unwrap().unwrap();
+        let (flat, solid): (Vec<_>, Vec<_>) = data.hulls.iter().partition(|h| !h.faces.is_empty());
+        assert_eq!(solid.len(), 5);
+        for (piece, z) in flat.iter().zip([0.0, -2.0]) {
+            assert_eq!(piece.points, [(1.5, z), (3.0, z), (1.5, z + 2.0), (3.0, z + 2.0)].map(|(y, z)| Vec3::new(0.0, y, z)));
+            assert_eq!(piece.faces, [[0, 1, 3], [0, 3, 2], [0, 2, 3], [0, 3, 1]]);
+        }
+        assert_eq!(flat.len(), 2);
+        let Ok(Geometry::Pieces(pieces)) = decode(&config.data) else { panic!("no pieces") };
+        assert_eq!((pieces.hulls.len(), pieces.tris.len()), (5, 8));
+        assert!(pieces.bounds().unwrap().1.abs_diff_eq(Vec3::new(2.0, 3.0, 2.0), 1e-4));
+
+        // Nothing but a sheet.
+        let sheet = build_physical_config_in_part_space(&[a, b, c, a, c, d], &[], Vec3::new(0.05, 2.0, 4.0), FIDELITY_DEFAULT);
+        let Ok(Geometry::Pieces(pieces)) = decode(&sheet.data) else { panic!("no pieces") };
+        assert_eq!((pieces.hulls.len(), pieces.tris.len()), (0, 4));
     }
 
     /// Tunable goes by the part's Size, and its data stays at InitialSize.
@@ -2471,6 +2524,7 @@ pub(crate) mod tests {
         assert_eq!(read(size * 100.0, Some(0.0)), (1, (FIDELITY_TUNABLE, 0.0)));
     }
 
+    /// The limit up to which Studio 0.751 takes a mesh for centred.
     #[test]
     fn a_box_is_the_parts_own_up_to_a_small_offset() {
         let half = Vec3::new(1.0, 2.0, 3.0);

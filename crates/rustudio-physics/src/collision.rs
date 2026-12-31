@@ -2,14 +2,12 @@
 //!
 //! - Box (2): the part's box (physics.rs builds it, no mesh needed).
 //! - Hull (1): one convex hull of the mesh's vertices.
+//! - Default (0): cut in half until the hulls fit, meshes and unions each in
+//!   their own way (split/).
 //! - Tunable (4): split along its concave edges (split/), at the part's Size.
-//! - Default (0) of a union: cut in half until the hulls fit (split/).
-//! - Default of a mesh and PreciseConvexDecomposition (3): an approximate convex
-//!   decomposition of the mesh (parry's V-HACD). Studio decomposes with its
-//!   own HACD, tuned by fast-ints read from Studio:
-//!   HACDConcavityMillionth 10 000 000 against HACDNormalizationDistanceMillionth
-//!   1 000 000 000, i.e. pieces may be at most 1% of the mesh's size concave;
-//!  rustudio decomposes at that concavity .
+//! - PreciseConvexDecomposition (3): an approximate convex decomposition of the
+//!   mesh (parry's V-HACD) into pieces that are at most 1% of the mesh's size
+//!   concave, the same limit as Studio's.
 //!
 //! Hulls are kept in the mesh's unit box (−0.5..0.5, the same space as
 //! assets::mesh_triangles), so one decomposition serves every part using the
@@ -28,7 +26,7 @@ use rapier3d::parry::transformation::vhacd::{VHACDParameters, VHACD};
 use rapier3d::prelude as rp;
 
 use crate::split::tunable::{Piece, Split};
-use crate::split::{halves, Unsplit, Work};
+use crate::split::{halves, shells, Unsplit, Work};
 
 /// Enum.CollisionFidelity values (Roblox docs).
 pub const FIDELITY_DEFAULT: u32 = 0;
@@ -58,7 +56,7 @@ struct Store {
 }
 
 /// Bump when the decomposition settings change (old cache files are ignored).
-const CACHE_VERSION: &str = "hacd-c0.01-v2";
+const CACHE_VERSION: &str = "hacd-c0.01-v3";
 
 fn store() -> &'static Store {
     static S: OnceLock<Store> = OnceLock::new();
@@ -176,18 +174,39 @@ fn finite(points: Vec<Vec3>) -> Vec<Vec3> {
     points.as_chunks::<3>().0.iter().filter(|t| t.iter().all(|p| p.is_finite())).flatten().copied().collect()
 }
 
-/// The pieces of a union at Default. `points`: its triangles, three each.
-pub(crate) fn union_pieces(points: &[Vec3], stop: &(dyn Fn() -> bool + Sync)) -> Option<Vec<Piece>> {
-    let points = finite(points.to_vec());
-    match bounded("Default", points.len() / 3, stop, |work| halves::split(&points, work)) {
-        Ok(pieces) if !pieces.is_empty() => Some(pieces),
-        Err(Unsplit::Stopped) => None,
-        _ => Piece::around(&points).map(|whole| vec![whole]),
+/// The MeshParts' meshes split at Default last: a script that makes a part has
+/// waited for a worker to split its mesh, and may make more parts of it.
+type Pieces = Arc<Vec<Piece>>;
+static DEFAULTS: Mutex<VecDeque<(Vec<Vec3>, Pieces)>> = Mutex::new(VecDeque::new());
+
+/// How many split meshes are kept.
+const KEPT: usize = if cfg!(any(target_os = "ios", target_os = "android", target_arch = "wasm32")) { 1 } else { 4 };
+
+/// The pieces of a mesh or a union at Default. `points`: its triangles, three
+/// each, at the part's InitialSize.
+pub(crate) fn default_pieces(points: &[Vec3], union: bool, stop: &(dyn Fn() -> bool + Sync)) -> Option<Pieces> {
+    if !union {
+        if let Some((_, pieces)) = DEFAULTS.lock().expect("split meshes").iter().find(|(of, _)| of == points) {
+            return Some(pieces.clone());
+        }
     }
+    let points = finite(points.to_vec());
+    let split = if union { halves::split } else { shells::split };
+    let pieces = match bounded("Default", points.len() / 3, stop, |work| split(&points, work)) {
+        Ok(pieces) if !pieces.is_empty() => pieces,
+        Err(Unsplit::Stopped) => return None,
+        _ => vec![Piece::around(&points)?],
+    };
+    let pieces = Arc::new(pieces);
+    if !union {
+        let mut defaults = DEFAULTS.lock().expect("split meshes");
+        defaults.truncate(KEPT - 1);
+        defaults.push_front((points, pieces.clone()));
+    }
+    Some(pieces)
 }
 
 fn split_mesh(points: &[Vec3], stop: &(dyn Fn() -> bool + Sync)) -> Result<Arc<Split>, Unsplit> {
-    const KEPT: usize = if cfg!(any(target_os = "ios", target_os = "android", target_arch = "wasm32")) { 1 } else { 4 };
     if let Some((_, split)) = SPLITS.lock().expect("split meshes").iter().find(|(of, _)| *of == points) {
         return split.clone();
     }
@@ -217,26 +236,27 @@ pub(crate) fn tunable_pieces(points: Vec<Vec3>, longest: f32, tuning: Tuning) ->
     }
 }
 
-/// `tunable_pieces` for a mesh without a part, in its unit box.
-fn tunable_unit_pieces(id: &str) -> Option<Vec<Vec<Vec3>>> {
+/// `tunable_pieces` or `default_pieces` for a mesh without a part, in its unit
+/// box.
+fn split_unit_pieces(id: &str, fidelity: u32) -> Option<Vec<Vec<Vec3>>> {
     let bytes = rustudio_core::assets::cached_bytes(id, None)?;
     let mesh = rustudio_core::mesh::parse(&bytes).ok()?;
     let (centre, extent) = ((mesh.max + mesh.min) * 0.5, (mesh.max - mesh.min).max(Vec3::splat(1e-4)));
-    let (pieces, _) = tunable_pieces(mesh.positions, extent.max_element(), Tuning::default())?;
-    Some(pieces.into_iter().map(|p| p.points.iter().map(|p| (*p - centre) / extent).collect()).collect())
+    let pieces = match fidelity {
+        FIDELITY_TUNABLE => Arc::new(tunable_pieces(mesh.positions, extent.max_element(), Tuning::default())?.0),
+        _ => default_pieces(&mesh.positions, false, &|| false)?,
+    };
+    Some(pieces.iter().map(|p| p.points.iter().map(|p| (*p - centre) / extent).collect()).collect())
 }
 
-/// V-HACD settings for a fidelity: concavity 0.01 from Studio's HACD flags;
-/// the voxel grid is V-HACD's own default 64³ for Precise and half that for
-/// Default, which Roblox documents as the coarser of the two.
-fn params(fidelity: u32) -> VHACDParameters {
+/// V-HACD settings: the same concavity limit as Studio's; the voxel grid is
+/// V-HACD's own default.
+fn params() -> VHACDParameters {
     let resolution = if cfg!(any(target_os = "ios", target_os = "android")) {
         // 24³ (~14k voxels vs 262k at 64³) avoids 100+ MiB per-mesh spikes on iOS.
         24
-    } else if fidelity == FIDELITY_PRECISE {
-        64
     } else {
-        32
+        64
     };
     VHACDParameters {
         concavity: 0.01,
@@ -264,6 +284,9 @@ pub fn clear_cache() {
     }
     if let Ok(mut splits) = SPLITS.lock() {
         splits.clear();
+    }
+    if let Ok(mut defaults) = DEFAULTS.lock() {
+        defaults.clear();
     }
     if let Some(m) = UNIT_PIECES_DONE.get() {
         if let Ok(mut g) = m.write() {
@@ -440,8 +463,9 @@ pub(crate) fn is_convex_positions(positions: &[Vec3]) -> bool {
 }
 
 /// Normalizes raw triangle-list vertex positions into the unit box `[-0.5, 0.5]`
-/// (matching `assets::mesh_triangles`) and computes convex hulls for `fidelity`
-/// (not Tunable, which depends on the size: `tunable_pieces`).
+/// (matching `assets::mesh_triangles`) and computes convex hulls for Hull or
+/// PreciseConvexDecomposition (the others depend on the size: `default_pieces`,
+/// `tunable_pieces`).
 pub fn compute_from_positions(positions: &[Vec3], fidelity: u32) -> Option<Vec<Vec<Vec3>>> {
     if positions.len() < 3 {
         return None;
@@ -484,7 +508,7 @@ fn decompose_geometry(
     let whole = || vec![verts.iter().map(|v| Vec3::new(v.x, v.y, v.z)).collect::<Vec<_>>()];
     let pieces = || {
         let decomposed = rustudio_core::crash::recoverable(|| {
-            let decomp = VHACD::decompose(&params(fidelity), verts, faces, true);
+            let decomp = VHACD::decompose(&params(), verts, faces, true);
             decomp
                 .compute_exact_convex_hulls(verts, faces)
                 .into_iter()
@@ -557,9 +581,9 @@ fn is_convex(verts: &[rp::Vector], faces: &[[u32; 3]]) -> bool {
 
 /// Computes the hulls for a mesh (no caching; runs on a worker).
 fn compute(id: &str, fidelity: u32) -> Option<Vec<Vec<Vec3>>> {
-    // A convex mesh is its own hull at every fidelity (checked before the
-    // disk cache: older cache files hold V-HACD's pieces of these).
-    let geometry = (!matches!(fidelity, FIDELITY_HULL | FIDELITY_TUNABLE)).then(|| mesh_geometry(id)).flatten();
+    // A convex mesh is its own hull (checked before the disk cache: older
+    // cache files hold V-HACD's pieces of these).
+    let geometry = (fidelity == FIDELITY_PRECISE).then(|| mesh_geometry(id)).flatten();
     if let Some((verts, faces)) = &geometry {
         if is_convex(verts, faces) {
             return Some(vec![verts.iter().map(|v| Vec3::new(v.x, v.y, v.z)).collect()]);
@@ -569,8 +593,8 @@ fn compute(id: &str, fidelity: u32) -> Option<Vec<Vec<Vec3>>> {
     if let Some(h) = path.as_deref().and_then(load_cached) {
         return Some(h);
     }
-    let hulls = if fidelity == FIDELITY_TUNABLE {
-        tunable_unit_pieces(id)?
+    let hulls = if matches!(fidelity, FIDELITY_DEFAULT | FIDELITY_TUNABLE) {
+        split_unit_pieces(id, fidelity)?
     } else {
         let (verts, faces) = geometry.or_else(|| mesh_geometry(id))?;
         decompose_geometry(&verts, &faces, fidelity, id)?
