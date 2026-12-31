@@ -2680,12 +2680,10 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 let c = assembly_mass(world(lua)?.d(), r).1;
                 vec3(lua, c)?
             }
+            // (relative to the part, unlike AssemblyCenterOfMass: Studio 0.751)
             "CenterOfMass" => {
-                let w = world(lua)?;
-                let d = w.d();
-                let p = rustudio_physics::physics::part_mass(d, r);
-                let x = xf(d, r, "CFrame").unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
-                vec3(lua, x.apply(p.com))?
+                let com = rustudio_physics::physics::part_mass(world(lua)?.d(), r).com;
+                vec3(lua, com)?
             }
             "AssemblyRootPart" => {
                 let root = {
@@ -4655,6 +4653,48 @@ mod tests {
             let last: i64 = rt.lua.globals().get("last").unwrap_or(0);
             assert!(diff.is_empty(), "step {i} (kind {last}): {}", diff.join("\n"));
         }
+    }
+
+    /// As observed in Studio 0.751: CenterOfMass is relative to the part,
+    /// AssemblyCenterOfMass is in the world.
+    #[test]
+    fn center_of_mass_is_relative_to_the_part() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local turned = CFrame.new(10, 40, -5) * CFrame.Angles(0.5, 1.1, -0.4)
+            local function near(got, want, what)
+                assert((got - want).Magnitude < 1e-3, what .. ": " .. tostring(got))
+            end
+            local function make(class, size, cf, density)
+                local p = Instance.new(class)
+                p.Anchored, p.Size, p.CFrame = true, size, cf
+                if density then p.CustomPhysicalProperties = PhysicalProperties.new(density, 0.3, 0.5) end
+                p.Parent = workspace
+                return p
+            end
+            for class, com in {
+                Part = Vector3.zero,
+                WedgePart = Vector3.new(0, -0.5, 1),
+                CornerWedgePart = Vector3.new(0.25, -0.75, -0.75),
+            } do
+                for _, density in { 0.7, 5 } do
+                    local p = make(class, Vector3.new(2, 3, 6), turned, density)
+                    near(p.CenterOfMass, com, class)
+                    near(p.AssemblyCenterOfMass, turned:PointToWorldSpace(com), class .. " in the world")
+                end
+            end
+            -- a welded assembly: each part keeps its own, the world has one
+            local a = make("Part", Vector3.new(4, 1, 2), CFrame.new(100, 40, 0) * CFrame.Angles(0, 0.7, 0), 5)
+            local b = make("WedgePart", Vector3.new(2, 3, 6), CFrame.new(104, 41, 1) * CFrame.Angles(0.5, 0, 0.3))
+            local w = Instance.new("WeldConstraint")
+            w.Part0, w.Part1, w.Parent = a, b, a
+            b.Anchored = false
+            near(a.CenterOfMass, Vector3.zero, "welded block")
+            near(b.CenterOfMass, Vector3.new(0, -0.5, 1), "welded wedge")
+            for _, p in { a, b } do near(p.AssemblyCenterOfMass, Vector3.new(100.9936, 40.0243, 0.3949), "assembly") end
+        "#).exec().unwrap();
     }
 
     /// AssemblyMass keeps each part's own mass between reads; every change

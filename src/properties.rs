@@ -2084,6 +2084,7 @@ impl Editor {
                     | "AssemblyMass"
                     | "AssemblyRootPart"
                     | "AssemblyCenterOfMass"
+                    | "CenterOfMass"
                     | "Active"
                     | "CurrentAngle"
                     | "CurrentPosition"
@@ -2322,6 +2323,11 @@ impl Editor {
                 Some(Variant::Color3uint8(c)) => Some(Variant::BrickColor(nearest_brick([c.r, c.g, c.b]))),
                 _ => None,
             }),
+            // Relative to the part (AssemblyCenterOfMass is in the world).
+            "CenterOfMass" if doc::is_a(class, "BasePart") => {
+                let com = rustudio_physics::physics::part_mass(&self.game.doc, r).com;
+                Some(Variant::Vector3(rustudio_core::math::rv3(com)))
+            }
             // A part's assembly mass facts, computed across its rigidly joined
             // assembly (`Weld`, `Snap`, `Glue`, `Motor*`, `WeldConstraint`,
             // `RigidConstraint`, kinematic `AnimationConstraint`).
@@ -7960,6 +7966,28 @@ mod tests {
         assert!(ed.is_prop_mixed(all_slice, ed.prop_value(parts[0], "Part", "Name").as_ref(), "Name"));
         assert!(!ed.is_prop_mixed(same_slice, ed.prop_value(parts[0], "Part", "Transparency").as_ref(), "Transparency"));
         assert!(ed.is_prop_mixed(all_slice, ed.prop_value(parts[0], "Part", "Transparency").as_ref(), "Transparency"));
+    }
+
+    /// As observed in Studio 0.751 on a turned wedge.
+    #[test]
+    fn center_of_mass_rows_show_the_part_and_the_world() {
+        use glam::{Mat3, Vec3};
+        use rustudio_core::math::{rv3, v3, Xform};
+
+        let mut harness = crate::app::Harness::test_empty();
+        (harness.no_plugins, harness.no_addons) = (true, true);
+        let mut app = crate::app::RustudioApp::new_in(&egui::Context::default(), None, None, None, harness, false);
+        let ed = &mut app.ed;
+        let ws = ed.game.doc.workspace().unwrap();
+        let at = Xform { pos: Vec3::new(10.0, 40.0, -5.0), rot: Mat3::from_rotation_y(1.0) };
+        let wedge = ed.game.doc.insert(ws, rbx_dom_weak::InstanceBuilder::new("WedgePart")
+            .with_property("Size", rv3(Vec3::new(2.0, 3.0, 6.0)))
+            .with_property("CFrame", at.to_cframe()));
+        let com = Vec3::new(0.0, -0.5, 1.0);
+        for (name, want) in [("CenterOfMass", com), ("AssemblyCenterOfMass", at.apply(com))] {
+            let Some(rbx_types::Variant::Vector3(got)) = ed.prop_value(wedge, "WedgePart", name) else { panic!("{name}") };
+            assert!(v3(got).abs_diff_eq(want, 1e-4), "{name}: {got:?}");
+        }
     }
 
     #[test]

@@ -10328,7 +10328,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     if doc::is_a(class, "BasePart")
         && matches!(
             key,
-            "ExtentsCFrame" | "ExtentsSize" | "CenterOfMass" | "AssemblyCenterOfMass"
+            "ExtentsCFrame" | "ExtentsSize"
         )
     {
         let xf = part_xform(lua, r)?;
@@ -10344,7 +10344,6 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         };
         return Ok(Some(match key {
             "ExtentsSize" => vec3_value(lua, ext_size)?,
-            "CenterOfMass" | "AssemblyCenterOfMass" => vec3_value(lua, ext_xf.pos)?,
             _ => cframe_value(lua, ext_xf)?,
         }));
     }
