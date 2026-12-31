@@ -38,6 +38,7 @@ use rbx_dom_weak::ustr;
 use crate::app::Editor;
 use rustudio_core::math::{Ray, Xform};
 use rustudio_physics::ik::IkDragger;
+use rustudio_physics::query_shapes::{kind_of, Body};
 use rustudio_render::render::MeshKind;
 
 /// Shared handle to an active Studio IK solver session (`rustudio_physics::ik::IkDragger`),
@@ -1486,11 +1487,16 @@ impl Editor {
     /// A part as a free drag sees it: the box of its extents, which isn't
     /// centred on the CFrame when its mesh isn't (Studio 0.751), and that
     /// box's centre from the CFrame.
-    fn drag_solid_of(&self, sp: &rustudio_render::scene::ScenePart) -> (Solid, Vec3) {
-        let mut solid = self.solid_of(sp);
-        let class = self.game.doc.class_of(sp.r);
-        let (centre, size) = rustudio_engine::runtime::ext::part_extents_local(&self.game.doc, sp.r, class.as_deref().unwrap_or_default(), sp.size);
-        solid.xf.pos = sp.xf.apply(centre);
+    pub(crate) fn drag_solid_of(&self, sp: &rustudio_render::scene::ScenePart) -> (Solid, Vec3) {
+        self.extents_of(sp.r, self.solid_of(sp))
+    }
+
+    /// Part `r`'s box around its extents and that box's centre from the
+    /// CFrame, were the part at `solid`'s CFrame and Size.
+    fn extents_of(&self, r: Ref, mut solid: Solid) -> (Solid, Vec3) {
+        let class = self.game.doc.class_of(r);
+        let (centre, size) = rustudio_engine::runtime::ext::part_extents_local(&self.game.doc, r, class.as_deref().unwrap_or_default(), solid.size);
+        solid.xf.pos = solid.xf.apply(centre);
         solid.size = size;
         (solid, centre)
     }
@@ -2586,7 +2592,9 @@ pub(crate) fn safe_amount(last_good: f32, wanted: f32, eps: f32, overlaps: impl 
 
 impl Editor {
     /// Collisions: whether parts at these (CFrame, Size) would overlap any
-    /// part that isn't among them by more than COLLISION_OVERLAP.
+    /// part that isn't among them by more than COLLISION_OVERLAP. Meshes and
+    /// unions count where their collision shape is, not where their Size box
+    /// is (as observed in Studio 0.751).
     pub(crate) fn overlaps_others(&self, moved: &[(Ref, Xform, Vec3)]) -> bool {
         self.overlaps_others_tol(moved, rustudio_core::mech::COLLISION_OVERLAP)
     }
@@ -2598,28 +2606,37 @@ impl Editor {
         });
         let aabb_pad = Vec3::splat((-tol).max(0.0) + 1e-3);
         moved.iter().any(|(r, xf, size)| {
+            let kind = self.game.scene.get(*r).map(|sp| sp.draw.mesh).unwrap_or(MeshKind::Block);
+            let (a, _) = self.extents_of(*r, Solid { xf: *xf, size: *size, kind });
             if terrain.is_some_and(|(_, _, vox)| {
-                obb_overlaps_terrain(vox, xf, *size, tol)
+                obb_overlaps_terrain(vox, &a.xf, a.size, tol)
             }) {
                 return true;
             }
-            let kind = self.game.scene.get(*r).map(|sp| sp.draw.mesh).unwrap_or(MeshKind::Block);
-            let a = Solid { xf: *xf, size: *size, kind };
-            let ra = size.length() * 0.5;
-            let h = size.abs() * 0.5;
-            let ext = xf.rot.x_axis.abs() * h.x
-                + xf.rot.y_axis.abs() * h.y
-                + xf.rot.z_axis.abs() * h.z
+            let ra = a.size.length() * 0.5;
+            let h = a.size.abs() * 0.5;
+            let ext = a.xf.rot.x_axis.abs() * h.x
+                + a.xf.rot.y_axis.abs() * h.y
+                + a.xf.rot.z_axis.abs() * h.z
                 + aabb_pad;
             let mut hit = false;
-            self.game.scene.query_aabb(xf.pos - ext, xf.pos + ext, |idx, sp| {
+            let mut pieces = None;
+            self.game.scene.query_aabb(a.xf.pos - ext, a.xf.pos + ext, |idx, sp| {
                 if !skip.contains(&sp.r) {
                     let bd = self.game.scene.bounds[idx];
-                    if (bd.truncate() - xf.pos).length() <= ra + bd.w
-                        && solids_overlap(&a, &self.solid_of(sp), tol)
-                    {
-                        hit = true;
-                        return false;
+                    if (bd.truncate() - a.xf.pos).length() <= ra + bd.w {
+                        let (b, _) = self.drag_solid_of(sp);
+                        if solids_overlap(&a, &b, tol) {
+                            let mine = pieces.get_or_insert_with(|| collision_pieces(&self.game.doc, *r, *size));
+                            let theirs = collision_pieces(&self.game.doc, sp.r, sp.size);
+                            hit = mine.is_none() && theirs.is_none()
+                                || rustudio_physics::query_shapes::overlap_deeper(
+                                    self.collision_body(*r, xf, &a, mine),
+                                    self.collision_body(sp.r, &sp.xf, &b, &theirs),
+                                    tol,
+                                );
+                            return !hit;
+                        }
                     }
                 }
                 true
@@ -2627,6 +2644,33 @@ impl Editor {
             hit
         })
     }
+
+    /// What a part at `xf` collides with and where: its pieces, or, with none,
+    /// the shape filling its extents (`solid`).
+    fn collision_body(&self, r: Ref, xf: &Xform, solid: &Solid, pieces: &Option<(Arc<rustudio_physics::physics_mesh::Pieces>, Vec3)>) -> (Xform, Body) {
+        match pieces {
+            Some((p, scale)) => (*xf, Body::Pieces(p.clone(), *scale)),
+            None => (solid.xf, Body::Part(solid.size, kind_of(&self.game.doc, r, self.game.doc.class_of(r).as_deref().unwrap_or_default()))),
+        }
+    }
+}
+
+/// A mesh's or union's collision pieces and the scale that stretches them to
+/// `size`; None collides as its extents.
+fn collision_pieces(doc: &rustudio_core::doc::Document, r: Ref, size: Vec3) -> Option<(Arc<rustudio_physics::physics_mesh::Pieces>, Vec3)> {
+    use rustudio_physics::physics_mesh::{self, Geometry as Stored, FIDELITY_BOX};
+    let class = doc.class_of(r)?;
+    if class != "MeshPart" && !rustudio_core::doc::is_a(&class, "PartOperation") || physics_mesh::fidelity(doc, r) == Some(FIDELITY_BOX) {
+        return None;
+    }
+    let Stored::Pieces(pieces) = physics_mesh::of_part(doc, r)? else {
+        return None;
+    };
+    let initial = rustudio_render::scene::vec3_of(doc.prop(r, "InitialSize"))
+        .or_else(|| rustudio_render::scene::vec3_of(doc.prop(r, "MeshSize")))
+        .filter(|v| v.is_finite() && v.min_element() > 1e-4)
+        .unwrap_or(size);
+    Some((pieces, physics_mesh::scale(initial, size)))
 }
 
 /// H while dragging hides / shows the hotkey help (Studio keeps it as the
@@ -3517,7 +3561,7 @@ pub(crate) mod studio_cases {
 /// mid-drag. Expected values are Studio's CFrame:GetComponents() after the
 /// drag (models: their parts; rows are x y z then the rotation row-major).
 #[cfg(test)]
-mod studio_parity_tests {
+pub(crate) mod studio_parity_tests {
     use super::*;
     use super::studio_cases::*;
     use rustudio_render::camera::Camera;
@@ -3582,7 +3626,7 @@ mod studio_parity_tests {
 
     /// The editor with a floor (top at 0) and a wall (front at z -10), seen by
     /// the camera of the off-centre recordings.
-    fn floor_and_wall() -> (crate::app::RustudioApp, Rect) {
+    pub(crate) fn floor_and_wall() -> (crate::app::RustudioApp, Rect) {
         let mut harness = crate::app::Harness::test_empty();
         (harness.no_plugins, harness.no_addons) = (true, true);
         let mut app = crate::app::RustudioApp::new_in(&egui::Context::default(), None, None, None, harness, false);
@@ -3686,8 +3730,19 @@ mod studio_parity_tests {
 
     /// The L of two boxes, -0.5..3.5 along x, -1.5..1.5 along y.
     fn l_mesh_file() -> Vec<u8> {
-        let mut text = String::from("version 1.01\n24\n");
-        for (lo, hi) in [(Vec3::new(-0.5, -0.5, -0.5), Vec3::new(0.5, 1.5, 0.5)), (Vec3::new(-0.5, -1.5, -0.5), Vec3::new(3.5, -0.5, 0.5))] {
+        boxes_mesh_file(&L)
+    }
+
+    /// The L's upright and foot, (min, max) from its CFrame.
+    pub(crate) const L: [(Vec3, Vec3); 2] = [
+        (Vec3::new(-0.5, -0.5, -0.5), Vec3::new(0.5, 1.5, 0.5)),
+        (Vec3::new(-0.5, -1.5, -0.5), Vec3::new(3.5, -0.5, 0.5)),
+    ];
+
+    /// A mesh file of these boxes.
+    pub(crate) fn boxes_mesh_file(boxes: &[(Vec3, Vec3)]) -> Vec<u8> {
+        let mut text = format!("version 1.01\n{}\n", boxes.len() * 12);
+        for &(lo, hi) in boxes {
             let corner = |i: usize| Vec3::from_array(std::array::from_fn(|a| if i >> a & 1 == 0 { lo[a] } else { hi[a] }));
             for q in [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]] {
                 for i in [q[0], q[1], q[2], q[0], q[2], q[3]] {

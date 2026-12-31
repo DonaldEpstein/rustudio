@@ -13,7 +13,7 @@ use rustudio_core::ios_dialog as rfd;
 
 use egui::RichText;
 use egui_dock::{DockArea, DockState, TabViewer};
-use glam::Vec3;
+use glam::{Mat3, Vec3};
 use rbx_dom_weak::types::Ref;
 use rbx_dom_weak::InstanceBuilder;
 
@@ -3812,6 +3812,39 @@ impl Editor {
         let res = found.then_some((lo, hi));
         if !playing {
             self.selection_info_mut().bounds = Some(res);
+        }
+        res
+    }
+
+    /// The box around the extents of the selected parts, and around the
+    /// selected Attachments, along `axes`: (centre, half size).
+    pub(crate) fn selection_extents(&self, axes: Mat3) -> Option<(Vec3, Vec3)> {
+        let playing = self.game.is_playing();
+        if !playing {
+            if let Some((of, found)) = self.selection_info_mut().extents {
+                if of == axes {
+                    return found;
+                }
+            }
+        }
+        let to_box = axes.transpose();
+        let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+        for p in self.selected_parts_shared().iter().filter_map(|r| self.game.scene.get(*r)) {
+            let solid = self.drag_solid_of(p).0;
+            let (centre, turn, half) = (to_box * solid.xf.pos, to_box * solid.xf.rot, solid.size * 0.5);
+            let reach = turn.x_axis.abs() * half.x + turn.y_axis.abs() * half.y + turn.z_axis.abs() * half.z;
+            lo = lo.min(centre - reach);
+            hi = hi.max(centre + reach);
+        }
+        for r in self.selected_attachments() {
+            if let Some(xf) = rustudio_core::attachment::world(&self.game.doc, r, true) {
+                lo = lo.min(to_box * xf.pos);
+                hi = hi.max(to_box * xf.pos);
+            }
+        }
+        let res = (lo.x <= hi.x).then(|| (axes * ((lo + hi) * 0.5), (hi - lo) * 0.5));
+        if !playing {
+            self.selection_info_mut().extents = Some((axes, res));
         }
         res
     }
@@ -8736,6 +8769,8 @@ pub struct SelectionInfo {
     material: Option<Option<u32>>,
     /// Cached world AABB of the selection while not playing.
     bounds: Option<Option<(Vec3, Vec3)>>,
+    /// The last answer of `Editor::selection_extents` and the axes it was for.
+    extents: Option<(Mat3, Option<(Vec3, Vec3)>)>,
 }
 
 impl SelectionInfo {
