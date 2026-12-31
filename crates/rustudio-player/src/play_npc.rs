@@ -1911,6 +1911,132 @@ mod tests {
         }
     }
 
+    /// Bodies that push against a wall and turn round, as observed in Studio 0.751: with a
+    /// limit on the force a LinearVelocity takes them off within 2 frames, however long
+    /// they pushed (here an NPC and a block take 3 at a limit of 1e6). With unlimited
+    /// force the push has built up and unwinds first: an AlignPosition's block stays for
+    /// 9 to 17 frames. A server's block and NPC, and a client's own block and character.
+    /// (Every push has new blocks, so new ids.)
+    #[test]
+    fn drives_leave_a_wall_as_in_studio() {
+        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        let ws = game.doc.workspace().unwrap();
+        for (name, size, at) in [
+            ("Floor", Vector3::new(400.0, 2.0, 400.0), Vector3::new(0.0, -1.0, 0.0)),
+            ("Wall", Vector3::new(4.0, 20.0, 200.0), Vector3::new(40.0, 10.0, 0.0)),
+        ] {
+            game.doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_name(name)
+                .with_property("Size", size)
+                .with_property("CFrame", CFrame::new(at, Matrix3::identity()))
+                .with_property("CustomPhysicalProperties", rbx_dom_weak::types::PhysicalProperties::Custom(
+                    rbx_dom_weak::types::CustomPhysicalProperties::new(0.7, 0.0, 0.0, 100.0, 100.0, 1.0)))
+                .with_property("Anchored", true));
+        }
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let mut tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 30);
+        let npc = r#"
+            local m = Instance.new("Model")
+            local root = Instance.new("Part")
+            root.Name, root.Size, root.CFrame = "HumanoidRootPart", Vector3.new(2, 2, 1), CFrame.new(20, 3, -20)
+            root.Parent = m
+            local h = Instance.new("Humanoid")
+            h.HipHeight, h.Parent, m.PrimaryPart, m.Parent = 2, m, root, workspace
+            local z = -20
+        "#;
+        let own = r#"
+            local h = game.Players.LocalPlayer.Character.Humanoid
+            local root = h.Parent.HumanoidRootPart
+            local z = 20
+        "#;
+        let drives = r#"
+            local RunService = game:GetService("RunService")
+            local stand = h.HipHeight + root.Size.Y / 2
+            h.WalkSpeed, h.AutoRotate = 0, false
+            local made = {}
+            local function make(class, parent, props)
+                local i = Instance.new(class)
+                for k, v in props do i[k] = v end
+                i.Parent = parent
+                made[#made + 1] = i
+                return i
+            end
+            local dir, bodies = 1, {}
+            local function drive(name, body, y, z, force)
+                body.CFrame = CFrame.new(35.7, y, z)
+                body.AssemblyLinearVelocity, body.AssemblyAngularVelocity = Vector3.zero, Vector3.zero
+                local att = make("Attachment", body, {})
+                make("AlignOrientation", body, { Mode = Enum.OrientationAlignmentMode.OneAttachment, Attachment0 = att, RigidityEnabled = true })
+                local set
+                if force then
+                    local lv = make("LinearVelocity", body, { Attachment0 = att, VelocityConstraintMode = Enum.VelocityConstraintMode.Plane,
+                        PrimaryTangentAxis = Vector3.xAxis, SecondaryTangentAxis = Vector3.zAxis, MaxForce = force })
+                    set = function() lv.PlaneVelocity = Vector2.new(20 * dir, 0) end
+                else
+                    local ap = make("AlignPosition", body, { Mode = Enum.PositionAlignmentMode.OneAttachment, Attachment0 = att,
+                        MaxForce = math.huge, MaxVelocity = 20, Responsiveness = 50, Position = body.Position })
+                    set = function() ap.Position = Vector3.new(36 + 6 * dir, y, z) end
+                end
+                bodies[name] = { body = body, set = set }
+            end
+            RunService.PreSimulation:Connect(function() for _, b in bodies do b.set() end end)
+            RunService.PostSimulation:Connect(function()
+                for _, b in bodies do
+                    local x = b.body.Position.X
+                    if dir > 0 then
+                        b.from = x
+                    elseif not b.off then
+                        b.frames = (b.frames or 0) + 1
+                        if x < b.from - 0.1 then b.off = b.frames end
+                    end
+                end
+            end)
+            _G.push = function(force)
+                bodies, dir = {}, 1
+                for _, i in made do i:Destroy() end
+                made = {}
+                local block = { Size = Vector3.new(2, 2, 1), CustomPhysicalProperties = PhysicalProperties.new(0.7, 0, 0, 100, 100) }
+                drive("character", root, stand, z, force)
+                drive("block", make("Part", workspace, block), 1.02, z + 8, force)
+                drive("unlimited block", make("Part", workspace, block), 1.02, z + 16, nil)
+            end
+            _G.turn = function() dir = -1 end
+            _G.told = function(most)
+                for name, b in bodies do
+                    local lo, hi = 1, most
+                    if name == "unlimited block" then lo, hi = 9, 17 end
+                    assert(b.from > 36.9 and b.from < 37.3, `{name} at {b.from}, not at the wall`)
+                    assert(b.off and b.off >= lo and b.off <= hi, `{name} off after {b.off} frames`)
+                end
+            end
+        "#;
+        assert_eq!(game.run_luau(Side::Server, &format!("{npc}{drives}")), None);
+        assert_eq!(game.run_luau(Side::Client, &format!("{own}{drives}")), None);
+        for (force, most) in [("1e5", 2), ("1e6", 3)] {
+            for push in [15, 30, 45, 120] {
+                for side in [Side::Server, Side::Client] {
+                    assert_eq!(game.run_luau(side, &format!("_G.push({force})")), None);
+                }
+                tick(&mut game, push);
+                for side in [Side::Server, Side::Client] {
+                    assert_eq!(game.run_luau(side, "_G.turn()"), None);
+                }
+                tick(&mut game, 20);
+                for side in [Side::Server, Side::Client] {
+                    assert_eq!(game.run_luau(side, &format!("_G.told({most})")), None, "{side:?}, force {force}, pushed for {push} frames");
+                }
+            }
+        }
+    }
+
     /// Humanoid.Jump on a server NPC is a latch (Studio 0.747, server NPC on
     /// a Baseplate): set once it jumps once and reads false from the jump on;
     /// set in the air it stays true until the landing, which clears it

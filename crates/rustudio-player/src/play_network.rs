@@ -9344,6 +9344,9 @@ mod parallel_solo_parity_tests {
     /// Against a blocking wall under pipelined async host, the guest
     /// `LinearVelocityDrive` overlay must respect the host's wall block (not
     /// bounce backward or hallucinate forward speed) and allow immediate reversal.
+    /// The reversal is a force-limited drive's: as observed in Studio 0.751 that one
+    /// leaves the wall within two frames, and one of unlimited force holds on to it
+    /// longer than this test runs (`drives_leave_a_wall_as_in_studio`).
     #[test]
     fn parallel_solo_pipelined_host_pmove_wall_block_respected() {
         let mut pair = LocalSoloPair::new(|doc| {
@@ -9417,8 +9420,9 @@ mod parallel_solo_parity_tests {
                 lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Plane
                 lv.PrimaryTangentAxis = Vector3.xAxis
                 lv.SecondaryTangentAxis = Vector3.zAxis
-                lv.ForceLimitsEnabled = false
+                lv.MaxForce = 1e5
                 lv.Parent = root
+                _G.lv = lv
 
                 _G.dir = 1
                 _G.min_read_x = 0
@@ -9448,39 +9452,47 @@ mod parallel_solo_parity_tests {
         );
 
         let dt = 1.0 / 60.0;
+        let ticks = |pair: &mut LocalSoloPair, n: usize| {
+            for _ in 0..n {
+                pair.guest
+                    .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, dt, true)
+                    .unwrap();
+                step_pipelined(pair, dt);
+            }
+        };
+        let at_wall = |pair: &mut LocalSoloPair| {
+            let x_wall = pair.host_root_pos().x;
+            let vx_wall = pair
+                .host_vec("game.Players:GetPlayers()[1].Character.HumanoidRootPart.AssemblyLinearVelocity")
+                .x;
+            assert!(x_wall > 5.5 && x_wall < 8.5, "character should stop at wall near X=8, got X={x_wall:.2}");
+            assert!(vx_wall.abs() < 4.0, "expected small wall-contact velocity, got vx={vx_wall:.2}");
+            assert_eq!(
+                pair.guest_game.run_luau(
+                    Side::Client,
+                    "assert(_G.min_read_x > -4.0, 'overlay bounced backwards into negative vx: ' .. tostring(_G.min_read_x))",
+                ),
+                None
+            );
+        };
         // Run into the wall at X = 10 (near face X = 8).
-        for _ in 0..45 {
-            pair.guest
-                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, dt, true)
-                .unwrap();
-            step_pipelined(&mut pair, dt);
-        }
-        let x_wall = pair.host_root_pos().x;
-        let vx_wall = pair
-            .host_vec("game.Players:GetPlayers()[1].Character.HumanoidRootPart.AssemblyLinearVelocity")
-            .x;
-        assert!(x_wall > 5.5 && x_wall < 8.5, "character should stop at wall near X=8, got X={x_wall:.2}");
-        assert!(vx_wall.abs() < 4.0, "expected small wall-contact velocity, got vx={vx_wall:.2}");
-        assert_eq!(
-            pair.guest_game.run_luau(
-                Side::Client,
-                "assert(_G.min_read_x > -4.0, 'overlay bounced backwards into negative vx: ' .. tostring(_G.min_read_x))",
-            ),
-            None
-        );
+        ticks(&mut pair, 45);
+        at_wall(&mut pair);
 
         // Reverse away from the wall (-X): must immediately accelerate away.
         assert_eq!(pair.guest_game.run_luau(Side::Client, "_G.dir = -1"), None);
-        for _ in 0..15 {
-            pair.guest
-                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, dt, true)
-                .unwrap();
-            step_pipelined(&mut pair, dt);
-        }
+        ticks(&mut pair, 15);
         let vx_away = pair
             .host_vec("game.Players:GetPlayers()[1].Character.HumanoidRootPart.AssemblyLinearVelocity")
             .x;
         assert!(vx_away < -12.0, "expected crisp reversal away from wall, got vx={vx_away:.2}");
+
+        // And into it again, with unlimited force.
+        assert_eq!(pair.guest_game.run_luau(Side::Client, "_G.lv.ForceLimitsEnabled = false; _G.dir = 1"), None);
+        ticks(&mut pair, 20);
+        assert_eq!(pair.guest_game.run_luau(Side::Client, "_G.min_read_x = 0"), None);
+        ticks(&mut pair, 45);
+        at_wall(&mut pair);
     }
 
     #[test]

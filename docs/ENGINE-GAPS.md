@@ -607,3 +607,11 @@ What still differs, as observed in Studio 0.751:
 - **Jumps off an edge at high frame rates.** At about 240 fps, launches off the edge
   of a block or a corner wedge land up to about 0.6 studs shorter than in Studio. At
   60 fps they match.
+- **Letting go of a wall.** A character that a LinearVelocity of constant velocity
+  and unlimited force pushed against a wall for 30 frames or more holds on for 8 to
+  over 30 frames in Studio once the drive turns round. Here it usually leaves
+  within 3.
+- **A loose block that a client owns** answers a changed drive one frame later than
+  in Studio.
+- **VectorForce on a standing character** moves it a little faster here: 0.97
+  studs/s against 0.67 in the recorded case.
