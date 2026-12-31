@@ -1685,6 +1685,7 @@ impl Editor {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
         if flag(a, "copy", true) {
+            self.settle_collision_data(true);
             let bytes = self.game.doc.encode_all(xml)?;
             std::fs::write(&file, &bytes).map_err(|e| format!("{}: {e}", file.display()))?;
             return Ok(ToolResult::text(format!("Saved a copy ({} bytes, {} instances) to {}; the window's place is unchanged", bytes.len(), self.game.doc.dom.descendants().count(), file.display())));
@@ -1692,6 +1693,7 @@ impl Editor {
         if self.live_team_create_ids().is_some() {
             return Err("A live Team Create place can't become a file's place; save a copy (copy: true)".into());
         }
+        self.settle_collision_data(true);
         self.game.doc.save_to(&file)?;
         Ok(ToolResult::text(format!("Saved to {} (now the place's file)", file.display())))
     }

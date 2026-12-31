@@ -1370,6 +1370,35 @@ mod tests {
     }
 
     #[test]
+    fn a_fidelity_set_from_luau_is_saved_and_undone_whole() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let ed = &mut app.ed;
+        let make = "local a, b = Instance.new('Part'), Instance.new('Part')
+            a.Size, b.Size = Vector3.new(8, 2, 4), Vector3.new(2, 8, 4)
+            a.Position, b.Position = Vector3.new(0, 1, 0), Vector3.new(-3, 4, 0)
+            a.Parent, b.Parent = workspace, workspace
+            local u = a:UnionAsync({ b })
+            u.Name = 'U' u.Parent = workspace";
+        call(ed, &ctx, "run_luau", json!({ "code": make })).unwrap();
+        ed.settle_collision_data(true);
+        let read = "return workspace.U.CollisionFidelity.Name, workspace.U.FluidFidelity.Name";
+        let set = "workspace.U.CollisionFidelity = Enum.CollisionFidelity.Hull workspace.U.FluidFidelity = Enum.FluidFidelity.UseCollisionGeometry";
+        call(ed, &ctx, "run_luau", json!({ "code": set })).unwrap();
+        ed.settle_collision_data(true);
+        assert_eq!(call(ed, &ctx, "run_luau", json!({ "code": read })).unwrap()["returned"], json!(["Hull", "UseCollisionGeometry"]));
+        for xml in [false, true] {
+            let saved = rustudio_core::doc::Document::from_place_bytes(&ed.game.doc.encode_all(xml).unwrap(), "saved".into()).unwrap();
+            let u = saved.find_named(saved.workspace().unwrap(), "U").unwrap();
+            let one = Some(rbx_dom_weak::types::Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)));
+            assert_eq!((saved.prop(u, "CollisionFidelity"), saved.prop(u, "FluidFidelity")), (one.clone(), one), "xml: {xml}");
+        }
+        ed.game.doc.undo();
+        ed.settle_collision_data(true);
+        assert_eq!(call(ed, &ctx, "run_luau", json!({ "code": read })).unwrap()["returned"], json!(["Default", "Automatic"]));
+    }
+
+    #[test]
     fn luau_adds_one_undo_step_and_none_when_it_only_reads() {
         use rbx_dom_weak::types::Variant;
         let ctx = egui::Context::default();

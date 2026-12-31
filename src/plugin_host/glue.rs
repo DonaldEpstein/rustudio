@@ -536,10 +536,12 @@ impl Editor {
         self.game.doc.clear_all_visual_poses();
     }
 
-    /// Temporarily restores the Animation Editor's active rig to its pre-edit
-    /// rest pose while `f` runs (e.g. saving/encoding the place), then re-applies
-    /// the current animation frame so editing continues uninterrupted.
+    /// Finishes the collision data and temporarily restores the Animation
+    /// Editor's active rig to its pre-edit rest pose while `f` runs (e.g.
+    /// saving/encoding the place), then re-applies the current animation frame
+    /// so editing continues uninterrupted.
     pub(crate) fn with_restored_anim_pose<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.settle_collision_data(true);
         let mut had_active_rig = false;
         let mut had_bee_rig = false;
         if let Some(hosted) = self

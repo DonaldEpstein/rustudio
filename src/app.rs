@@ -378,6 +378,7 @@ pub struct Editor {
     pub(crate) drag_terrain_cache: crate::part_drag::DragTerrainCache,
     pub explorer: ExplorerState,
     pub props: PropertiesState,
+    pub(crate) collision_edits: crate::collision_data::CollisionEdits,
     pub(crate) panel_cache: crate::panel_cache::Panels,
     /// The character builder window (Home / Avatar → Character).
     pub chars: crate::char_builder::CharBuilder,
@@ -976,6 +977,7 @@ impl RustudioApp {
             drag_terrain_cache: Default::default(),
             explorer: ExplorerState::default(),
             props: PropertiesState::default(),
+            collision_edits: Default::default(),
             panel_cache: Default::default(),
             chars: Default::default(),
             cloud: crate::cloud_ui::CloudUi::new(),
@@ -8351,6 +8353,7 @@ impl RustudioApp {
             || (ed.game.play.is_none() && ed.game.edit_audio.has_active())
             || ed.game.assets.busy()
             || ed.props.has_pending_decal_replaces()
+            || ed.has_collision_edits()
             || ed.game.textures.decoding()
             || ed.game.materials_busy()
             || ctx.input(|i| i.pointer.any_down() || !i.keys_down.is_empty())

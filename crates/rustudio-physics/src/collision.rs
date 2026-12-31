@@ -30,6 +30,7 @@ pub const FIDELITY_DEFAULT: u32 = 0;
 pub const FIDELITY_HULL: u32 = 1;
 pub const FIDELITY_BOX: u32 = 2;
 pub const FIDELITY_PRECISE: u32 = 3;
+pub const FIDELITY_TUNABLE: u32 = 4;
 
 /// Convex pieces in the mesh's unit box.
 pub type Hulls = Arc<Vec<Vec<Vec3>>>;
@@ -103,14 +104,21 @@ fn store() -> &'static Store {
     })
 }
 
+/// Pieces of a Tunable part at `precision` (CollisionPrecision, 0 to 1) which
+/// has `full` at 1. An estimate: Studio 0.751 split a sword into 32 pieces at
+/// 1, 14 at 0.75, 5 at 0.5 and one at 0.25, and a comb into 96, 41 and 13.
+fn tunable_pieces(full: usize, precision: f32) -> usize {
+    (full as f32).powf(precision) as usize
+}
+
 /// V-HACD settings for a fidelity: concavity 0.01 from Studio's HACD flags;
-/// the voxel grid is V-HACD's own default 64³ for Precise and half that for
-/// Default, which Roblox documents as the coarser of the two.
-pub fn params(fidelity: u32) -> VHACDParameters {
+/// the voxel grid is V-HACD's own default 64³ for Precise and Tunable and half
+/// that for Default, which Roblox documents as the coarser of the two.
+fn params(fidelity: u32) -> VHACDParameters {
     let resolution = if cfg!(any(target_os = "ios", target_os = "android")) {
         // 24³ (~14k voxels vs 262k at 64³) avoids 100+ MiB per-mesh spikes on iOS.
         24
-    } else if fidelity == FIDELITY_PRECISE {
+    } else if matches!(fidelity, FIDELITY_PRECISE | FIDELITY_TUNABLE) {
         64
     } else {
         32
@@ -314,8 +322,9 @@ pub(crate) fn is_convex_positions(positions: &[Vec3]) -> bool {
 }
 
 /// Normalizes raw triangle-list vertex positions into the unit box `[-0.5, 0.5]`
-/// (matching `assets::mesh_triangles`) and computes convex hulls for `fidelity`.
-pub fn compute_from_positions(positions: &[Vec3], fidelity: u32) -> Option<Vec<Vec<Vec3>>> {
+/// (matching `assets::mesh_triangles`) and computes convex hulls for `fidelity`
+/// (and, for Tunable, `precision`).
+pub fn compute_from_positions(positions: &[Vec3], fidelity: u32, precision: f32) -> Option<Vec<Vec<Vec3>>> {
     if positions.len() < 3 {
         return None;
     }
@@ -342,23 +351,23 @@ pub fn compute_from_positions(positions: &[Vec3], fidelity: u32) -> Option<Vec<V
         }
     }
     let (verts, faces) = weld_unit_triangles(&tris)?;
-    decompose_geometry(&verts, &faces, fidelity, "<inline>")
+    decompose_geometry(&verts, &faces, fidelity, precision, "<inline>")
 }
 
 fn decompose_geometry(
     verts: &[rp::Vector],
     faces: &[[u32; 3]],
     fidelity: u32,
+    precision: f32,
     label: &str,
 ) -> Option<Vec<Vec<Vec3>>> {
     if fidelity != FIDELITY_HULL && is_convex(verts, faces) {
         return Some(vec![verts.iter().map(|v| Vec3::new(v.x, v.y, v.z)).collect()]);
     }
-    let hulls: Vec<Vec<Vec3>> = if fidelity == FIDELITY_HULL {
-        vec![verts.iter().map(|v| Vec3::new(v.x, v.y, v.z)).collect()]
-    } else {
+    let whole = || vec![verts.iter().map(|v| Vec3::new(v.x, v.y, v.z)).collect::<Vec<_>>()];
+    let pieces = |params: VHACDParameters| {
         let decomposed = rustudio_core::crash::recoverable(|| {
-            let decomp = VHACD::decompose(&params(fidelity), verts, faces, true);
+            let decomp = VHACD::decompose(&params, verts, faces, true);
             decomp
                 .compute_exact_convex_hulls(verts, faces)
                 .into_iter()
@@ -374,10 +383,21 @@ fn decompose_geometry(
             Ok(h) => h,
             Err(_) => {
                 eprintln!("collision: decomposition of {label} failed; using its convex hull");
-                vec![verts.iter().map(|v| Vec3::new(v.x, v.y, v.z)).collect()]
+                whole()
             }
         }
     };
+    let mut hulls = if fidelity == FIDELITY_HULL { whole() } else { pieces(params(fidelity)) };
+    if fidelity == FIDELITY_TUNABLE {
+        let most = tunable_pieces(hulls.len(), precision);
+        if most <= 1 {
+            hulls = whole();
+        } else if most < hulls.len() {
+            // (V-HACD splits once more than the count needs, for a merge it
+            // doesn't do here: it can return twice as many.)
+            hulls = pieces(VHACDParameters { max_convex_hulls: most.div_ceil(2) as u32, ..params(fidelity) });
+        }
+    }
     (!hulls.is_empty()).then_some(hulls)
 }
 
@@ -443,7 +463,7 @@ fn compute(id: &str, fidelity: u32) -> Option<Vec<Vec<Vec3>>> {
         return Some(h);
     }
     let (verts, faces) = geometry.or_else(|| mesh_geometry(id))?;
-    let hulls = decompose_geometry(&verts, &faces, fidelity, id)?;
+    let hulls = decompose_geometry(&verts, &faces, fidelity, 1.0, id)?;
     // Hull just copies vertices on the caller's thread. Keep disk writes and
     // the initial directory scan on the background decomposition workers.
     if let Some(path) = path.filter(|_| fidelity != FIDELITY_HULL) {

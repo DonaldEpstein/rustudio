@@ -1007,7 +1007,7 @@ impl Physics {
             if inst.class == "MeshPart" && inst.name == "Head" {
                 let id = mesh_id(*r);
                 if !id.is_empty() {
-                    let fid = enum_u32(doc.prop(*r, "CollisionFidelity")).unwrap_or(col::FIDELITY_DEFAULT);
+                    let fid = set_fidelity(doc, *r);
                     if !matches!(col::hulls(&id, fid), Lookup::Ready(_)) {
                         return false;
                     }

@@ -3374,6 +3374,7 @@ impl Editor {
         if self.game.play.is_some() {
             return;
         }
+        self.settle_collision_data(false);
         let Some(mut live) = self.cloud.live.take() else { return };
         if live.document_id == Some(self.game.doc.id) {
             self.flush_live_marks(&mut live);
@@ -5583,6 +5584,7 @@ impl Editor {
 
     fn save_linked_cloud(&mut self, vt: VersionType, overwrite: bool, from_dialog: bool) -> Result<(), String> {
         self.check_cloud_submission(vt)?;
+        self.settle_collision_data(true);
         if let Some(live) = self.cloud.live.as_mut().filter(|live| live.document_id == Some(self.game.doc.id)) {
             if live.read_only {
                 return Err("Team Create is in Read-Only mode. Use File > Save As to save a local copy, or Save/Publish As to choose another destination.".into());
@@ -5633,6 +5635,7 @@ impl Editor {
         if self.refuse_during_play("save to Roblox") {
             return;
         }
+        self.settle_collision_data(true);
         let is_save_as = origin.is_none();
         let relink = is_save_as && self.live_team_create_ids().is_none();
         let source_place_name = self.cloud.live.as_ref()

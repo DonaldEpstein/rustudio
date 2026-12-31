@@ -615,3 +615,20 @@ What still differs, as observed in Studio 0.751:
   in Studio.
 - **VectorForce on a standing character** moves it a little faster here: 0.97
   studs/s against 0.67 in the recorded case.
+
+## Collision data made in the editor (Studio 0.751)
+
+Setting CollisionFidelity or CollisionPrecision makes a part's PhysicalConfigData
+again, which is all that files, Team Create and the game have of them. What still
+differs from the data Studio 0.751 makes:
+
+- **The pieces.** Studio splits meshes in its own way, so Default,
+  PreciseConvexDecomposition and Tunable have other pieces than here, though close
+  to the same shape. On phones and tablets they are coarser still, to save memory.
+- **Tunable's first precision.** Here it is 1. Studio starts most parts at 1 too, but
+  gives some a lower value that depends on their size. How many pieces a precision
+  below 1 leaves is an estimate.
+- **Box on a mesh that isn't centred.** Studio stores a box around the mesh, which
+  then reads as Hull. Here it stays Box, around the part.
+- **FluidFidelity UsePreciseGeometry.** The value is saved, but not the
+  AeroMeshData that Studio makes for it.

@@ -148,11 +148,13 @@ pub enum Reader {
     PlayNetwork = 32,
     /// Loose Workspace Tools and team SpawnLocations for physics touch interest (play.rs).
     TouchInterest = 33,
+    /// Parts whose collision data the editor makes again (src/collision_data.rs).
+    CollisionData = 34,
 }
 
-const JOURNAL_READERS: usize = Reader::TouchInterest as usize + 1;
+const JOURNAL_READERS: usize = Reader::CollisionData as usize + 1;
 
-const FILTERED_READERS: usize = 11;
+const FILTERED_READERS: usize = 12;
 
 /// Readers that keep only the marks they use in lists of their own
 /// (`Journal::filtered`): their slot there.
@@ -169,6 +171,7 @@ fn filtered_slot(reader: Reader) -> Option<usize> {
         Reader::ClientSim => Some(8),
         Reader::PlayersChat => Some(9),
         Reader::TouchInterest => Some(10),
+        Reader::CollisionData => Some(11),
         _ => None,
     }
 }
@@ -3215,6 +3218,9 @@ impl Document {
                 if j.filtered[1].is_some() && s == "Tags" {
                     push_slot(&mut j.filtered[1]);
                 }
+                if j.filtered[11].is_some() && matches!(s, "CollisionFidelity" | "CollisionPrecision") {
+                    push_slot(&mut j.filtered[11]);
+                }
                 if j.filtered[3].is_some()
                     && matches!(s, "DesiredAngle" | "CurrentAngle" | "Priority")
                 {
@@ -5309,7 +5315,7 @@ impl Document {
 
     /// `prop` by an already interned name (the runtime's member routes).
     pub fn prop_key(&self, r: Ref, key: rbx_dom_weak::Ustr) -> Option<Variant> {
-        static SPECIAL_KEYS: std::sync::OnceLock<[Ustr; 25]> = std::sync::OnceLock::new();
+        static SPECIAL_KEYS: std::sync::OnceLock<[Ustr; 29]> = std::sync::OnceLock::new();
         let [
             k_enabled,
             k_disabled,
@@ -5336,6 +5342,10 @@ impl Document {
             k_value_lower,
             k_constrained_value,
             k_collision,
+            k_collision_fidelity,
+            k_collision_precision,
+            k_fluid,
+            k_fluid_saved,
         ] = *SPECIAL_KEYS.get_or_init(|| {
             [
                 ustr("Enabled"),
@@ -5363,6 +5373,10 @@ impl Document {
                 ustr("value"),
                 ustr("ConstrainedValue"),
                 ustr("PhysicalConfigData"),
+                ustr("CollisionFidelity"),
+                ustr("CollisionPrecision"),
+                ustr("FluidFidelity"),
+                ustr("FluidFidelityInternal"),
             ]
         });
         let inst = self.dom.get_by_ref(r)?;
@@ -5439,6 +5453,21 @@ impl Document {
                 return Some(v.clone());
             }
             if let Some(v) = inst.properties.get(&k_mesh_size).or_else(|| inst.properties.get(&k_initial_size)) {
+                return Some(v.clone());
+            }
+        } else if (key == k_collision_fidelity || key == k_collision_precision) && is_a(&inst.class, "TriangleMeshPart") {
+            // (Set, and its data not made yet.)
+            if let Some(v) = inst.properties.get(&key) {
+                return Some(v.clone());
+            }
+            let (fidelity, precision) = crate::collision_data::stored_fidelity(self, inst).unwrap_or_default();
+            return Some(if key == k_collision_fidelity {
+                Variant::Enum(rbx_dom_weak::types::Enum::from_u32(fidelity))
+            } else {
+                Variant::Float32(precision)
+            });
+        } else if key == k_fluid && is_a(&inst.class, "TriangleMeshPart") {
+            if let Some(v) = inst.properties.get(&key).or_else(|| inst.properties.get(&k_fluid_saved)) {
                 return Some(v.clone());
             }
         } else if (key == k_use2022 || key == k_use2022_xml) && inst.class == "MaterialService" {
@@ -5869,8 +5898,9 @@ impl Document {
     /// Adds properties of `r` to the undo step that gave it its current `cause`
     /// value (what a MeshId brings once downloaded, say), so that both are
     /// undone and redone together. What a later step changed since is left
-    /// alone. A step of its own when that one is no longer in the history.
-    pub fn amend_props(&mut self, label: &str, r: Ref, cause: Ustr, edits: Vec<(Ustr, Variant)>) {
+    /// alone. When that step is no longer in the history they are a step of their
+    /// own called `label`, or without one not in the history at all.
+    pub fn amend_props(&mut self, label: Option<&str>, r: Ref, cause: Ustr, edits: Vec<(Ustr, Variant)>) {
         let sets = |c: &Change, prop: Ustr| matches!(c, Change::Prop { r: cr, name, .. } if *cr == r && *name == prop);
         let current = self.dom.get_by_ref(r).and_then(|i| i.properties.get(&cause)).cloned();
         let Some(step) = self.undo.iter().rposition(|cmd| cmd.changes.iter().any(|c| sets(c, cause)))
@@ -5878,8 +5908,13 @@ impl Document {
                 sets(c, cause) && matches!(c, Change::Prop { new, .. } if *new == current)
             }))
         else {
-            let edits = edits.into_iter().map(|(name, value)| (r, name, value)).collect();
-            self.set_props(label, edits, None);
+            if let Some(label) = label {
+                self.set_props(label, edits.into_iter().map(|(name, value)| (r, name, value)).collect(), None);
+            } else {
+                for (name, value) in edits {
+                    self.set_prop_live(r, name, value);
+                }
+            }
             return;
         };
         for (name, value) in edits {
@@ -7735,7 +7770,7 @@ fn never_saved(class: &str, name: &str) -> bool {
 }
 
 /// Never-saved properties whose value files keep under an alias (`prop_twins`).
-const SAVED_AS_TWIN: [(&str, &str); 13] = [
+const SAVED_AS_TWIN: [(&str, &str); 18] = [
     ("Lighting", "ClockTime"),
     ("Humanoid", "Health"),
     ("TrussPart", "Style"),
@@ -7749,13 +7784,18 @@ const SAVED_AS_TWIN: [(&str, &str); 13] = [
     ("BodyColors", "LeftLegColor"),
     ("BodyColors", "RightLegColor"),
     ("BodyColors", "TorsoColor"),
+    ("MeshPart", "FluidFidelity"),
+    ("PartOperation", "FluidFidelity"),
+    ("UnionOperation", "FluidFidelity"),
+    ("NegateOperation", "FluidFidelity"),
+    ("IntersectOperation", "FluidFidelity"),
 ];
 
 /// The saved aliases `inst` lacks though it stores the property they stand
 /// for: one made with it (a project file's `$properties`, `create_instance`)
 /// has only the name it was given.
 fn missing_saved_twins(inst: &rbx_dom_weak::Instance) -> Vec<(Ustr, Variant)> {
-    static KEYS: std::sync::OnceLock<[(Ustr, Ustr); 13]> = std::sync::OnceLock::new();
+    static KEYS: std::sync::OnceLock<[(Ustr, Ustr); 18]> = std::sync::OnceLock::new();
     let keys = KEYS.get_or_init(|| SAVED_AS_TWIN.map(|(class, name)| (ustr(class), ustr(name))));
     let mut out = Vec::new();
     for &(_, name) in keys.iter().filter(|(class, _)| *class == inst.class) {
@@ -7794,6 +7834,10 @@ fn property_aliases(
             ("Disabled", Variant::Bool(off)) => return vec![("Enabled", Variant::Bool(!off))],
             _ => {}
         }
+    }
+    // (as observed in Studio 0.751's files)
+    if name == "FluidFidelity" && is_a(class, "TriangleMeshPart") {
+        return vec![("FluidFidelityInternal", value.clone())];
     }
     if class == "WeldConstraint" {
         match (name, value) {
@@ -8358,7 +8402,7 @@ mod lighting_time_tests {
                 "ClockTime" => Variant::Float32(14.5),
                 "Health" => Variant::Float32(50.0),
                 "Pitch" => Variant::Float32(2.0),
-                "Style" => Variant::Enum(Enum::from_u32(2)),
+                "Style" | "FluidFidelity" => Variant::Enum(Enum::from_u32(2)),
                 "Enabled" => Variant::Bool(false),
                 _ => Variant::BrickColor(red),
             };

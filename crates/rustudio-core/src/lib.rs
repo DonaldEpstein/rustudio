@@ -69,6 +69,7 @@ pub mod local_assets;
 pub mod asset_work;
 pub mod bench;
 pub mod profiler;
+pub mod collision_data;
 pub mod collision_groups;
 pub mod crash;
 pub mod devices;

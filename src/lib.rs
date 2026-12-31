@@ -45,6 +45,7 @@ pub mod macos;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cloud_ui;
 pub mod collaborate_ui;
+mod collision_data;
 pub mod game_settings_ui;
 pub mod join_ui;
 pub mod links;

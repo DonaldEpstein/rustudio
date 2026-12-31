@@ -1114,6 +1114,16 @@ pub struct PhysicalConfig {
 }
 
 impl PhysicalConfig {
+    /// Volume, centre of mass and inertia, where they are known.
+    fn set_mass(&mut self, mass: Option<(f32, Vec3, Vec3, Vec3)>) {
+        if let Some((volume, cofm, diags, off_diags)) = mass {
+            self.unscaled_volume = volume;
+            self.unscaled_cofm = cofm;
+            self.unscaled_vol_inertia_diags = diags;
+            self.unscaled_vol_inertia_off_diags = off_diags;
+        }
+    }
+
     /// Returns the 5 DOM property pairs (`PhysicalConfigData` + `Unscaled*`).
     pub fn dom_properties(&self) -> [(rbx_dom_weak::Ustr, Variant); 5] {
         [
@@ -1357,16 +1367,21 @@ fn pack_clers_words(bits: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The geometry type of the data for a fidelity other than Box.
+fn geometry_type(fidelity: u32) -> u8 {
+    match fidelity {
+        FIDELITY_HULL => 1,
+        FIDELITY_PRECISE => 3,
+        FIDELITY_TUNABLE => rustudio_core::collision_data::TUNABLE_TYPE,
+        _ => 2, // FIDELITY_DEFAULT
+    }
+}
+
 /// Encodes convex hulls (in `InitialSize` space) into a `CSGPHS` v8 blob.
 pub fn encode_hulls(fidelity: u32, hulls: &[Vec<Vec3>]) -> Result<Vec<u8>, String> {
     if fidelity == FIDELITY_BOX {
         return Ok(encode_block());
     }
-    let geom_type: u8 = match fidelity {
-        FIDELITY_HULL => 1,
-        FIDELITY_PRECISE => 3,
-        _ => 2, // FIDELITY_DEFAULT
-    };
     let canonical: Vec<CanonicalHull> = hulls.iter().filter_map(|pts| canonicalize_hull(pts)).collect();
     if canonical.is_empty() {
         return Err("no valid convex hulls to encode".into());
@@ -1418,7 +1433,7 @@ pub fn encode_hulls(fidelity: u32, hulls: &[Vec<Vec3>]) -> Result<Vec<u8>, Strin
     let mut blob = Vec::with_capacity(12 + compressed.len());
     blob.extend_from_slice(b"CSGPHS");
     blob.extend_from_slice(&8u32.to_le_bytes());
-    blob.extend_from_slice(&[geom_type, 0]);
+    blob.extend_from_slice(&[geometry_type(fidelity), 0]);
     blob.extend_from_slice(&compressed);
     Ok(blob)
 }
@@ -1515,11 +1530,6 @@ pub fn encode_triangles(fidelity: u32, tris: &[[Vec3; 3]]) -> Result<Vec<u8>, St
     if fidelity == FIDELITY_BOX {
         return Ok(encode_block());
     }
-    let geom_type: u8 = match fidelity {
-        FIDELITY_HULL => 1,
-        FIDELITY_PRECISE => 3,
-        _ => 2,
-    };
     let mut kept: Vec<[Vec3; 3]> = Vec::with_capacity(tris.len());
     let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
     for &[a, b, c] in tris {
@@ -1569,7 +1579,7 @@ pub fn encode_triangles(fidelity: u32, tris: &[[Vec3; 3]]) -> Result<Vec<u8>, St
     let mut blob = Vec::with_capacity(12 + compressed.len());
     blob.extend_from_slice(b"CSGPHS");
     blob.extend_from_slice(&8u32.to_le_bytes());
-    blob.extend_from_slice(&[geom_type, 0]);
+    blob.extend_from_slice(&[geometry_type(fidelity), 0]);
     blob.extend_from_slice(&compressed);
     Ok(blob)
 }
@@ -1655,6 +1665,35 @@ pub fn uses_precise_triangles(positions: &[Vec3]) -> bool {
     !crate::collision::is_convex_positions(positions)
 }
 
+/// The data of a surface kept as its own triangles (`uses_precise_triangles`).
+fn triangle_config(tris: &[[Vec3; 3]], size: Vec3, fidelity: u32) -> Option<PhysicalConfig> {
+    let data = encode_triangles(fidelity, tris).ok()?;
+    let mut config = build_box_physical_config(size);
+    config.data = data;
+    config.set_mass(integrate_closed_mesh_mass_props(tris.as_flattened(), &[]));
+    Some(config)
+}
+
+/// What a MeshPart or union with this mesh stores for a CollisionFidelity (and,
+/// for Tunable, a CollisionPrecision from 0 to 1), as Studio 0.751 does: the
+/// collision hulls in the mesh's own coordinates, and at every fidelity the
+/// mass of the mesh itself. `size`: the part's InitialSize.
+///
+/// Files and Team Create carry nothing else about the fidelity.
+pub fn stored_config(mesh: &rustudio_core::mesh::MeshData, size: Vec3, fidelity: u32, precision: f32) -> PhysicalConfig {
+    let scale = size / (mesh.max - mesh.min).max(Vec3::splat(1e-5));
+    let positions: Vec<Vec3> = mesh.positions.iter().map(|p| *p * scale).collect();
+    let mut config = (fidelity == FIDELITY_PRECISE && uses_precise_triangles(&positions))
+        .then(|| triangle_config(positions.as_chunks().0, size, fidelity))
+        .flatten()
+        .unwrap_or_else(|| config_in_part_space(&positions, &[], size, fidelity, precision));
+    if fidelity == FIDELITY_TUNABLE && config.data != BOX_BLOB {
+        config.data[11] = (precision * 255.0).round() as u8;
+    }
+    config.set_mass(integrate_closed_mesh_mass_props(&positions, &[]));
+    config
+}
+
 /// Computes `PhysicalConfigData` (`CSGPHS` v8) and `Unscaled*` mass/inertia
 /// properties for a mesh's triangle-list vertex positions at `initial_size` and
 /// `fidelity` (`Enum.CollisionFidelity`).
@@ -1685,29 +1724,12 @@ pub fn build_physical_config(positions: &[Vec3], initial_size: Vec3, fidelity: u
                     ]
                 })
                 .collect();
-            if let Ok(data) = encode_triangles(fidelity, &scaled_tris) {
-                let scaled_flat: Vec<Vec3> = scaled_tris.iter().flatten().copied().collect();
-                let (unscaled_volume, unscaled_cofm, unscaled_vol_inertia_diags, unscaled_vol_inertia_off_diags) =
-                    integrate_closed_mesh_mass_props(&scaled_flat, &[]).unwrap_or_else(|| {
-                        let b = build_box_physical_config(size);
-                        (
-                            b.unscaled_volume,
-                            b.unscaled_cofm,
-                            b.unscaled_vol_inertia_diags,
-                            b.unscaled_vol_inertia_off_diags,
-                        )
-                    });
-                return PhysicalConfig {
-                    data,
-                    unscaled_volume,
-                    unscaled_cofm,
-                    unscaled_vol_inertia_diags,
-                    unscaled_vol_inertia_off_diags,
-                };
+            if let Some(config) = triangle_config(&scaled_tris, size, fidelity) {
+                return config;
             }
         }
     }
-    let Some(unit_hulls) = crate::collision::compute_from_positions(positions, fidelity) else {
+    let Some(unit_hulls) = crate::collision::compute_from_positions(positions, fidelity, 1.0) else {
         return build_box_physical_config(size);
     };
     build_physical_config_from_hulls(&unit_hulls, size, fidelity)
@@ -1879,6 +1901,16 @@ pub fn build_physical_config_in_part_space(
     initial_size: Vec3,
     fidelity: u32,
 ) -> PhysicalConfig {
+    config_in_part_space(positions, indices, initial_size, fidelity, 1.0)
+}
+
+fn config_in_part_space(
+    positions: &[Vec3],
+    indices: &[u32],
+    initial_size: Vec3,
+    fidelity: u32,
+    precision: f32,
+) -> PhysicalConfig {
     let mut lo = Vec3::splat(f32::INFINITY);
     let mut hi = Vec3::splat(f32::NEG_INFINITY);
     for &p in positions {
@@ -1914,7 +1946,7 @@ pub fn build_physical_config_in_part_space(
         &flat_owned
     };
 
-    let Some(unit_hulls) = crate::collision::compute_from_positions(tri_pos, fidelity) else {
+    let Some(unit_hulls) = crate::collision::compute_from_positions(tri_pos, fidelity, precision) else {
         return box_cfg(centre);
     };
     if unit_hulls.is_empty() {
@@ -2303,6 +2335,30 @@ pub(crate) mod tests {
         let Geometry::Pieces(def_p) = decode(&def_cfg.data).unwrap() else { panic!("pieces") };
         assert_eq!(def_p.fidelity, FIDELITY_DEFAULT);
         assert!(def_p.hulls.len() >= 2, "concave L prism should decompose into >= 2 hulls, got {}", def_p.hulls.len());
+    }
+
+    /// As observed in Studio 0.751: an off-centre mesh's hulls stay where the
+    /// mesh has them, and the mass is the mesh's at every fidelity.
+    #[test]
+    fn stored_config_keeps_the_meshs_place_and_mass() {
+        let mut mesh = rustudio_core::mesh::parse(crate::collision::l_prism_obj().as_bytes()).unwrap();
+        let shift = Vec3::new(3.0, -1.0, 0.5);
+        for p in mesh.positions.iter_mut().chain([&mut mesh.min, &mut mesh.max]) {
+            *p += shift;
+        }
+        let size = (mesh.max - mesh.min) * 2.0;
+        let mass = |c: &PhysicalConfig| (c.unscaled_volume, c.unscaled_cofm, c.unscaled_vol_inertia_diags);
+        let first = stored_config(&mesh, size, FIDELITY_DEFAULT, 1.0);
+        for fidelity in [FIDELITY_BOX, FIDELITY_HULL, FIDELITY_PRECISE, FIDELITY_TUNABLE] {
+            let config = stored_config(&mesh, size, fidelity, 1.0);
+            assert_eq!(mass(&config), mass(&first), "fidelity {fidelity}");
+            if fidelity == FIDELITY_BOX {
+                continue;
+            }
+            let Geometry::Pieces(pieces) = decode(&config.data).unwrap() else { panic!("a box at {fidelity}") };
+            let (lo, hi) = pieces.bounds().unwrap();
+            assert!((lo - mesh.min * 2.0).abs().max_element() < 1e-3 && (hi - mesh.max * 2.0).abs().max_element() < 1e-3, "{fidelity}: {lo} {hi}");
+        }
     }
 
     #[test]

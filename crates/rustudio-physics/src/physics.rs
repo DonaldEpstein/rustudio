@@ -340,6 +340,12 @@ fn unscaled_mesh_mass(
     Some(crate::solver::mass::PartMass { mass, com, i: di })
 }
 
+/// The CollisionFidelity set on `r` itself, whatever its stored data says.
+pub(crate) fn set_fidelity(d: &Document, r: Ref) -> u32 {
+    let set = d.dom.get_by_ref(r).and_then(|i| i.properties.get(&rustudio_core::ukey!("CollisionFidelity")));
+    enum_u32(set.cloned()).unwrap_or(crate::collision::FIDELITY_DEFAULT)
+}
+
 /// A Humanoid character's MeshPart Head: mass, centre and inertia of its
 /// collision mesh (cached per mesh and size).
 fn head_mesh_mass(d: &Document, r: Ref, class: &str, s: Vec3, rho: f32) -> Option<PMass> {
@@ -356,7 +362,7 @@ fn head_mesh_mass(d: &Document, r: Ref, class: &str, s: Vec3, rho: f32) -> Optio
         Some(Variant::Content(c)) => c.as_uri().unwrap_or("").to_string(),
         _ => return None,
     };
-    let fid = enum_u32(d.prop(r, "CollisionFidelity")).unwrap_or(crate::collision::FIDELITY_DEFAULT);
+    let fid = set_fidelity(d, r);
     static MESH_MASS_CACHE: std::sync::OnceLock<std::sync::RwLock<HashMap<(String, [u32; 3], u32), (f32, Vec3, Vec3)>>> =
         std::sync::OnceLock::new();
     let cache = MESH_MASS_CACHE.get_or_init(Default::default);
@@ -667,8 +673,6 @@ fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
             Some(Variant::String(s)) => s,
             _ => String::new(),
         };
-        let mut fid = enum_u32(doc.prop(r, "CollisionFidelity"))
-            .unwrap_or(crate::collision::FIDELITY_DEFAULT);
         // Every MeshPart (anchored or moving) collides as Studio's physics
         // does: with the convex pieces stored in its PhysicalConfigData, at
         // the fidelity they were made for (a place file doesn't save
@@ -676,7 +680,7 @@ fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
         // a Box blob is a box and a PreciseConvexDecomposition blob stays
         // precise instead of falling back to coarse Default V-HACD once the
         // render mesh downloads).
-        fid = crate::physics_mesh::fidelity(doc, r).unwrap_or(fid);
+        let fid = crate::physics_mesh::fidelity(doc, r).unwrap_or(crate::collision::FIDELITY_DEFAULT);
         let initial = vec3_of(doc.prop(r, "InitialSize"))
             .or_else(|| vec3_of(doc.prop(r, "MeshSize")))
             .filter(|v| v.max_element() > 0.0)
