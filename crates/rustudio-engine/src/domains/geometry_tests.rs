@@ -306,6 +306,25 @@ print("invalid sources rejected")
     assert!(out.contains("invalid sources rejected"), "{out}");
 }
 
+/// As observed in Studio 0.751.
+#[test]
+fn box_around_an_off_centre_shape_is_a_hull() {
+    const MESH: &str = "rbxtemp://test-geometry-off-centre";
+    rustudio_core::assets::register_generated(MESH, rustudio_physics::collision::l_prism_obj().into_bytes());
+    let out = run(r#"
+local GS, AS = game:GetService("GeometryService"), game:GetService("AssetService")
+local Box = Enum.CollisionFidelity.Box
+local function part(x) local p = Instance.new("Part") p.Anchored = true p.Size = Vector3.new(4, 4, 4) p.Position = Vector3.new(x, 50, 0) p.Parent = workspace return p end
+print("centred", GS:UnionAsync(part(0), {}, { CollisionFidelity = Box })[1].CollisionFidelity.Name)
+local off = GS:UnionAsync(part(0), { part(3) }, { CollisionFidelity = Box })[1]
+print("off centre", off.CollisionFidelity.Name)
+print("mesh", AS:CreateMeshPartAsync(Content.fromUri("rbxtemp://test-geometry-off-centre"), { CollisionFidelity = Box }).CollisionFidelity.Name)
+"#);
+    for want in ["centred Box", "off centre Hull", "mesh Hull"] {
+        assert!(out.contains(want), "missing {want:?} in\n{out}");
+    }
+}
+
 #[test]
 fn mesh_part_and_substitute() {
     let out = run_with(r#"

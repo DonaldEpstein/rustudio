@@ -5403,6 +5403,11 @@ impl Editor {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_in_properties(&mut self, r: Ref, name: &str, value: Variant) {
+        self.apply_prop_edits(&[r], r, vec![Edit::Prop(name.into(), value)]);
+    }
+
     fn apply_prop_edits(&mut self, sel: &[Ref], first: Ref, edits: Vec<Edit>) {
         if edits.is_empty() { return }
         // Record the actual pre-edit view for undo, including an unsaved camera.
@@ -6893,6 +6898,13 @@ fn mesh_id_prop_changes(
                 }
             }
             waiting.push((r, collision));
+        }
+        // The airflow mesh was the old mesh's. Without one it is Automatic,
+        // until the new mesh is known.
+        let precise = Variant::Enum(Enum::from_u32(crate::collision_data::PRECISE_AIRFLOW));
+        if doc.prop(r, "FluidFidelity") == Some(precise.clone()) {
+            changes.push((r, ustr("FluidFidelity"), precise));
+            changes.push((r, ustr("FluidFidelityInternal"), Variant::Enum(Enum::from_u32(0))));
         }
         let reset = reset.into_iter().filter(|name| stored(name));
         changes.extend(reset.filter_map(|name| Some((r, ustr(name), default(name)?))));

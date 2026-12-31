@@ -190,6 +190,19 @@ pub struct Piece {
     pub phys: PhysicalConfig,
 }
 
+impl Piece {
+    /// Its CollisionFidelity when `fid` is asked for: Box around geometry that
+    /// isn't centred reads as Hull.
+    fn collision(&self, fid: &Fid) -> u32 {
+        if fid.collision == physics_mesh::FIDELITY_BOX { self.phys.fidelity() } else { fid.collision }
+    }
+}
+
+/// `src`'s FluidFidelity, with the mesh it stores for it.
+fn airflow_props(d: &Document, src: Ref) -> impl Iterator<Item = (&'static str, Variant)> + '_ {
+    ["FluidFidelity", "FluidFidelityInternal", "AeroMeshData"].into_iter().filter_map(move |k| d.prop(src, k).map(|v| (k, v)))
+}
+
 fn piece_in_str(
     tris: &[([DVec3; 3], [f32; 3])],
     frame: Xform,
@@ -319,10 +332,9 @@ fn build_result_from_snapshot(
         .with_property("UsePartColor", Variant::Bool(false))
         .with_property("SmoothingAngle", Variant::Float32(snap.smoothing_angle))
         .with_property("TriangleCount", Variant::Int32(p.tris as i32))
-        .with_property("CollisionFidelity", Variant::Enum(Enum::from_u32(fid.collision)))
+        .with_property("CollisionFidelity", Variant::Enum(Enum::from_u32(p.collision(fid))))
         .with_property("RenderFidelity", Variant::Enum(Enum::from_u32(fid.render)))
-        .with_property("FluidFidelity", Variant::Enum(Enum::from_u32(fid.fluid)))
-        .with_property("FluidFidelityInternal", Variant::Enum(Enum::from_u32(fid.fluid)));
+        .with_property("FluidFidelity", Variant::Enum(Enum::from_u32(fid.fluid)));
     b = match &p.mesh {
         UnionMeshBlob::SolidMesh(bytes) => {
             b.with_property("SolidMeshHolder", Variant::NetAssetRef(NetAssetRef::new(bytes.clone())))
@@ -883,10 +895,9 @@ fn mesh_part_from_snapshot(lua: &Lua, snap: &MainPropsSnapshot, fid: &Fid, p: Pi
         .with_property("Size", sv.clone())
         .with_property("InitialSize", sv.clone())
         .with_property("MeshSize", sv)
-        .with_property("CollisionFidelity", Variant::Enum(Enum::from_u32(fid.collision)))
+        .with_property("CollisionFidelity", Variant::Enum(Enum::from_u32(p.collision(fid))))
         .with_property("RenderFidelity", Variant::Enum(Enum::from_u32(fid.render)))
         .with_property("FluidFidelity", Variant::Enum(Enum::from_u32(fid.fluid)))
-        .with_property("FluidFidelityInternal", Variant::Enum(Enum::from_u32(fid.fluid)))
         .with_property("MeshId", Variant::ContentId(id.clone().into()))
         .with_property("MeshContent", Variant::Content(rbx_dom_weak::types::Content::from_uri(id)));
     for (k, v) in p.phys.dom_properties() {
@@ -1146,7 +1157,6 @@ const MESH_PROPS: &[&str] = &[
     "UnscaledVolInertiaOffDiags",
     "CollisionFidelity",
     "RenderFidelity",
-    "FluidFidelity",
     "SmoothingAngle",
     "AssetId",
     "ChildData",
@@ -1192,6 +1202,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
                     if let Some(v) = d.prop(src, "Size") {
                         props.push(("Size".into(), v));
                     }
+                    props.extend(airflow_props(d, src).map(|(k, v)| (k.to_string(), v)));
                     (props, None)
                 } else {
                     let (polys, xf) = polys_of(d, src)?;
@@ -1220,6 +1231,13 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
                 store_prop(lua, this, "InitialSize", sv)?;
                 for (k, v) in p.phys.dom_properties() {
                     store_prop(lua, this, k.as_str(), v)?;
+                }
+                // (Its airflow mesh was the old shape's.)
+                let fluid = world(lua)?.d().prop(this, "FluidFidelity");
+                if let Some(precise) = fluid.filter(|v| *v == Variant::Enum(Enum::from_u32(2))) {
+                    store_prop(lua, this, "FluidFidelityInternal", Variant::Enum(Enum::from_u32(0)))?;
+                    store_prop(lua, this, "AeroMeshData", Variant::SharedString(SharedString::new(Vec::new())))?;
+                    store_prop(lua, this, "FluidFidelity", precise)?;
                 }
             }
             Ok(MultiValue::new())
@@ -1255,6 +1273,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
                 ]
                     .into_iter()
                     .filter_map(|k| d.prop(src, k).map(|v| (k, v)))
+                    .chain(airflow_props(d, src))
                     .collect();
                 // Keep MeshId populated alongside MeshContent for URI meshes
                 // (storing MeshContent alone clears legacy MeshId in store_prop),

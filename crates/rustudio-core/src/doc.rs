@@ -1220,6 +1220,9 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool, all: bool) -> 
     let mut mesh_sizes = Vec::new();
     let mut constrained_values: Vec<(Ref, Variant)> = Vec::new();
     let mut saved_twins: Vec<(Ref, Vec<(Ustr, Variant)>)> = Vec::new();
+    // (.rbxl leaves this one out by itself. Its saved name is the alias.)
+    let fluid_key = crate::ukey!("FluidFidelity");
+    let mut fluids = Vec::new();
     let dcv_cls = crate::ukey!("DoubleConstrainedValue");
     let icv_cls = crate::ukey!("IntConstrainedValue");
     let value_upper_key = crate::ukey!("Value");
@@ -1332,6 +1335,9 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool, all: bool) -> 
                 saved_twins.push((cur, twins));
             }
             if xml {
+                if inst.properties.contains_key(&fluid_key) {
+                    fluids.push(cur);
+                }
                 let found = untyped_text(inst);
                 if !found.is_empty() {
                     texts.push((cur, found));
@@ -1366,6 +1372,7 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool, all: bool) -> 
         && mesh_sizes.is_empty()
         && constrained_values.is_empty()
         && saved_twins.is_empty()
+        && fluids.is_empty()
     {
         return None;
     }
@@ -1406,6 +1413,11 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool, all: bool) -> 
             for (name, value) in twins {
                 inst.properties.insert(name, value);
             }
+        }
+    }
+    for r in fluids {
+        if let Some(inst) = map.get(&r).and_then(|&mapped| clean.get_by_ref_mut(mapped)) {
+            inst.properties.remove(&fluid_key);
         }
     }
     for r in physics_data {
@@ -1456,8 +1468,6 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool, all: bool) -> 
         let md2_key = crate::ukey!("MeshData2");
         let holder_key = crate::ukey!("SolidMeshHolder");
         let ff_key = crate::ukey!("FormFactor");
-        let fluid_key = crate::ukey!("FluidFidelity");
-        let fluid_int_key = crate::ukey!("FluidFidelityInternal");
         for r in upgrade_unions {
             let Some(&mapped) = map.get(&r) else { continue };
             let Some(inst) = clean.get_by_ref_mut(mapped) else { continue };
@@ -1499,11 +1509,6 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool, all: bool) -> 
             if !inst.properties.contains_key(&ff_key) {
                 inst.properties
                     .insert(ff_key, Variant::Enum(rbx_dom_weak::types::Enum::from_u32(3)));
-            }
-            if !inst.properties.contains_key(&fluid_int_key) {
-                if let Some(v) = inst.properties.get(&fluid_key).cloned() {
-                    inst.properties.insert(fluid_int_key, v);
-                }
             }
         }
     }
@@ -3218,7 +3223,7 @@ impl Document {
                 if j.filtered[1].is_some() && s == "Tags" {
                     push_slot(&mut j.filtered[1]);
                 }
-                if j.filtered[11].is_some() && matches!(s, "CollisionFidelity" | "CollisionPrecision") {
+                if j.filtered[11].is_some() && matches!(s, "CollisionFidelity" | "CollisionPrecision" | "FluidFidelity") {
                     push_slot(&mut j.filtered[11]);
                 }
                 if j.filtered[3].is_some()
@@ -5460,7 +5465,7 @@ impl Document {
             if let Some(v) = inst.properties.get(&key) {
                 return Some(v.clone());
             }
-            let (fidelity, precision) = crate::collision_data::stored_fidelity(self, inst).unwrap_or_default();
+            let (fidelity, precision) = crate::collision_data::stored_fidelity(self, inst);
             return Some(if key == k_collision_fidelity {
                 Variant::Enum(rbx_dom_weak::types::Enum::from_u32(fidelity))
             } else {
@@ -7835,9 +7840,11 @@ fn property_aliases(
             _ => {}
         }
     }
-    // (as observed in Studio 0.751's files)
+    // (as observed in Studio 0.751's files. UsePreciseGeometry is stored with
+    // its mesh, by the editor: without it a part gets no air force at all.)
     if name == "FluidFidelity" && is_a(class, "TriangleMeshPart") {
-        return vec![("FluidFidelityInternal", value.clone())];
+        let precise = matches!(value, Variant::Enum(e) if e.to_u32() == 2);
+        return if precise { Vec::new() } else { vec![("FluidFidelityInternal", value.clone())] };
     }
     if class == "WeldConstraint" {
         match (name, value) {
@@ -8402,7 +8409,9 @@ mod lighting_time_tests {
                 "ClockTime" => Variant::Float32(14.5),
                 "Health" => Variant::Float32(50.0),
                 "Pitch" => Variant::Float32(2.0),
-                "Style" | "FluidFidelity" => Variant::Enum(Enum::from_u32(2)),
+                "Style" => Variant::Enum(Enum::from_u32(2)),
+                // (UsePreciseGeometry, 2, isn't saved without its mesh.)
+                "FluidFidelity" => Variant::Enum(Enum::from_u32(1)),
                 "Enabled" => Variant::Bool(false),
                 _ => Variant::BrickColor(red),
             };
@@ -8414,6 +8423,26 @@ mod lighting_time_tests {
                 let loaded = Document::from_weak_dom(Document::decode(&d.encode_all(xml).unwrap()).unwrap());
                 let r = loaded.dom.descendants().find(|i| i.class == class).unwrap().referent();
                 assert_eq!(loaded.prop(r, name), Some(value.clone()), "{class}.{name} xml={xml}");
+            }
+        }
+    }
+
+    /// As observed in Studio 0.751, UsePreciseGeometry without its mesh takes
+    /// every air force off a part.
+    #[test]
+    fn precise_airflow_is_not_saved_without_its_mesh() {
+        use rbx_dom_weak::types::Enum;
+        let fluid = |n| Some(Variant::Enum(Enum::from_u32(n)));
+        for class in ["MeshPart", "UnionOperation"] {
+            let mut d = Document::new_place();
+            let ws = d.workspace().unwrap();
+            let r = d.insert(ws, InstanceBuilder::new(class).with_name("P"));
+            d.set_props("Set FluidFidelity", vec![(r, ustr("FluidFidelity"), fluid(2).unwrap())], None);
+            assert_eq!(d.prop(r, "FluidFidelity"), fluid(2));
+            for xml in [false, true] {
+                let saved = Document::from_place_bytes(&d.encode_all(xml).unwrap(), "saved".into()).unwrap();
+                let r = saved.find_named(saved.workspace().unwrap(), "P").unwrap();
+                assert_ne!(saved.prop(r, "FluidFidelity"), fluid(2), "{class} xml={xml}");
             }
         }
     }

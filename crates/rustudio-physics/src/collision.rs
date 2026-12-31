@@ -105,10 +105,69 @@ fn store() -> &'static Store {
 }
 
 /// Pieces of a Tunable part at `precision` (CollisionPrecision, 0 to 1) which
-/// has `full` at 1. An estimate: Studio 0.751 split a sword into 32 pieces at
-/// 1, 14 at 0.75, 5 at 0.5 and one at 0.25, and a comb into 96, 41 and 13.
+/// has `full` at 1, as observed in Studio 0.751: all are joined into one at 0,
+/// and `precision` cubed of those joins are left out.
 fn tunable_pieces(full: usize, precision: f32) -> usize {
-    (full as f32).powf(precision) as usize
+    let joins = full.saturating_sub(1);
+    full - joins.min((joins as f32 * (1.0 - precision.powi(3))).round() as usize)
+}
+
+/// Joins `hulls` two at a time until `count` are left, first those that take
+/// in the least empty space.
+fn join_pieces(hulls: Vec<Vec<Vec3>>, count: usize) -> Vec<Vec<Vec3>> {
+    use rapier3d::parry::shape::Shape;
+    struct Piece {
+        points: Vec<rp::Vector>,
+        volume: f32,
+        lo: rp::Vector,
+        hi: rp::Vector,
+    }
+    struct Join {
+        of: [usize; 2],
+        filled: f32,
+        piece: Piece,
+    }
+    let piece = |points: Vec<rp::Vector>| {
+        let hull = convex_piece(&points)?;
+        let aabb = hull.local_aabb();
+        Some(Piece { volume: hull.mass_properties(1.0).mass(), points: hull.points().to_vec(), lo: aabb.mins, hi: aabb.maxs })
+    };
+    let mut left = hulls.len();
+    let mut pieces: Vec<Option<Piece>> =
+        hulls.iter().map(|h| piece(h.iter().map(|p| rp::Vector::new(p.x, p.y, p.z)).collect())).collect();
+    if left <= count || pieces.iter().any(Option::is_none) {
+        return hulls;
+    }
+    let join = |pieces: &[Option<Piece>], a: usize, b: usize, apart: bool| {
+        let (p, q) = (pieces[a].as_ref()?, pieces[b].as_ref()?);
+        const NEAR: f32 = 1e-3;
+        let near = |k: usize| p.lo[k] <= q.hi[k] + NEAR && q.lo[k] <= p.hi[k] + NEAR;
+        if !apart && !(0..3).all(near) {
+            return None;
+        }
+        let joined = piece(p.points.iter().chain(&q.points).copied().collect())?;
+        Some(Join { of: [a, b], filled: joined.volume - p.volume - q.volume, piece: joined })
+    };
+    let all = |pieces: &[Option<Piece>], apart: bool| -> Vec<Join> {
+        (0..pieces.len()).flat_map(|b| (0..b).map(move |a| (a, b))).filter_map(|(a, b)| join(pieces, a, b, apart)).collect()
+    };
+    let mut joins = all(&pieces, false);
+    while left > count {
+        if joins.is_empty() {
+            joins = all(&pieces, true);
+        }
+        let Some(best) = (0..joins.len()).min_by(|&i, &j| joins[i].filled.total_cmp(&joins[j].filled)) else { break };
+        let Join { of, piece, .. } = joins.swap_remove(best);
+        joins.retain(|j| !j.of.iter().any(|k| of.contains(k)));
+        for k in of {
+            pieces[k] = None;
+        }
+        pieces.push(Some(piece));
+        let new = pieces.len() - 1;
+        joins.extend((0..new).filter_map(|k| join(&pieces, k, new, false)));
+        left -= 1;
+    }
+    pieces.into_iter().flatten().map(|p| p.points.iter().map(|v| Vec3::new(v.x, v.y, v.z)).collect()).collect()
 }
 
 /// V-HACD settings for a fidelity: concavity 0.01 from Studio's HACD flags;
@@ -365,9 +424,9 @@ fn decompose_geometry(
         return Some(vec![verts.iter().map(|v| Vec3::new(v.x, v.y, v.z)).collect()]);
     }
     let whole = || vec![verts.iter().map(|v| Vec3::new(v.x, v.y, v.z)).collect::<Vec<_>>()];
-    let pieces = |params: VHACDParameters| {
+    let pieces = || {
         let decomposed = rustudio_core::crash::recoverable(|| {
-            let decomp = VHACD::decompose(&params, verts, faces, true);
+            let decomp = VHACD::decompose(&params(fidelity), verts, faces, true);
             decomp
                 .compute_exact_convex_hulls(verts, faces)
                 .into_iter()
@@ -387,16 +446,10 @@ fn decompose_geometry(
             }
         }
     };
-    let mut hulls = if fidelity == FIDELITY_HULL { whole() } else { pieces(params(fidelity)) };
+    let mut hulls = if fidelity == FIDELITY_HULL { whole() } else { pieces() };
     if fidelity == FIDELITY_TUNABLE {
-        let most = tunable_pieces(hulls.len(), precision);
-        if most <= 1 {
-            hulls = whole();
-        } else if most < hulls.len() {
-            // (V-HACD splits once more than the count needs, for a merge it
-            // doesn't do here: it can return twice as many.)
-            hulls = pieces(VHACDParameters { max_convex_hulls: most.div_ceil(2) as u32, ..params(fidelity) });
-        }
+        let count = tunable_pieces(hulls.len(), precision);
+        hulls = if count <= 1 { whole() } else { join_pieces(hulls, count) };
     }
     (!hulls.is_empty()).then_some(hulls)
 }
@@ -804,6 +857,44 @@ pub fn l_prism_obj() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As observed in Studio 0.751, for a sword, a room, a table, a ring, an L
+    /// and a comb.
+    #[test]
+    fn a_precision_leaves_as_many_pieces_as_in_studio() {
+        for (full, at_eighths) in [
+            (32, [1, 1, 1, 3, 5, 9, 14, 22, 32]),
+            (8, [1, 1, 1, 1, 2, 3, 4, 6, 8]),
+            (3, [1, 1, 1, 1, 1, 1, 2, 2, 3]),
+            (4, [1, 1, 1, 1, 1, 2, 2, 3, 4]),
+            (2, [1, 1, 1, 1, 1, 1, 1, 2, 2]),
+        ] {
+            let steps = std::array::from_fn(|i| (i as f32 / 8.0 * 255.0).round() / 255.0);
+            assert_eq!(steps.map(|p| tunable_pieces(full, p)), at_eighths, "{full}");
+        }
+        assert_eq!([0.5, 0.75].map(|p| tunable_pieces(96, p)), [13, 41]);
+    }
+
+    /// A row of cubes with a gap in the middle: joining goes on across it, but
+    /// only once every touching pair is one.
+    #[test]
+    fn pieces_join_where_the_least_is_filled_in() {
+        let cube = |x: f32| -> Vec<Vec3> {
+            (0..8).map(|i| Vec3::new(x + (i & 1) as f32, (i >> 1 & 1) as f32, (i >> 2) as f32)).collect()
+        };
+        let row: Vec<_> = [0.0, 1.0, 5.0, 6.0].map(cube).into();
+        let spans = |count: usize| {
+            let mut spans: Vec<_> = join_pieces(row.clone(), count)
+                .iter()
+                .map(|h| h.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p.x), hi.max(p.x))))
+                .collect();
+            spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+            spans
+        };
+        assert_eq!(spans(4).len(), 4);
+        assert_eq!(spans(2), [(0.0, 2.0), (5.0, 7.0)]);
+        assert_eq!(spans(1), [(0.0, 7.0)]);
+    }
 
     #[test]
     fn collision_cache_bounds_writes_and_rejects_corrupt_entries() {

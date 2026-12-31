@@ -13574,7 +13574,10 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                     })
                     .flatten()
             } else if coll_fid == rustudio_physics::physics_mesh::FIDELITY_BOX {
-                Some(rustudio_physics::physics_mesh::build_box_physical_config(size))
+                Some(match &parsed_mesh {
+                    Some(m) => rustudio_physics::physics_mesh::stored_config(m, size, coll_fid, 1.0),
+                    None => rustudio_physics::physics_mesh::build_box_physical_config(size),
+                })
             } else {
                 // On single-threaded wasm32, bake fast single-hull PhysicalConfigData
                 // inline, but skip slow V-HACD for Default/Precise so anchored parts
@@ -13612,6 +13615,11 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                         }
                     })
                     .flatten()
+            };
+            // (Box around a mesh that isn't centred reads as Hull.)
+            let collision = match &physical_config {
+                Some(config) if collision == Some(rustudio_physics::physics_mesh::FIDELITY_BOX) => Some(config.fidelity()),
+                _ => collision,
             };
             let skinned = match &editable_src {
                 Some(c) => super::editable::content_skinned(c),
@@ -16982,7 +16990,7 @@ end
     #[test]
     fn create_mesh_part_async_writes_mesh_content_and_physical_config_data() {
         use rustudio_physics::physics_mesh::{
-            self, Geometry, FIDELITY_BOX, FIDELITY_DEFAULT, FIDELITY_HULL, FIDELITY_PRECISE,
+            self, Geometry, FIDELITY_DEFAULT, FIDELITY_HULL, FIDELITY_PRECISE,
         };
 
         let mesh_id = "rbxtemp://test-create-meshpart-lprism";
@@ -17040,7 +17048,8 @@ end
 
         let ws = w.d().workspace().unwrap();
         for (name, expected_fid) in [
-            ("MP_Box", FIDELITY_BOX),
+            // (The mesh isn't centred: Studio 0.751 puts the box around it.)
+            ("MP_Box", FIDELITY_HULL),
             ("MP_Hull", FIDELITY_HULL),
             ("MP_Default", FIDELITY_DEFAULT),
             ("MP_Precise", FIDELITY_PRECISE),
@@ -17065,18 +17074,14 @@ end
                 panic!("{name} missing PhysicalConfigData");
             };
             let decoded = physics_mesh::decode(ss.data()).expect("decode CSGPHS v8");
-            if expected_fid == FIDELITY_BOX {
-                assert!(matches!(decoded, Geometry::Block), "{name} should encode Block");
+            let Geometry::Pieces(p) = decoded else {
+                panic!("{name} expected Pieces");
+            };
+            assert_eq!(p.fidelity, expected_fid, "{name} fidelity");
+            if expected_fid == FIDELITY_HULL {
+                assert_eq!((p.hulls.len(), p.hulls[0].points.len() == 8), (1, name == "MP_Box"), "{name}");
             } else {
-                let Geometry::Pieces(p) = decoded else {
-                    panic!("{name} expected Pieces");
-                };
-                assert_eq!(p.fidelity, expected_fid, "{name} fidelity");
-                if expected_fid == FIDELITY_HULL {
-                    assert_eq!(p.hulls.len(), 1);
-                } else {
-                    assert!(p.hulls.len() >= 2, "{name} expected >= 2 hulls, got {}", p.hulls.len());
-                }
+                assert!(p.hulls.len() >= 2, "{name} expected >= 2 hulls, got {}", p.hulls.len());
             }
             assert!(matches!(
                 inst.properties.get(&ustr("UnscaledVolume")),

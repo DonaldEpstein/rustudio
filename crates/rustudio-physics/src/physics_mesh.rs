@@ -550,10 +550,12 @@ pub fn of_part(d: &Document, r: Ref) -> Option<Geometry> {
         _ => &[],
     };
     if data.is_empty() {
-        // Not stored: the class default, a box. Stored empty: no data.
+        // Not stored: the class default, a box. Stored empty: a box too (as
+        // observed in Studio 0.751), unless a set CollisionFidelity still
+        // waits for its data.
         return match d.prop(r, "PhysicalConfigData")? {
             Variant::SharedString(s) if !s.data().is_empty() => Some(Geometry::Block),
-            _ => None,
+            _ => (!inst.properties.contains_key(&rustudio_core::ukey!("CollisionFidelity"))).then_some(Geometry::Block),
         };
     }
     let mut reg = registry().lock().ok()?;
@@ -1124,6 +1126,11 @@ impl PhysicalConfig {
         }
     }
 
+    /// The CollisionFidelity Roblox reads from this data.
+    pub fn fidelity(&self) -> u32 {
+        rustudio_core::collision_data::read(&self.data).map_or(FIDELITY_BOX, |(fidelity, _)| fidelity)
+    }
+
     /// Returns the 5 DOM property pairs (`PhysicalConfigData` + `Unscaled*`).
     pub fn dom_properties(&self) -> [(rbx_dom_weak::Ustr, Variant); 5] {
         [
@@ -1172,6 +1179,23 @@ pub fn build_box_physical_config(initial_size: Vec3) -> PhysicalConfig {
         unscaled_vol_inertia_diags: diags,
         unscaled_vol_inertia_off_diags: Vec3::ZERO,
     }
+}
+
+/// `CollisionFidelity.Box` of a part of `initial_size` whose mesh reaches from
+/// `lo` to `hi`. As observed in Studio 0.751, a mesh that isn't centred on its
+/// part gets a box around the mesh, stored as (and from then on) a Hull.
+pub fn box_config(lo: Vec3, hi: Vec3, initial_size: Vec3) -> PhysicalConfig {
+    let mut config = build_box_physical_config(initial_size);
+    let centre = (lo + hi) * 0.5;
+    let off = centre.length_squared();
+    if off > 1e-5 * (1.0 + off) {
+        let corners = (0..8).map(|i| Vec3::select(glam::BVec3::new(i & 1 != 0, i & 2 != 0, i & 4 != 0), hi, lo)).collect();
+        if let Ok(data) = encode_hulls(FIDELITY_HULL, &[corners]) {
+            config.data = data;
+            config.unscaled_cofm = centre;
+        }
+    }
+    config
 }
 
 struct CanonicalHull {
@@ -1433,7 +1457,8 @@ pub fn encode_hulls(fidelity: u32, hulls: &[Vec<Vec3>]) -> Result<Vec<u8>, Strin
     let mut blob = Vec::with_capacity(12 + compressed.len());
     blob.extend_from_slice(b"CSGPHS");
     blob.extend_from_slice(&8u32.to_le_bytes());
-    blob.extend_from_slice(&[geometry_type(fidelity), 0]);
+    // (`hulls` are all the pieces: precision 1.)
+    blob.extend_from_slice(&[geometry_type(fidelity), if fidelity == FIDELITY_TUNABLE { 255 } else { 0 }]);
     blob.extend_from_slice(&compressed);
     Ok(blob)
 }
@@ -1687,9 +1712,6 @@ pub fn stored_config(mesh: &rustudio_core::mesh::MeshData, size: Vec3, fidelity:
         .then(|| triangle_config(positions.as_chunks().0, size, fidelity))
         .flatten()
         .unwrap_or_else(|| config_in_part_space(&positions, &[], size, fidelity, precision));
-    if fidelity == FIDELITY_TUNABLE && config.data != BOX_BLOB {
-        config.data[11] = (precision * 255.0).round() as u8;
-    }
     config.set_mass(integrate_closed_mesh_mass_props(&positions, &[]));
     config
 }
@@ -1929,8 +1951,11 @@ fn config_in_part_space(
         b.unscaled_cofm = c;
         b
     };
-    if fidelity == FIDELITY_BOX || positions.len() < 3 {
+    if positions.len() < 3 {
         return box_cfg(centre);
+    }
+    if fidelity == FIDELITY_BOX {
+        return box_config(lo, hi, initial_size);
     }
 
     // Build flat triangle positions when indexed so `collision::compute_from_positions`
@@ -1956,9 +1981,12 @@ fn config_in_part_space(
         .iter()
         .map(|pts| pts.iter().map(|&u| u * ext + centre).collect())
         .collect();
-    let Ok(data) = encode_hulls(fidelity, &part_hulls) else {
+    let Ok(mut data) = encode_hulls(fidelity, &part_hulls) else {
         return box_cfg(centre);
     };
+    if fidelity == FIDELITY_TUNABLE {
+        data[11] = (precision * 255.0).round() as u8;
+    }
 
     let (unscaled_volume, unscaled_cofm, unscaled_vol_inertia_diags, unscaled_vol_inertia_off_diags) =
         if fidelity == FIDELITY_HULL {
@@ -2352,12 +2380,30 @@ pub(crate) mod tests {
         for fidelity in [FIDELITY_BOX, FIDELITY_HULL, FIDELITY_PRECISE, FIDELITY_TUNABLE] {
             let config = stored_config(&mesh, size, fidelity, 1.0);
             assert_eq!(mass(&config), mass(&first), "fidelity {fidelity}");
-            if fidelity == FIDELITY_BOX {
-                continue;
-            }
+            // (Box: a box around the mesh, not the part's.)
+            let read = if fidelity == FIDELITY_BOX { FIDELITY_HULL } else { fidelity };
+            assert_eq!(config.fidelity(), read);
             let Geometry::Pieces(pieces) = decode(&config.data).unwrap() else { panic!("a box at {fidelity}") };
             let (lo, hi) = pieces.bounds().unwrap();
             assert!((lo - mesh.min * 2.0).abs().max_element() < 1e-3 && (hi - mesh.max * 2.0).abs().max_element() < 1e-3, "{fidelity}: {lo} {hi}");
+        }
+    }
+
+    /// The limit up to which Studio 0.751 takes a mesh for centred.
+    #[test]
+    fn a_box_is_the_parts_own_up_to_a_small_offset() {
+        let half = Vec3::new(1.0, 2.0, 3.0);
+        for (offset, fidelity) in [(0.0, FIDELITY_BOX), (0.0031, FIDELITY_BOX), (0.0033, FIDELITY_HULL), (5.0, FIDELITY_HULL)] {
+            for axis in [Vec3::X, Vec3::NEG_Y, Vec3::Z] {
+                let centre = axis * offset;
+                let config = box_config(centre - half, centre + half, half * 2.0);
+                assert_eq!(config.fidelity(), fidelity, "{centre}");
+                if let Geometry::Pieces(pieces) = decode(&config.data).unwrap() {
+                    let (lo, hi) = pieces.bounds().unwrap();
+                    assert!(lo.abs_diff_eq(centre - half, 1e-5) && hi.abs_diff_eq(centre + half, 1e-5), "{lo} {hi}");
+                    assert_eq!((pieces.hulls.len(), pieces.hulls[0].points.len()), (1, 8));
+                }
+            }
         }
     }
 

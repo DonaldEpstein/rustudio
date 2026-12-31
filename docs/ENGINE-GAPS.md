@@ -619,8 +619,9 @@ What still differs, as observed in Studio 0.751:
 ## Collision data made in the editor (Studio 0.751)
 
 Setting CollisionFidelity or CollisionPrecision makes a part's PhysicalConfigData
-again, which is all that files, Team Create and the game have of them. What still
-differs from the data Studio 0.751 makes:
+again, which is all that files, Team Create and the game have of them. FluidFidelity
+UsePreciseGeometry is stored together with its AeroMeshData. What still differs from
+the data Studio 0.751 makes:
 
 - **The pieces.** Studio splits meshes in its own way, so Default,
   PreciseConvexDecomposition and Tunable have other pieces than here, though close
@@ -628,7 +629,7 @@ differs from the data Studio 0.751 makes:
 - **Tunable's first precision.** Here it is 1. Studio starts most parts at 1 too, but
   gives some a lower value that depends on their size. How many pieces a precision
   below 1 leaves is an estimate.
-- **Box on a mesh that isn't centred.** Studio stores a box around the mesh, which
-  then reads as Hull. Here it stays Box, around the part.
-- **FluidFidelity UsePreciseGeometry.** The value is saved, but not the
-  AeroMeshData that Studio makes for it.
+- **Faces inside a mesh** stay in AeroMeshData. Studio leaves out those that no air
+  reaches, so such a mesh can get another air force.
+- **UsePreciseGeometry without its mesh.** When the mesh can't be loaded, the value
+  goes back to what it was. Studio keeps it, and the part then gets no air force.

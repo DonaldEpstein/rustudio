@@ -824,11 +824,10 @@ mod tests {
             Some(Geometry::Block) => 0,
             None => panic!("no geometry"),
         };
-        // Without any data: its class's box, or its render mesh (None) when
-        // the file says there is none.
-        assert_eq!(hulls(&doc), 0);
+        // Without any data, or with empty data, it is a box.
+        assert_eq!((hulls(&doc), fidelity(&doc, union)), (0, Some(FIDELITY_BOX)));
         set(&mut doc, "PhysicalConfigData", SharedString::new(Vec::new()).into());
-        assert!(of_part(&doc, union).is_none());
+        assert_eq!((hulls(&doc), fidelity(&doc, union)), (0, Some(FIDELITY_BOX)));
         set(&mut doc, "PhysicsData", BinaryString::from(plain(5, 0, &[cube(), slab()])).into());
         assert_eq!((hulls(&doc), fidelity(&doc, union)), (2, Some(FIDELITY_DEFAULT)));
 

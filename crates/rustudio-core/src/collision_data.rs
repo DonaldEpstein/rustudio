@@ -1,5 +1,6 @@
 //! What a MeshPart's or union's stored collision data (`CSGPHS`, laid out in
-//! rustudio-physics/src/csgphs.rs) says about its fidelity.
+//! rustudio-physics/src/csgphs.rs) says about its fidelity, and the mesh it
+//! stores for FluidFidelity.UsePreciseGeometry.
 //!
 //! CollisionFidelity and CollisionPrecision are in no file, and Studio 0.751
 //! ignores a CollisionFidelity in one: both are read from this data.
@@ -8,6 +9,7 @@ use rbx_dom_weak::types::Variant;
 use rbx_dom_weak::Instance;
 
 use crate::doc::Document;
+use crate::mesh::MeshData;
 
 const DEFAULT: u32 = 0;
 const HULL: u32 = 1;
@@ -45,7 +47,7 @@ fn is_one_hull(hulls: &[u8]) -> bool {
 }
 
 /// Enum.CollisionFidelity and CollisionPrecision (0 but for Tunable) of `blob`.
-fn read(blob: &[u8]) -> Option<(u32, f32)> {
+pub fn read(blob: &[u8]) -> Option<(u32, f32)> {
     let rest = blob.strip_prefix(b"CSGPHS")?;
     let (version, rest) = (u32_at(rest, 0)?, &rest[4..]);
     // Before version 7 the hull count told a Hull from a decomposition.
@@ -65,10 +67,10 @@ fn read(blob: &[u8]) -> Option<(u32, f32)> {
 }
 
 /// The CollisionFidelity and CollisionPrecision `inst`'s data was made for.
-/// Without any data it is a box; None when the data is stored empty.
-pub fn stored_fidelity(doc: &Document, inst: &Instance) -> Option<(u32, f32)> {
+/// Without any data, or with empty data, it is a box.
+pub fn stored_fidelity(doc: &Document, inst: &Instance) -> (u32, f32) {
     let config = match inst.properties.get(&crate::ukey!("PhysicalConfigData")) {
-        Some(Variant::SharedString(s)) => Some(s.data()),
+        Some(Variant::SharedString(s)) => Some(s.data()).filter(|data| !data.is_empty()),
         _ => None,
     };
     // Older files: PhysicsData, itself or a key.
@@ -76,12 +78,41 @@ pub fn stored_fidelity(doc: &Document, inst: &Instance) -> Option<(u32, f32)> {
         Some(Variant::BinaryString(b)) => Some(b.as_ref()).filter(|b: &&[u8]| !b.is_empty()),
         _ => None,
     };
-    let said = match config.filter(|data| !data.is_empty()).or_else(old) {
+    let said = match config.or_else(old) {
         Some(key) if key.starts_with(b"CSGK") => crate::mesh::csg_dictionary_blob(doc, key).and_then(|data| read(&data)),
         Some(data) => read(data),
-        None if config.is_some() => return None,
         None => None,
     };
     // (Data that can't be read is a box too.)
-    Some(said.unwrap_or((BOX, 0.0)))
+    said.unwrap_or((BOX, 0.0))
+}
+
+/// The AeroMeshData of a part with this mesh, as observed in Studio 0.751: u32
+/// 1, a count and the corners as f32, a count and the triangles as u32, in the
+/// mesh's own coordinates. A union has one corner per place, a MeshPart those
+/// of its mesh file (split where the normal or texture changes), and the air
+/// force depends on it a little. `size`: the part's InitialSize.
+pub fn airflow_mesh(mesh: &MeshData, size: glam::Vec3, union: bool) -> Vec<u8> {
+    let scale = size / (mesh.max - mesh.min).max(glam::Vec3::splat(1e-5));
+    let mut index = std::collections::HashMap::new();
+    let (mut corners, mut triangles) = (Vec::new(), Vec::new());
+    for (n, triangle) in mesh.positions.as_chunks::<3>().0.iter().enumerate() {
+        let t = [0, 1, 2].map(|k| {
+            // (+ 0.0: -0 is the same place.)
+            let p = (triangle[k] * scale + 0.0).to_array().map(f32::to_bits);
+            let look = (!union).then(|| {
+                let normal = mesh.normals.get(n * 3 + k).map(|v| v.to_array().map(f32::to_bits));
+                (normal, mesh.uvs.get(n * 3 + k).map(|v| v.to_array().map(f32::to_bits)))
+            });
+            *index.entry((p, look)).or_insert_with(|| {
+                corners.extend(p);
+                corners.len() as u32 / 3 - 1
+            })
+        });
+        if t[0] != t[1] && t[1] != t[2] && t[2] != t[0] {
+            triangles.extend(t);
+        }
+    }
+    let counted = |numbers: Vec<u32>| std::iter::once(numbers.len() as u32).chain(numbers);
+    std::iter::once(1).chain(counted(corners)).chain(counted(triangles)).flat_map(u32::to_le_bytes).collect()
 }

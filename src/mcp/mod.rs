@@ -1398,6 +1398,56 @@ mod tests {
         assert_eq!(call(ed, &ctx, "run_luau", json!({ "code": read })).unwrap()["returned"], json!(["Default", "Automatic"]));
     }
 
+    /// A script's UsePreciseGeometry is saved with its mesh, and its Box on a
+    /// mesh that isn't centred goes around that mesh.
+    #[test]
+    fn a_script_sets_values_that_need_the_mesh() {
+        use rbx_dom_weak::types::{ContentId, Enum, Variant};
+        use rbx_dom_weak::InstanceBuilder;
+        const MESH: &str = "rbxtemp://test-mcp-off-centre";
+        rustudio_core::assets::register_generated(MESH, rustudio_physics::collision::l_prism_obj().into_bytes());
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let ed = &mut app.ed;
+        ed.settle_collision_data(true);
+        let ws = ed.game.doc.workspace().unwrap();
+        let part = InstanceBuilder::new("MeshPart").with_name("M").with_property("MeshId", Variant::ContentId(ContentId::from(MESH)));
+        ed.game.doc.insert(ws, part);
+        // (Without data it reads as Box: setting Box then changes nothing.)
+        let set = "workspace.M.CollisionFidelity = Enum.CollisionFidelity.Default workspace.M.CollisionFidelity = Enum.CollisionFidelity.Box
+            workspace.M.FluidFidelity = Enum.FluidFidelity.UsePreciseGeometry";
+        call(ed, &ctx, "run_luau", json!({ "code": set })).unwrap();
+        ed.settle_collision_data(true);
+        let read = "return workspace.M.CollisionFidelity.Name, workspace.M.FluidFidelity.Name";
+        assert_eq!(call(ed, &ctx, "run_luau", json!({ "code": read })).unwrap()["returned"], json!(["Hull", "UsePreciseGeometry"]));
+        for xml in [false, true] {
+            let saved = rustudio_core::doc::Document::from_place_bytes(&ed.game.doc.encode_all(xml).unwrap(), "saved".into()).unwrap();
+            let m = saved.find_named(saved.workspace().unwrap(), "M").unwrap();
+            let of = |value| Some(Variant::Enum(Enum::from_u32(value)));
+            assert_eq!((saved.prop(m, "CollisionFidelity"), saved.prop(m, "FluidFidelity")), (of(1), of(2)), "xml: {xml}");
+            assert!(matches!(saved.prop(m, "AeroMeshData"), Some(Variant::SharedString(s)) if !s.data().is_empty()), "xml: {xml}");
+        }
+
+        // What copies a part's mesh copies its FluidFidelity with it.
+        let copy = "local function part() local p = Instance.new('Part') p.Parent = workspace return p end
+            local M = workspace.M
+            local C, D, U, V = M:Clone(), Instance.new('MeshPart'), part():UnionAsync({}), part():UnionAsync({})
+            C.Name, D.Name, U.Name, V.Name = 'C', 'D', 'U', 'V'
+            C.Parent, D.Parent, U.Parent, V.Parent = workspace, workspace, workspace, workspace
+            C.FluidFidelity, U.FluidFidelity = Enum.FluidFidelity.Automatic, Enum.FluidFidelity.UsePreciseGeometry
+            D:ApplyMesh(M) M:ApplyMesh(C)
+            V:SubstituteGeometry(U)";
+        call(ed, &ctx, "run_luau", json!({ "code": copy })).unwrap();
+        ed.settle_collision_data(true);
+        for (name, precise) in [("M", false), ("C", false), ("D", true), ("U", true), ("V", true)] {
+            let doc = &ed.game.doc;
+            let r = doc.find_named(ws, name).unwrap();
+            let mesh = matches!(doc.prop(r, "AeroMeshData"), Some(Variant::SharedString(s)) if !s.data().is_empty());
+            let value = Some(Variant::Enum(Enum::from_u32(if precise { 2 } else { 0 })));
+            assert_eq!((doc.prop(r, "FluidFidelity"), mesh), (value, precise), "{name}");
+        }
+    }
+
     #[test]
     fn luau_adds_one_undo_step_and_none_when_it_only_reads() {
         use rbx_dom_weak::types::Variant;
