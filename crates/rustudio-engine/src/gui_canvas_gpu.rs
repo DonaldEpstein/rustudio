@@ -1111,6 +1111,43 @@ mod tests {
         assert!(target.job.dirty.load(Ordering::Acquire), "dirty child forces parent re-composite");
     }
 
+    /// A world GUI's upload may be the first one of the font atlas, or one in
+    /// which it grew. The new glyphs of later frames are then in the bounds of
+    /// the texture as egui knows it.
+    #[test]
+    fn egui_knows_the_size_of_a_font_atlas_uploaded_during_the_frame() {
+        let ctx = egui::Context::default();
+        let frame = |upload: bool, lay_out: &dyn Fn(&mut egui::epaint::text::FontsView<'_>)| {
+            let input = egui::RawInput { max_texture_side: Some(8192), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.ctx().fonts_mut(lay_out);
+                if upload {
+                    ui.ctx().take_font_image_delta().expect("new glyphs");
+                }
+            });
+            out.textures_delta.clear();
+            let known = ctx.tex_manager().read().meta(egui::TextureId::default()).unwrap().size;
+            assert_eq!(known, ctx.fonts(|f| f.font_image_size()));
+            known
+        };
+        let text = |f: &mut egui::epaint::text::FontsView<'_>, text: &str, px: f32| {
+            f.layout_no_wrap(text.into(), egui::FontId::proportional(px), Color32::WHITE);
+        };
+        let first = frame(true, &|f| text(f, "0", 20.0));
+        assert_eq!(frame(false, &|f| text(f, "1", 20.0)), first);
+        let grown = frame(true, &|f| {
+            let start = f.font_image_size();
+            for px in 600..700 {
+                if f.font_image_size() != start {
+                    break;
+                }
+                text(f, "0123456789", px as f32);
+            }
+        });
+        assert!(grown[1] > first[1], "the atlas grew: {first:?}, {grown:?}");
+        assert_eq!(frame(false, &|f| text(f, "abc", 600.0)), grown);
+    }
+
     /// A world GUI is drawn before the frame's end uploads egui's textures:
     /// every glyph its text uses, at a size drawn for the first time too,
     /// must be on the GPU as soon as the GUIs are laid out. Uploaded once:

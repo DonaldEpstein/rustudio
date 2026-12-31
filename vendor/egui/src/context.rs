@@ -804,11 +804,10 @@ impl Context {
                 return None;
             }
             let delta = ctx.take_font_image_delta()?;
-            if delta.is_whole() {
-                // (the empty image the texture was allocated with, on the
-                // first frame, must not follow it)
-                ctx.tex_manager.0.write().forget_pending(TextureId::default());
-            }
+            // (later partial changes are checked against the size this gives
+            // the texture; and the empty image it was allocated with, on the
+            // first frame, must not follow)
+            ctx.tex_manager.0.write().set_uploaded(TextureId::default(), &delta);
             Some(delta)
         })
     }

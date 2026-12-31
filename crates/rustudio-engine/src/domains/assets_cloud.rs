@@ -671,9 +671,6 @@ mod tests {
     use super::*;
     use rustudio_core::doc::Document;
     use rbx_dom_weak::InstanceBuilder;
-    /// The preload tests one at a time: RequestQueueSize counts every
-    /// content loading in the process, a held download included.
-    static PRELOADS: Mutex<()> = Mutex::new(());
     #[test]
     fn realtime_class_access_matches_studio(){
         let mut d=Document::new_place();
@@ -722,7 +719,6 @@ print('package-link-ok')
     #[test]
     fn preload_async_times_out_instead_of_holding_the_script() {
         use rustudio_core::assets::{hold_download, AssetRef};
-        let _one_at_a_time = PRELOADS.lock().unwrap_or_else(|e| e.into_inner());
         // (the deadline is read when the call starts; other tests' preloads
         // of generated content finish before any deadline)
         std::env::set_var("RUSTUDIO_PRELOAD_DEADLINE", "0.2");
@@ -771,7 +767,11 @@ print('preload-timed-out')
 
     #[test]
     fn assets_cloud_material_and_preload() {
-        let _one_at_a_time = PRELOADS.lock().unwrap_or_else(|e| e.into_inner());
+        // (RequestQueueSize counts what the whole process is loading, other
+        // tests' downloads too)
+        if !rustudio_core::test_files::own_process("runtime::domains::assets_cloud::tests::assets_cloud_material_and_preload") {
+            return;
+        }
         let mut d = Document::new_place();
         let parent = d
             .find_child(d.dom.root_ref(), "ServerScriptService")
