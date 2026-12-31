@@ -11954,6 +11954,161 @@ mod tests {
         );
     }
 
+    /// A MeshPart of these boxes (lowest and highest corner), each a piece of its own.
+    fn of_boxes(name: &str, boxes: &[(Vec3, Vec3)], at: Vec3, turn: Quat, density: f32) -> InstanceBuilder {
+        let (lo, hi) = boxes.iter().fold((Vec3::MAX, Vec3::MIN), |(l, h), b| (l.min(b.0), h.max(b.1)));
+        let (size, centre) = (hi - lo, (lo + hi) * 0.5);
+        let pieces: Vec<Vec<Vec3>> = boxes
+            .iter()
+            .map(|(l, h)| (0..8).map(|c| (Vec3::new([l.x, h.x][c & 1], [l.y, h.y][c >> 1 & 1], [l.z, h.z][c >> 2]) - centre) / size).collect())
+            .collect();
+        let config = crate::physics_mesh::build_physical_config_from_hulls(&pieces, size, crate::physics_mesh::FIDELITY_DEFAULT);
+        let v = Vector3::new(size.x, size.y, size.z);
+        let heavy = rbx_dom_weak::types::CustomPhysicalProperties::new(density, 0.3, 0.5, 1.0, 1.0, 1.0);
+        let mut mesh = InstanceBuilder::new("MeshPart")
+            .with_name(name)
+            .with_property("Size", v)
+            .with_property("InitialSize", v)
+            .with_property("CFrame", Xform { pos: at, rot: Mat3::from_quat(turn) }.to_cframe())
+            .with_property("CustomPhysicalProperties", rbx_dom_weak::types::PhysicalProperties::Custom(heavy))
+            .with_property("MeshId", rbx_dom_weak::types::ContentId::from(format!("rbxtemp://rustudio/test/{name}")));
+        for (k, x) in config.dom_properties() {
+            mesh = mesh.with_property(k, x);
+        }
+        mesh
+    }
+
+    /// A comb of 13 pieces lying on the floor has four contact points, and stops after a turn of
+    /// about 400 degrees when it starts at 12 rad/s, as observed in Studio 0.751. (With every
+    /// piece's points it turned about 700.)
+    #[test]
+    fn a_part_of_many_pieces_turns_on_four_points() {
+        if crate::solver::kind() == crate::solver::SolverKind::Rapier {
+            return;
+        }
+        let mut comb = vec![(Vec3::new(-12.0, 0.0, 0.0), Vec3::new(12.0, 1.0, 2.0))];
+        comb.extend((0..12).map(|i| (Vec3::new(2.0 * i as f32 - 12.0, 1.0, 0.0), Vec3::new(2.0 * i as f32 - 11.0, 5.0, 2.0))));
+        let (starts, mut sum) = ([0.1f32, 0.4, 0.7, 1.1, 1.4, 1.8, 2.2, 2.6], 0.0);
+        for start in starts {
+            let lying = Quat::from_rotation_y(start) * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+            let (mut doc, mut p) = hum_world(vec![of_boxes("Comb", &comb, Vec3::new(0.0, 1.01, 0.0), lying, 0.7)]);
+            let ws = doc.workspace().unwrap();
+            let comb = doc.find_named(ws, "Comb").unwrap();
+            run(&mut p, &mut doc, 60);
+            let points = p.studio.as_ref().unwrap().contacts.list.len();
+            assert!(points <= 4, "{points} points");
+            live::queue_spin_set(doc.id, comb, Vec3::Y * 12.0);
+            let (mut turned, mut last) = (0.0f32, xform_of(&doc, comb).unwrap().rot.x_axis);
+            for _ in 0..180 {
+                run(&mut p, &mut doc, 1);
+                assert!(p.studio.as_ref().unwrap().contacts.list.len() <= 4);
+                let now = xform_of(&doc, comb).unwrap().rot.x_axis;
+                turned += last.cross(now).y.atan2(last.dot(now));
+                last = now;
+            }
+            sum += turned.to_degrees();
+            let y = xform_of(&doc, comb).unwrap().pos.y;
+            assert!((y - 1.0).abs() < 0.05, "at {y}");
+        }
+        let mean = sum / starts.len() as f32;
+        assert!((340.0..460.0).contains(&mean), "turned {mean} degrees");
+    }
+
+    /// A table on a ring of eight legs, with a block on its edge that weighs five times as much:
+    /// it stands with the block 4.8 studs out over a leg, and falls with it 5.2 studs out between
+    /// two, as observed in Studio 0.751 with PhysicsSteppingMethod.Fixed. Only four of the legs
+    /// have a contact point at a time.
+    #[test]
+    fn a_table_on_eight_legs_stands_as_long_as_they_reach() {
+        if crate::solver::kind() == crate::solver::SolverKind::Rapier {
+            return;
+        }
+        let turn = std::f32::consts::FRAC_PI_4;
+        let mut table = vec![(Vec3::new(-6.0, 4.0, -6.0), Vec3::new(6.0, 4.4, 6.0))];
+        table.extend((0..8).map(|i| {
+            let (z, x) = (i as f32 * turn).sin_cos();
+            let at = Vec3::new(x, 0.0, z) * 4.5;
+            (at - Vec3::new(0.2, 0.0, 0.2), at + Vec3::new(0.2, 4.0, 0.2))
+        }));
+        for (angle, out, stands) in [(0.0, 4.8, true), (1.0, 4.8, true), (2.0, 4.8, true), (0.5, 5.2, false), (1.5, 5.2, false)] {
+            let (z, x) = (angle * turn).sin_cos();
+            let block = part("Block", Vec3::new(out * x, 5.13, out * z), false).with_property("Size", Vector3::new(1.4, 1.4, 1.4)).with_property(
+                "CustomPhysicalProperties",
+                rbx_dom_weak::types::PhysicalProperties::Custom(rbx_dom_weak::types::CustomPhysicalProperties::new(24.0, 0.3, 0.5, 1.0, 1.0, 1.0)),
+            );
+            let (mut doc, mut p) = hum_world(vec![of_boxes("Table", &table, Vec3::new(0.0, 2.22, 0.0), Quat::IDENTITY, 0.2), block]);
+            p.set_fixed_step(true);
+            let ws = doc.workspace().unwrap();
+            let table = doc.find_named(ws, "Table").unwrap();
+            run(&mut p, &mut doc, 300);
+            let up = xform_of(&doc, table).unwrap().rot.y_axis.y;
+            assert_eq!(up > 0.99, stands, "block at {angle} legs: up.y {up}");
+        }
+    }
+
+    /// Two blocks joined a stud apart in height and two in width, with the pieces Studio 0.751
+    /// splits them into.
+    fn joined_blocks(at: Vec3, turn: Quat) -> InstanceBuilder {
+        let low = [[0.0, -2.5], [-3.0, -2.5], [-3.0, 1.5], [0.0, 2.5], [-1.0, 2.5]];
+        let high = [[0.0, 2.5], [1.0, -2.5], [3.0, -1.5], [3.0, 2.5], [0.0, -2.5]];
+        let pieces = [low, high].map(|outline| outline.iter().flat_map(|&[x, y]| [-2.0, 2.0].map(|z| Vec3::new(x, y, z))).collect::<Vec<_>>());
+        let data = crate::physics_mesh::encode_hulls(crate::physics_mesh::FIDELITY_DEFAULT, &pieces).unwrap();
+        let size = Vec3::new(6.0, 5.0, 4.0);
+        of_boxes("Joined", &[(-size * 0.5, size * 0.5)], at, turn, 0.7)
+            .with_property("PhysicalConfigData", rbx_dom_weak::types::SharedString::new(data))
+    }
+
+    /// A small block dropped on a part of two pieces tumbles off it, as observed in Studio 0.751
+    /// with either PhysicsSteppingMethod. Where it lands, each piece has only the one point that is
+    /// closest. (All fell in Studio. Here some stay: which corner is closest is up to the rounding.)
+    #[test]
+    fn a_block_dropped_on_a_part_of_two_pieces_tumbles() {
+        if crate::solver::kind() == crate::solver::SolverKind::Rapier {
+            return;
+        }
+        let mut fell = 0;
+        for fixed in [true, false] {
+            for (x, i) in [1.0, 2.0].into_iter().flat_map(|x| (-2..=2).map(move |i| (x, i))) {
+                let top = joined_blocks(Vec3::new(0.0, 20.0, 0.0), Quat::IDENTITY).with_property("Anchored", true);
+                let block = part("Block", Vec3::new(x, 26.0, 0.3 * i as f32), false).with_property("Size", Vector3::new(1.0, 1.0, 1.0));
+                let (mut doc, mut p) = hum_world(vec![top, block]);
+                p.set_fixed_step(fixed);
+                let ws = doc.workspace().unwrap();
+                let block = doc.find_named(ws, "Block").unwrap();
+                run(&mut p, &mut doc, 240);
+                fell += usize::from(pos_of(&doc, block).y < 21.0);
+            }
+        }
+        assert!(fell > 10, "{fell} of 20 fell");
+    }
+
+    /// Parts of many pieces come to rest: combs on each other, and two joined blocks that could
+    /// rock on one point under each.
+    #[test]
+    fn parts_of_many_pieces_come_to_rest() {
+        if crate::solver::kind() == crate::solver::SolverKind::Rapier {
+            return;
+        }
+        let mut comb = vec![(Vec3::new(-12.0, 0.0, 0.0), Vec3::new(12.0, 1.0, 2.0))];
+        comb.extend((0..12).map(|i| (Vec3::new(2.0 * i as f32 - 12.0, 1.0, 0.0), Vec3::new(2.0 * i as f32 - 11.0, 5.0, 2.0))));
+        let lying = |k: usize| Quat::from_rotation_y(k as f32 * std::f32::consts::FRAC_PI_2) * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        let names = ["A", "B", "C", "D", "E"];
+        let stack = || (0..5).map(|k| of_boxes(names[k], &comb, Vec3::new(0.0, 2.0 * k as f32 + 1.0 + 0.01 * (k + 1) as f32, 0.0), lying(k), 0.7)).collect::<Vec<_>>();
+        let rocking = || vec![joined_blocks(Vec3::new(0.0, 7.5, 0.0), Quat::from_rotation_y(2.0))];
+        for (what, parts, top, seconds) in [("combs", &stack as &dyn Fn() -> Vec<InstanceBuilder>, "E", 15), ("joined blocks", &rocking, "Joined", 4)] {
+            for fixed in [true, false] {
+                let (mut doc, mut p) = hum_world(parts());
+                p.set_fixed_step(fixed);
+                let ws = doc.workspace().unwrap();
+                let top = doc.find_named(ws, top).unwrap();
+                run(&mut p, &mut doc, seconds * 60);
+                let before = pos_of(&doc, top);
+                run(&mut p, &mut doc, 120);
+                assert_eq!(pos_of(&doc, top), before, "{what}, fixed: {fixed}");
+            }
+        }
+    }
+
     #[test]
     fn union_collision_fidelity_preserves_empty_corner() {
         use rbx_dom_weak::types::{BinaryString, Enum};

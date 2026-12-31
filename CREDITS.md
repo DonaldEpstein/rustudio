@@ -104,6 +104,7 @@ Both rewritten in Rust from [Bullet](https://github.com/bulletphysics/bullet3)
 | rustudio file | Derived from | Licence |
 |---|---|---|
 | `crates/rustudio-physics/src/split/shells.rs` | ConvexDecomposition by John W. Ratcliff ([`Extras/ConvexDecomposition`](https://github.com/bulletphysics/bullet3/tree/2.82/Extras/ConvexDecomposition)), © 2004 Open Dynamics Framework Group | BSD-3-Clause (`crates/rustudio-physics/LICENSE-CONVEXDECOMPOSITION`) |
+| `crates/rustudio-physics/src/solver/held.rs` | [`btPersistentManifold.cpp`](https://github.com/bulletphysics/bullet3/blob/2.82/src/BulletCollision/NarrowPhaseCollision/btPersistentManifold.cpp), © 2003-2006 Erwin Coumans | zlib (`crates/rustudio-physics/LICENSE-BULLET`) |
 | `crates/rustudio-physics/src/split/whole.rs` | [`btConvexHullComputer.cpp`](https://github.com/bulletphysics/bullet3/blob/2.82/src/LinearMath/btConvexHullComputer.cpp), © 2011 Ole Kniemeyer, MAXON | zlib (`crates/rustudio-physics/LICENSE-BULLET`) |
 
 ## ReShade FX language

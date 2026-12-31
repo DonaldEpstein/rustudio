@@ -615,6 +615,13 @@ What still differs, as observed in Studio 0.751:
   in Studio.
 - **VectorForce on a standing character** moves it a little faster here: 0.97
   studs/s against 0.67 in the recorded case.
+- **Stacks of parts with many pieces.** Five combs of 13 pieces each come to rest
+  sooner than in Studio with Fixed stepping (after 0.4 s on average, 0.9 in Studio).
+  With Adaptive some take longer, up to about 10 s, moving by half a stud at most.
+- **A block pressed into a slot** of a union slips down much less with Fixed
+  stepping: 0.1 to 0.4 studs in 8 s where Studio's slips about 2.6 and tilts.
+- **A small block dropped beside the middle of a part of two pieces** always tumbles
+  off in Studio. Here it sometimes stays on it.
 
 ## Collision data made in the editor (Studio 0.751)
 

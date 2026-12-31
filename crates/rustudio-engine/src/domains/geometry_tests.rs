@@ -682,15 +682,17 @@ print("parts", #workspace:GetPartBoundsInBox(CFrame.new(3.5,12.5,0),Vector3.new(
         let draw = |r| rustudio_render::scene::part_draw(doc, doc.dom.get_by_ref(r).unwrap()).unwrap().draw.xf.pos;
         assert!((draw(gs) - Vec3::new(1.0, 10.5, 0.0)).length() < 1e-3, "{label}: drawn at {:?}", draw(gs));
         assert!((draw(bp) - Vec3::new(41.0, 10.5, 0.0)).length() < 1e-3, "{label}: centred union drawn at {:?}", draw(bp));
-        // 1-stud cubes dropped on it: x 2.5 lands on its top (13); x -2.6
-        // has no geometry under it (a collider centred on the CFrame would
-        // catch it at 12); with Box fidelity x 3.4 lands on the box top.
+        // 1-stud cubes: the one at x 2.5 is lowered onto its top (13), as a
+        // block dropped beside the middle tumbles off, as observed in Studio
+        // 0.751; the one dropped at x -2.6 has no geometry under it (a
+        // collider centred on the CFrame would catch it at 12); with Box
+        // fidelity the one dropped at x 3.4 lands on the box top.
         // (Default fidelity is a convex decomposition: it rounds the
         // geometry's outer corners, as for MeshParts.)
-        let drop = |doc: &mut rustudio_core::doc::Document, x: f32| {
+        let cube = |doc: &mut rustudio_core::doc::Document, x: f32, y: f32| {
             doc.dom.insert(ws, InstanceBuilder::new("Part").with_name("Drop")
                 .with_property("Size", rbx_dom_weak::types::Vector3::new(1.0, 1.0, 1.0))
-                .with_property("CFrame", rustudio_core::math::Xform { pos: Vec3::new(x, 16.0, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe()))
+                .with_property("CFrame", rustudio_core::math::Xform { pos: Vec3::new(x, y, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe()))
         };
         let settle = |doc: &mut rustudio_core::doc::Document, cubes: &[rbx_dom_weak::types::Ref]| -> Vec<f32> {
             let mut p = rustudio_physics::physics::Physics::new(doc);
@@ -702,12 +704,12 @@ print("parts", #workspace:GetPartBoundsInBox(CFrame.new(3.5,12.5,0),Vector3.new(
             doc.remove(cubes);
             ys
         };
-        let (c1, c2) = (drop(doc, 2.5), drop(doc, -2.6));
+        let (c1, c2) = (cube(doc, 2.5, 13.55), cube(doc, -2.6, 16.0));
         let ys = settle(doc, &[c1, c2]);
         assert!((ys[0] - 13.5).abs() < 0.2, "{label}: cube on top at {}", ys[0]);
         assert!(ys[1] < 5.0, "{label}: cube beside the geometry stopped at {}", ys[1]);
         doc.set_prop_live(gs, rbx_dom_weak::ustr("CollisionFidelity"), rbx_dom_weak::types::Variant::Enum(rbx_dom_weak::types::Enum::from_u32(2)));
-        let c3 = drop(doc, 3.4);
+        let c3 = cube(doc, 3.4, 16.0);
         let ys = settle(doc, &[c3]);
         assert!((ys[0] - 13.5).abs() < 0.2, "{label}: Box fidelity cube at {}", ys[0]);
         doc.set_prop_live(gs, rbx_dom_weak::ustr("CollisionFidelity"), rbx_dom_weak::types::Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0)));
