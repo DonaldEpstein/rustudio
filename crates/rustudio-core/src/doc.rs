@@ -1575,6 +1575,27 @@ pub fn normalize_color3_types_in_place(dom: &mut WeakDom) {
     normalize_color3_types_for_refs(dom, &[root]);
 }
 
+/// Trail.Lifetime from a file gets the limits a script's value does (as
+/// observed in Studio 0.751).
+fn limit_trail_lifetimes(dom: &mut WeakDom) {
+    let past: Vec<(Ref, f32)> = dom
+        .descendants()
+        .filter(|i| i.class == "Trail")
+        .filter_map(|i| match i.properties.get(&crate::ukey!("Lifetime")) {
+            Some(Variant::Float32(v)) => {
+                let kept = crate::mech::setter_clamp("Trail", "Lifetime", *v)?;
+                (kept != *v && !v.is_nan()).then_some((i.referent(), kept))
+            }
+            _ => None,
+        })
+        .collect();
+    for (r, kept) in past {
+        if let Some(i) = dom.get_by_ref_mut(r) {
+            i.properties.insert(ustr("Lifetime"), Variant::Float32(kept));
+        }
+    }
+}
+
 /// Serializes `refs` from `dom` to `writer` in Roblox binary format using the
 /// sanitized [`serialize_db`]. Automatically normalizes legacy `Color3uint8`
 /// values on `Color3` properties (such as `BodyColors.*Color3` from older rigs)
@@ -4603,6 +4624,7 @@ impl Document {
         }
         crate::asset_import::restore_imports(&mut dom);
         normalize_color3_types_in_place(&mut dom);
+        limit_trail_lifetimes(&mut dom);
         Ok(dom)
     }
 
@@ -8955,6 +8977,33 @@ mod studio_defaults_tests {
             assert_eq!(pkg.class.as_str(), "Folder");
             assert_eq!(child(pkg.referent(), "Dependency").class.as_str(), "ModuleScript");
             assert_eq!(dom.get_by_ref(folder).unwrap().class.as_str(), "Packages");
+        }
+    }
+
+    #[test]
+    fn trail_lifetime_from_a_file_is_limited_and_saves_that_way() {
+        let trails: String = [("a", "0"), ("b", "-3"), ("c", "20"), ("d", "50"), ("e", "INF"), ("f", "NAN"), ("g", "0.5")]
+            .iter()
+            .map(|(name, v)| format!("<Item class=\"Trail\" referent=\"{name}\"><Properties><string name=\"Name\">{name}</string><float name=\"Lifetime\">{v}</float></Properties></Item>"))
+            .collect();
+        let mut dom = Document::decode(format!("<roblox version=\"4\">{trails}</roblox>").as_bytes()).unwrap();
+        for saved_as_xml in [None, Some(false), Some(true)] {
+            if let Some(xml) = saved_as_xml {
+                dom = Document::decode(&Document::from_weak_dom(dom).encode_all(xml).unwrap()).unwrap();
+            }
+            let mut got: Vec<(String, f32)> = dom
+                .descendants()
+                .filter(|i| i.class == "Trail")
+                .map(|i| match i.properties.get(&ustr("Lifetime")) {
+                    Some(Variant::Float32(v)) => (i.name.to_string(), *v),
+                    v => panic!("{}: {v:?}", i.name),
+                })
+                .collect();
+            got.sort_by(|a, b| a.0.cmp(&b.0));
+            let nan = got.remove(5);
+            assert!(nan.0 == "f" && nan.1.is_nan(), "{saved_as_xml:?}: {nan:?}");
+            let kept: Vec<f32> = got.iter().map(|g| g.1).collect();
+            assert_eq!(kept, [0.01, 0.01, 20.0, 20.0, 20.0, 0.5], "{saved_as_xml:?}");
         }
     }
 

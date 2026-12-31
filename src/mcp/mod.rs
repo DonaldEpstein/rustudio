@@ -1370,6 +1370,24 @@ mod tests {
     }
 
     #[test]
+    fn trail_lifetime_keeps_studios_limits_from_luau_and_tools() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let ed = &mut app.ed;
+        let luau = "local t = Instance.new('Trail', workspace) local out = {} \
+            for _, v in {0, -1, 0.5, 21, math.huge} do t.Lifetime = v table.insert(out, math.round(t.Lifetime * 1000)) end \
+            t.Lifetime = 0/0 table.insert(out, tostring(t.Lifetime)) return table.unpack(out)";
+        assert_eq!(call(ed, &ctx, "run_luau", json!({ "code": luau })).unwrap()["returned"], json!([10, 10, 500, 20000, 20000, "nan"]));
+        let life = |ed: &mut crate::app::Editor| {
+            call(ed, &ctx, "get_properties", json!({ "path": "Workspace.T", "properties": ["Lifetime"] })).unwrap()["properties"]["Lifetime"].as_f64().unwrap()
+        };
+        call(ed, &ctx, "create_instance", json!({ "parent": "Workspace", "class": "Trail", "name": "T", "properties": { "Lifetime": 50 } })).unwrap();
+        assert_eq!(life(ed), 20.0);
+        call(ed, &ctx, "set_properties", json!({ "path": "Workspace.T", "properties": { "Lifetime": -3 } })).unwrap();
+        assert!((life(ed) - 0.01).abs() < 1e-6);
+    }
+
+    #[test]
     fn a_fidelity_set_from_luau_is_saved_and_undone_whole() {
         let ctx = egui::Context::default();
         let mut app = app(&ctx);

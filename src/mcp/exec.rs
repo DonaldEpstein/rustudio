@@ -874,6 +874,10 @@ impl Editor {
                 "Parent" => errors.push("Parent: use move_instance".into()),
                 "ClassName" => errors.push("ClassName can't change".into()),
                 _ => match rustudio_core::project_values::resolve(class, k, v) {
+                    Ok((name, Variant::Float32(f))) => {
+                        let kept = rustudio_core::mech::setter_clamp(class, &name, f).unwrap_or(f);
+                        out.push((name, Variant::Float32(kept)));
+                    }
                     Ok(x) => out.push(x),
                     Err(e) => errors.push(format!("{k}: {e}")),
                 },

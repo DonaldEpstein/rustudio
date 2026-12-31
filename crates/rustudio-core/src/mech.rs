@@ -251,6 +251,11 @@ pub const ENV_SCALE_MAX: f32 = 1.0; // EnvironmentDiffuseScale clamps to [0, 1]
 pub const SHADOW_SOFTNESS: f32 = 0.2; // Lighting.ShadowSoftness when a place saves none (the API's default)
 pub const SHADOW_SOFTNESS_MAX: f32 = 1.0; // ShadowSoftness clamps to [0, 1]
 
+pub const TRAIL_LIFETIME_MIN: f32 = 0.01;
+pub const TRAIL_LIFETIME_MAX: f32 = 20.0;
+pub const TRAIL_TEXTURE_LENGTH_MIN: f32 = 0.1;
+pub const TRAIL_BRIGHTNESS_MAX: f32 = 10_000.0;
+
 /// What Studio's property setters do to a number before storing it, read
 /// as Studio does. None = stored as given (e.g.
 /// Lighting.Brightness and ExposureCompensation
@@ -295,6 +300,13 @@ pub fn setter_clamp(class: &str, prop: &str, v: f32) -> Option<f32> {
         ("SurfaceAppearance", "EmissiveStrength") => {
             if v.is_nan() { 0.0 } else { v.max(0.0) }
         }
+        // Trail (as observed in Studio 0.751): NaN stays in the ones with two
+        // limits and becomes the limit in the ones with only a lower one.
+        ("Trail", "Lifetime") => v.clamp(TRAIL_LIFETIME_MIN, TRAIL_LIFETIME_MAX),
+        ("Trail", "MinLength" | "MaxLength") => v.max(0.0),
+        ("Trail", "TextureLength") => v.max(TRAIL_TEXTURE_LENGTH_MIN),
+        ("Trail", "Brightness") => v.clamp(0.0, TRAIL_BRIGHTNESS_MAX),
+        ("Trail", "LightEmission" | "LightInfluence") => v.clamp(0.0, 1.0),
         ("Fire" | "Smoke" | "Sparkles" | "Explosion" | "ParticleEmitter" | "Beam" | "Trail", "LocalTransparencyModifier") => {
             v.clamp(0.0, 1.0)
         }
@@ -1809,6 +1821,30 @@ mod tests {
         assert_eq!(setter_clamp_i32("Sky", "StarCount", -10), Some(0));
         assert_eq!(setter_clamp("Clouds", "Cover", 3.0), Some(1.0));
         assert_eq!(setter_clamp("Clouds", "Density", -1.0), Some(0.0));
+        // Trail:
+        for (prop, set, kept) in [
+            ("Lifetime", 0.0, 0.01),
+            ("Lifetime", 0.001, 0.01),
+            ("Lifetime", -1.0, 0.01),
+            ("Lifetime", f32::NEG_INFINITY, 0.01),
+            ("Lifetime", 0.05, 0.05),
+            ("Lifetime", 19.99, 19.99),
+            ("Lifetime", 20.001, 20.0),
+            ("Lifetime", f32::INFINITY, 20.0),
+            ("MinLength", -1.0, 0.0),
+            ("MaxLength", f32::NAN, 0.0),
+            ("MaxLength", f32::INFINITY, f32::INFINITY),
+            ("TextureLength", 0.0, 0.1),
+            ("TextureLength", f32::NAN, 0.1),
+            ("Brightness", 20_000.0, 10_000.0),
+            ("LightEmission", 2.0, 1.0),
+            ("LightInfluence", -1.0, 0.0),
+        ] {
+            assert_eq!(setter_clamp("Trail", prop, set), Some(kept), "{prop} = {set}");
+        }
+        for prop in ["Lifetime", "Brightness", "LightEmission", "LightInfluence"] {
+            assert!(setter_clamp("Trail", prop, f32::NAN).unwrap().is_nan(), "{prop}");
+        }
         // Unclamped in Studio:
         assert_eq!(setter_clamp("ColorCorrectionEffect", "Contrast", -2.0), None);
         assert_eq!(setter_clamp("SunRaysEffect", "Spread", 3.0), None);
