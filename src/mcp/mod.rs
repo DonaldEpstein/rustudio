@@ -1388,6 +1388,25 @@ mod tests {
     }
 
     #[test]
+    fn beam_and_emitter_keep_studios_limits_from_luau_and_tools() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let ed = &mut app.ed;
+        let luau = "local b = Instance.new('Beam') local out = {} \
+            for _, v in {0, 1.7, 1001, 1e10, math.huge, 0/0} do b.Segments = 10 b.Segments = v table.insert(out, b.Segments) end \
+            for _, k in {'Width0', 'Width1'} do for _, v in {-1, 0/0, 3} do b[k] = v table.insert(out, b[k]) end end \
+            local e = Instance.new('ParticleEmitter') e.TimeScale = 5 e.Brightness = 1e6 e.Rate = -1 \
+            table.insert(out, e.TimeScale) table.insert(out, e.Brightness) table.insert(out, e.Rate) return table.unpack(out)";
+        assert_eq!(
+            call(ed, &ctx, "run_luau", json!({ "code": luau })).unwrap()["returned"],
+            json!([1, 1, 1000, 1, 1, 1, 0, 0, 3, 0, 0, 3, 1, 10000, -1])
+        );
+        call(ed, &ctx, "create_instance", json!({ "parent": "Workspace", "class": "Beam", "name": "B", "properties": { "Segments": 5000, "Width1": -2 } })).unwrap();
+        let read = call(ed, &ctx, "get_properties", json!({ "path": "Workspace.B", "properties": ["Segments", "Width1"] })).unwrap();
+        assert_eq!(read["properties"], json!({ "Segments": 1000, "Width1": 0 }));
+    }
+
+    #[test]
     fn a_fidelity_set_from_luau_is_saved_and_undone_whole() {
         let ctx = egui::Context::default();
         let mut app = app(&ctx);

@@ -253,8 +253,8 @@ pub const SHADOW_SOFTNESS_MAX: f32 = 1.0; // ShadowSoftness clamps to [0, 1]
 
 pub const TRAIL_LIFETIME_MIN: f32 = 0.01;
 pub const TRAIL_LIFETIME_MAX: f32 = 20.0;
-pub const TRAIL_TEXTURE_LENGTH_MIN: f32 = 0.1;
-pub const TRAIL_BRIGHTNESS_MAX: f32 = 10_000.0;
+pub const RIBBON_TEXTURE_LENGTH_MIN: f32 = 0.1;
+pub const EFFECT_BRIGHTNESS_MAX: f32 = 10_000.0;
 
 /// What Studio's property setters do to a number before storing it, read
 /// as Studio does. None = stored as given (e.g.
@@ -300,13 +300,15 @@ pub fn setter_clamp(class: &str, prop: &str, v: f32) -> Option<f32> {
         ("SurfaceAppearance", "EmissiveStrength") => {
             if v.is_nan() { 0.0 } else { v.max(0.0) }
         }
-        // Trail (as observed in Studio 0.751): NaN stays in the ones with two
+        // Trail, Beam, ParticleEmitter (as observed in Studio 0.751): NaN stays in the ones with two
         // limits and becomes the limit in the ones with only a lower one.
         ("Trail", "Lifetime") => v.clamp(TRAIL_LIFETIME_MIN, TRAIL_LIFETIME_MAX),
         ("Trail", "MinLength" | "MaxLength") => v.max(0.0),
-        ("Trail", "TextureLength") => v.max(TRAIL_TEXTURE_LENGTH_MIN),
-        ("Trail", "Brightness") => v.clamp(0.0, TRAIL_BRIGHTNESS_MAX),
-        ("Trail", "LightEmission" | "LightInfluence") => v.clamp(0.0, 1.0),
+        ("Beam", "Width0" | "Width1") => v.max(0.0),
+        ("Trail" | "Beam", "TextureLength") => v.max(RIBBON_TEXTURE_LENGTH_MIN),
+        ("Trail" | "Beam" | "ParticleEmitter", "Brightness") => v.clamp(0.0, EFFECT_BRIGHTNESS_MAX),
+        ("Trail" | "Beam", "LightEmission" | "LightInfluence") => v.clamp(0.0, 1.0),
+        ("ParticleEmitter", "TimeScale") => v.clamp(0.0, 1.0),
         ("Fire" | "Smoke" | "Sparkles" | "Explosion" | "ParticleEmitter" | "Beam" | "Trail", "LocalTransparencyModifier") => {
             v.clamp(0.0, 1.0)
         }
@@ -319,6 +321,8 @@ pub fn setter_clamp_i32(class: &str, prop: &str, v: i32) -> Option<i32> {
     Some(match (class, prop) {
         // Sky.StarCount clamps to [0, 5000].
         ("Sky", "StarCount") => v.clamp(0, 5000),
+        // As observed in Studio 0.751.
+        ("Beam", "Segments") => v.clamp(1, FX_BEAM_MAX_SEGMENTS),
         _ => return None,
     })
 }
@@ -1845,7 +1849,47 @@ mod tests {
         for prop in ["Lifetime", "Brightness", "LightEmission", "LightInfluence"] {
             assert!(setter_clamp("Trail", prop, f32::NAN).unwrap().is_nan(), "{prop}");
         }
+        // Beam and ParticleEmitter:
+        for (class, prop, set, kept) in [
+            ("Beam", "Width0", -1.0, 0.0),
+            ("Beam", "Width0", f32::NAN, 0.0),
+            ("Beam", "Width1", -1.0, 0.0),
+            ("Beam", "Width1", f32::NAN, 0.0),
+            ("Beam", "Width1", f32::INFINITY, f32::INFINITY),
+            ("Beam", "TextureLength", 0.05, 0.1),
+            ("Beam", "TextureLength", f32::NAN, 0.1),
+            ("Beam", "TextureLength", f32::INFINITY, f32::INFINITY),
+            ("Beam", "Brightness", -1.0, 0.0),
+            ("Beam", "Brightness", 1e6, 10_000.0),
+            ("Beam", "LightEmission", 1.7, 1.0),
+            ("Beam", "LightInfluence", -1.0, 0.0),
+            ("ParticleEmitter", "Brightness", -1.0, 0.0),
+            ("ParticleEmitter", "Brightness", f32::INFINITY, 10_000.0),
+            ("ParticleEmitter", "TimeScale", -1.0, 0.0),
+            ("ParticleEmitter", "TimeScale", 0.5, 0.5),
+            ("ParticleEmitter", "TimeScale", 1.7, 1.0),
+        ] {
+            assert_eq!(setter_clamp(class, prop, set), Some(kept), "{class}.{prop} = {set}");
+        }
+        for (class, prop) in [
+            ("Beam", "Brightness"),
+            ("Beam", "LightEmission"),
+            ("Beam", "LightInfluence"),
+            ("ParticleEmitter", "Brightness"),
+            ("ParticleEmitter", "TimeScale"),
+        ] {
+            assert!(setter_clamp(class, prop, f32::NAN).unwrap().is_nan(), "{class}.{prop}");
+        }
+        for (set, kept) in [(i32::MIN, 1), (0, 1), (1, 1), (1000, 1000), (1001, 1000)] {
+            assert_eq!(setter_clamp_i32("Beam", "Segments", set), Some(kept), "{set}");
+        }
         // Unclamped in Studio:
+        for prop in ["CurveSize0", "TextureSpeed", "ZOffset"] {
+            assert_eq!(setter_clamp("Beam", prop, -1e6), None, "{prop}");
+        }
+        for prop in ["Rate", "Drag", "LightEmission", "LightInfluence", "VelocityInheritance", "ZOffset"] {
+            assert_eq!(setter_clamp("ParticleEmitter", prop, -1e6), None, "{prop}");
+        }
         assert_eq!(setter_clamp("ColorCorrectionEffect", "Contrast", -2.0), None);
         assert_eq!(setter_clamp("SunRaysEffect", "Spread", 3.0), None);
     }

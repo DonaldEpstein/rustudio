@@ -878,6 +878,10 @@ impl Editor {
                         let kept = rustudio_core::mech::setter_clamp(class, &name, f).unwrap_or(f);
                         out.push((name, Variant::Float32(kept)));
                     }
+                    Ok((name, Variant::Int32(i))) => {
+                        let kept = rustudio_core::mech::setter_clamp_i32(class, &name, i).unwrap_or(i);
+                        out.push((name, Variant::Int32(kept)));
+                    }
                     Ok(x) => out.push(x),
                     Err(e) => errors.push(format!("{k}: {e}")),
                 },
