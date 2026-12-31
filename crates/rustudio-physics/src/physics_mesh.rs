@@ -74,6 +74,19 @@ pub struct Hull {
     /// such pieces. Rays crossing one hit it; a ray starting on one isn't
     /// inside it.
     pub flat: bool,
+    /// The physics can make a shape of it as it is stored (a very thin one may only work
+    /// once it is stretched).
+    pub(crate) convex: bool,
+}
+
+/// `make` of each item, on the physics' threads when there are many. In order.
+fn each<T: Send, R: Send>(items: Vec<T>, make: impl Fn(T) -> R + Send + Sync) -> Vec<R> {
+    use rapier3d::rayon::{self, prelude::*};
+    // A worker that waited here could pick up a job that needs these same pieces.
+    match crate::physics::par_pool().filter(|_| items.len() >= 16 && rayon::current_thread_index().is_none()) {
+        Some(pool) => pool.install(|| items.into_par_iter().map(make).collect()),
+        None => items.into_iter().map(make).collect(),
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -408,7 +421,9 @@ fn hull_of(points: Vec<Vec3>) -> Result<Hull, Vec<Vec3>> {
         && planes
             .iter()
             .any(|(n, d)| planes.iter().any(|(m, e)| n.dot(*m) < -1.0 + 1e-5 && (d + e).abs() < 1e-4));
-    Ok(Hull { points, planes, lo, hi, flat })
+    let convex = rustudio_core::crash::recoverable(|| rapier3d::parry::shape::ConvexPolyhedron::from_convex_mesh(verts, &faces))
+        .is_ok_and(|shape| shape.is_some());
+    Ok(Hull { points, planes, lo, hi, flat, convex })
 }
 
 /// Projects a coplanar 4+ vertex hull onto its plane, orders its vertices
@@ -463,8 +478,8 @@ pub fn decode(blob: &[u8]) -> Result<Geometry, String> {
     let fidelity = data.fidelity;
     let mut hulls = Vec::with_capacity(data.hulls.len());
     let mut tris = Vec::new();
-    for crate::csgphs::RawHull { points, faces } in data.hulls {
-        let points = match hull_of(points) {
+    for (hull, faces) in each(data.hulls, |h| (hull_of(h.points), h.faces)) {
+        let points = match hull {
             Ok(hull) if !hull.flat || faces.is_empty() => {
                 hulls.push(hull);
                 continue;
@@ -834,8 +849,8 @@ pub fn ray(p: &Pieces, xf: &rustudio_core::math::Xform, scale: Vec3, o: Vec3, di
     best
 }
 
-// Validate each hull once per asset, but keep only its bounds until a detailed
-// query needs the topology. A thin hull may only succeed after stretching.
+// Only the bounds of the pieces until a detailed query needs their topology.
+// A thin hull may only succeed after stretching.
 struct FixedCompound {
     pieces: Arc<Pieces>,
     bounds: OnceLock<Option<Aabb>>,
@@ -843,21 +858,27 @@ struct FixedCompound {
 }
 
 impl FixedCompound {
-    fn hulls(&self) -> impl Iterator<Item = Option<rapier3d::parry::shape::ConvexPolyhedron>> + '_ {
-        self.pieces.hulls.iter().filter(|h| !h.flat && h.points.len() >= 4).map(|h| {
+    fn hulls(&self) -> Vec<Option<rapier3d::parry::shape::ConvexPolyhedron>> {
+        each(self.solid().collect(), |h| {
             let points: Vec<_> = h.points.iter().map(|v| Vector::new(v.x, v.y, v.z)).collect();
             crate::collision::convex_piece(&points)
         })
+    }
+
+    fn solid(&self) -> impl Iterator<Item = &Hull> {
+        self.pieces.hulls.iter().filter(|h| !h.flat && h.points.len() >= 4)
     }
 
     fn bounds(&self) -> Option<Aabb> {
         *self.bounds.get_or_init(|| {
             let mut bounds = Aabb::new_invalid();
             let mut solids = 0;
-            for hull in self.hulls() {
-                let aabb = hull?.local_aabb();
-                bounds.take_point(aabb.mins);
-                bounds.take_point(aabb.maxs);
+            for hull in self.solid() {
+                if !hull.convex {
+                    return None;
+                }
+                bounds.take_point(Vector::new(hull.lo.x, hull.lo.y, hull.lo.z));
+                bounds.take_point(Vector::new(hull.hi.x, hull.hi.y, hull.hi.z));
                 solids += 1;
             }
             if solids == 0 || solids + self.pieces.tris.len() < 2 {
@@ -872,7 +893,7 @@ impl FixedCompound {
 
     fn unit(&self) -> &SharedShape {
         self.unit.get_or_init(|| {
-            let hulls = self.hulls().map(|h| SharedShape::new(h.expect("validated fixed hull")));
+            let hulls = self.hulls().into_iter().map(|h| SharedShape::new(h.expect("validated fixed hull")));
             let tris = self.pieces.tris.iter().map(|t| {
                 let [a, b, c] = t.map(|v| Vector::new(v.x, v.y, v.z));
                 SharedShape::triangle(a, b, c)
@@ -962,9 +983,19 @@ impl Shape for ScaledCompound {
     }
 }
 
+/// A ray meets the unstretched pieces at the same time when it is squeezed as they are. Most
+/// parts of a place are only ever met by rays: they need no pieces of their own.
 impl RayCast for ScaledCompound {
     fn cast_local_ray_and_get_normal(&self, ray: &Ray, max: f32, solid: bool) -> Option<RayIntersection> {
-        self.resolve().cast_local_ray_and_get_normal(ray, max, solid)
+        let squeezed = Ray::new(ray.origin / self.scale, ray.dir / self.scale);
+        let mut hit = self.source.unit().cast_local_ray_and_get_normal(&squeezed, max, solid)?;
+        hit.normal = if hit.normal == -squeezed.dir.normalize() {
+            // From inside: the ray's own direction, not a face's.
+            -ray.dir.normalize()
+        } else {
+            (hit.normal / self.scale).normalize_or_zero()
+        };
+        Some(hit)
     }
 }
 
@@ -2197,6 +2228,28 @@ pub(crate) mod tests {
             template = Some(lazy.source.clone());
             let bounds = shape.compute_aabb(&Pose::IDENTITY);
             assert_eq!(bounds.maxs, Vector::new(4.0 * size.x, size.y, size.z));
+            // Rays leave the stretched pieces unmade, and meet the same as they do.
+            let stretched = lazy.source.unit().scale_dyn(lazy.scale, 0).unwrap();
+            let rays = [
+                (Vector::new(0.25, 1.0, 0.25), -Vector::Y),
+                (Vector::new(3.2, 0.2, -2.0), Vector::new(0.1, 0.0, 2.0)),
+                (Vector::new(3.2, 0.2, 0.2), Vector::X),
+                (Vector::new(-1.0, 0.1, 0.1), Vector::new(3.0, 0.1, 0.2)),
+                (Vector::new(2.0, 0.1, 0.1), Vector::Y),
+            ];
+            for (origin, dir) in rays {
+                let ray = Ray::new(origin * lazy.scale, dir * lazy.scale);
+                for solid in [true, false] {
+                    let hits = [&*shape as &dyn Shape, &*stretched].map(|s| s.cast_local_ray_and_get_normal(&ray, 10.0, solid));
+                    match hits {
+                        [Some(a), Some(b)] => {
+                            assert!((a.time_of_impact - b.time_of_impact).abs() < 1e-5, "{a:?} {b:?}");
+                            assert!(a.normal.dot(b.normal) > 0.99999, "{a:?} {b:?}");
+                        }
+                        [a, b] => assert!(a.is_none() && b.is_none(), "{a:?} {b:?}"),
+                    }
+                }
+            }
             assert!(lazy.scaled.get().is_none());
             let probe = Cuboid::new(Vector::splat(0.01));
             let inside = Pose::from_parts(Vector::new(size.x * 3.1, size.y * 0.1, size.z * 0.1), Default::default());

@@ -5142,7 +5142,7 @@ impl Physics {
                         continue;
                     }
                     for mf in pair.manifolds() {
-                        if mf.data.solver_contacts.is_empty() {
+                        if mf.data.solver_contacts.is_empty() && !mf.points.iter().any(|p| p.dist < 0.0) {
                             continue;
                         }
                         let mut n = gv(mf.data.normal);
@@ -13901,7 +13901,7 @@ fn with_inline_pool<R>(f: impl FnOnce(Option<&rapier3d::rayon::ThreadPool>) -> R
 }
 
 /// The pool for physics work worth spreading over the machine's threads.
-fn par_pool() -> Option<&'static rapier3d::rayon::ThreadPool> {
+pub(crate) fn par_pool() -> Option<&'static rapier3d::rayon::ThreadPool> {
     #[cfg(target_arch = "wasm32")]
     {
         return None;
