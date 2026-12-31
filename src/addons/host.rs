@@ -3109,7 +3109,7 @@ impl AddonHost {
         rt_files: &AddonRuntimeFiles,
         granted: BTreeSet<Capability>,
     ) -> Result<AddonInstance, String> {
-        let lua = Lua::new();
+        let lua = rustudio_engine::runtime::new_lua();
         // tostring of a table, function or thread prints Luau's encoded
         // pointer under a random key, as in game scripts, not the address.
         rustudio_engine::globals_parity::init_vm(&lua);

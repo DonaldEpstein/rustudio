@@ -2354,7 +2354,7 @@ mod tests {
     }
 
     fn lua() -> Lua {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         crate::ltypes::install(&lua, &lua.globals()).unwrap();
         install_all(&lua).unwrap();
         lua

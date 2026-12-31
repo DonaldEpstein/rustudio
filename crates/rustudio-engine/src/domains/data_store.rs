@@ -609,7 +609,7 @@ mod tests {
     use super::*;
     #[test]
     fn conditional_update_retries_and_preserves_metadata() {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         lua.load(r#"
 __rs_lua_methods={GetCurrentPage=function()end,AdvanceToNextPageAsync=function()end}
 local encoded,seq={},0
@@ -644,7 +644,7 @@ function wire.poll()return true,pending,nil end
     }
     #[test]
     fn ordered_batch_and_watch_mock_protocol() {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         lua.load(r#"
 __rs_lua_methods={GetCurrentPage=function()end,AdvanceToNextPageAsync=function()end}
 local encoded,seq={},0
@@ -818,7 +818,7 @@ return k,v,s,key
     /// immediately rather than waiting for the first network call.
     #[test]
     fn unpublished_place_rejects_get_data_store() {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         lua.load(
             r#"
 __rs_lua_methods={}

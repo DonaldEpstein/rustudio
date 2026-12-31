@@ -281,7 +281,7 @@ mod tests {
     use super::*;
     #[test]
     fn reserve_aliases_yield_two_native_strings_and_propagate_errors() -> mlua::Result<()> {
-        let lua=Lua::new();lua.globals().set("source",SOURCE)?;
+        let lua=crate::runtime::new_lua();lua.globals().set("source",SOURCE)?;
         lua.load(r#"
 local client=false;local ready=false;local count=0;local failure
 local http={JSONDecode=function()return {ReservedServerAccessCode='access',ReservedServerGameCode='private'}end}
@@ -303,7 +303,7 @@ end)()
     /// failure line, TeleportInitFailed (with the options) and the error line.
     #[test]
     fn client_legacy_teleport_fails_after_returning() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         lua.globals().set("source", SOURCE)?;
         lua.load(r#"
 local log={};local p={UserId=42};local service={};p.IsA=function()return true end

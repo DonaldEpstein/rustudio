@@ -965,7 +965,7 @@ mod tests {
     use super::*;
     #[test]
     fn premium_opens_the_plus_prompt_and_finishes_with_player_and_result() -> mlua::Result<()> {
-        let lua=Lua::new();lua.globals().set("source",SOURCE)?;
+        let lua=crate::runtime::new_lua();lua.globals().set("source",SOURCE)?;
         lua.load(r#"
 local log={};local seq=0;local player={UserId=123};local server=false;local current
 local products={products={{periodType='Month',localizedPriceDisplayString='$4.99',productKey={id='PLUS-1'},eligibleOffers={{offerType='FreeTrial',freeTrialOffer={duration=1,periodType='Week'}}}}}}
@@ -996,7 +996,7 @@ assert(#log==4 and log[4].args[1]==player and log[4].args[2]==true)
     }
     #[test]
     fn bound_receipts_filter_prioritize_and_disconnect() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         lua.globals().set("purchase_source", SOURCE)?;
         lua.load(r#"
 local log={};local seq=0;local player={UserId=123};local service={}
@@ -1021,7 +1021,7 @@ local ok,err=pcall(p.methods.BindReceiptHandler,service,'RobuxTransferSender',fu
     }
     #[test]
     fn receipt_connection_disconnects_once() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         lua.load("calls=0").exec()?;
         let f: mlua::Function = lua.load("return function()calls+=1 end").eval()?;
         lua.globals().set(
@@ -1033,7 +1033,7 @@ local ok,err=pcall(p.methods.BindReceiptHandler,service,'RobuxTransferSender',fu
     #[test]
     fn peer_purchase_orders_receipt_before_completion_and_rejects_wrong_sender() -> mlua::Result<()>
     {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         lua.globals().set("purchase_source", SOURCE)?;
         lua.load(r#"
 local log={};local player={UserId=123};local impostor={UserId=456};local service={};local seq=0
@@ -1072,7 +1072,7 @@ local s=sent();assert(s=='receipt 456 7, server 456 9 false, server 456 7 false'
     /// the oldest first and as it was; another player's doesn't.
     #[test]
     fn unhandled_receipts_come_again_at_the_players_next_purchase() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         lua.globals().set("purchase_source", SOURCE)?;
         lua.load(r#"
 local log={};local seq=0;local service={};local handler
@@ -1110,7 +1110,7 @@ local s=buy(a,404);assert(string.find(s,'^Internal error while fetching price of
     }
     #[test]
     fn cancellation_is_once_and_product_receipt_precedes_finished() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         let ctx:Table=lua.load(r#"local log={};local n=0
 return {server=function()return true end,peer=function()return false end,isplayer=function()return true end,
  guid=function()n+=1;return tostring(n)end,place=function()return 10000000000008 end,robux='Robux',receipt_type='DeveloperProduct',granted='PurchaseGranted',
@@ -1136,7 +1136,7 @@ assert(ctx.log[3][1]=='PromptProductPurchaseFinished' and ctx.log[3][4]==true)
 
     #[test]
     fn prompt_validation_equip_currency_guest_and_client_other_player_parity() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         crate::ltypes::install(&lua, &lua.globals())?;
         lua.globals().set("source", SOURCE)?;
         lua.load(r#"
@@ -1213,7 +1213,7 @@ assert(#fired==8 and fired[8].ev=='PromptSubscriptionPurchaseRequested' and fire
 
     #[test]
     fn studio_dialog_third_party_sales_and_ownership_tracking() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         crate::ltypes::install(&lua, &lua.globals())?;
         lua.globals().set("source", SOURCE)?;
         lua.load(r#"
@@ -1268,7 +1268,7 @@ shown[#shown].close()
 
     #[test]
     fn receipt_channel_dedup_retry_and_robux_transfer_parity() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         crate::ltypes::install(&lua, &lua.globals())?;
         lua.globals().set("source", SOURCE)?;
         lua.load(r#"
@@ -1373,7 +1373,7 @@ c1:Disconnect(); c2:Disconnect()
 
     #[test]
     fn vip_server_and_commerce_prompt_parity() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         crate::ltypes::install(&lua, &lua.globals())?;
         lua.globals().set("source", SOURCE)?;
         lua.load(r#"

@@ -2194,7 +2194,7 @@ mod tests {
     /// bytes, not `@`'s "..." + tail.
     #[test]
     fn place_chunk_names_show_like_engine_names() {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         let long = "Workspace.".to_string() + &"x".repeat(400);
         for name in ["Workspace.Script", long.as_str()] {
             let place: String = lua

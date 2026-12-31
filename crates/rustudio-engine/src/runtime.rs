@@ -14229,7 +14229,12 @@ fn thread_arg(lua: &Lua, v: Option<Value>, func: &str, pos: usize) -> mlua::Resu
     }
 }
 
-/// Luau feature flags Roblox ships on.
+/// Luau feature flags Roblox ships on. They are plain globals of the whole
+/// process, which the parser, the compiler and every VM read as they work: a
+/// compile during which one changes goes wrong (Luau's asserts stop the
+/// process in a debug build). So they are set once, before anything uses
+/// Luau: [`new_lua`] and [`new_compiler`] see to that, and code that calls
+/// Luau's C functions itself calls this first. (The app does at start-up.)
 pub fn luau_flags() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -14265,16 +14270,21 @@ pub fn luau_flags() {
     });
 }
 
-#[cfg(test)]
-thread_local! {
-    static TEST_CYCLIC_REQUIRE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+/// A bare Luau state. Use this, not `Lua::new`, which compiles before
+/// anything has set the flags ([`luau_flags`]).
+pub fn new_lua() -> Lua {
+    luau_flags();
+    Lua::new()
+}
+
+/// A Luau compiler with mlua's settings. Use this, not `Compiler::new`
+/// ([`luau_flags`]).
+pub fn new_compiler() -> mlua::chunk::Compiler {
+    luau_flags();
+    mlua::chunk::Compiler::new()
 }
 
 fn cyclic_require_enabled() -> bool {
-    #[cfg(test)]
-    if let Some(v) = TEST_CYCLIC_REQUIRE_OVERRIDE.with(|c| c.get()) {
-        return v;
-    }
     beta::enabled(&beta::LUAU_EXPORT_CYCLIC)
 }
 
@@ -14287,8 +14297,7 @@ impl Runtime {
     /// side's SharedTable registry and class access index.
     fn new_vm(shared: Option<actor_vm::Resources>) -> Result<Self, String> {
         domains::plugin_api::freeze();
-        luau_flags();
-        let lua = Lua::new();
+        let lua = new_lua();
         let actor = shared.is_some();
         let (realm, access) = shared.unwrap_or_default();
         lua.set_app_data(realm);
@@ -16010,7 +16019,7 @@ fn eval_alias_config(
         AliasConfigKind::Json => alias_parse_json(source).map(std::rc::Rc::new),
         AliasConfigKind::Luau => (|| -> Option<std::rc::Rc<std::collections::BTreeMap<String, String>>> {
             let env = alias_config_env(lua).ok()?;
-            let bytecode = mlua::chunk::Compiler::new().compile(source).ok()?;
+            let bytecode = new_compiler().compile(source).ok()?;
             let chunk = lua
                 .load(&bytecode[..])
                 .set_mode(mlua::chunk::ChunkMode::Binary)
@@ -21735,7 +21744,7 @@ pub fn check_diagnostics(source: &str, name: &str) -> Vec<ScriptDiag> {
         );
     }
     if diags.is_empty() {
-        let lua = Lua::new();
+        let lua = new_lua();
         if let Err(err) = lua.load(source).set_name(format!("={name}")).into_function() {
             let raw = describe_error(&err);
             let (line, message) = if let Some(rest) = raw.strip_prefix(name).and_then(|r| r.strip_prefix(':')) {
@@ -22114,7 +22123,7 @@ mod tests {
         // at the table's own slot (1), still nil while it is built.
         let at = bytes.windows(5).position(|w| w[..2] == [3, 1] && (w[2] == 5 || w[2] == 8) && w[3..] == [1, 0]).expect("the {zz} constant");
         bytes[at + 4] = 1;
-        let lua = Lua::new();
+        let lua = new_lua();
         lua.enable_jit(true);
         let err = lua.load(&bytes[..]).set_mode(mlua::chunk::ChunkMode::Binary).set_name("=T").into_function().unwrap_err();
         assert!(err.to_string().contains("T: table index is nil"), "{err}");
@@ -22139,7 +22148,7 @@ mod tests {
             return g(), workspace and workspace.Name, string.format("%d", 1e6)
         "##;
         let good = crate::bytecode_cache::compiler().compile(source).unwrap();
-        let lua = Lua::new();
+        let lua = new_lua();
         lua.enable_jit(false);
         let load = |b: &[u8]| lua.load(b).set_mode(mlua::chunk::ChunkMode::Binary).set_name("=T").into_function();
         let lossy = String::from_utf8_lossy(&good).into_owned().into_bytes();
@@ -22185,7 +22194,7 @@ mod tests {
     #[test]
     fn source_that_is_bytecode_is_refused() {
         let (key, text) = bytecode_as_text();
-        let lua = Lua::new();
+        let lua = new_lua();
         let err = lua.load(&text).into_function().unwrap_err().to_string();
         assert!(err.contains("attempt to load a binary chunk"), "{err}");
         let err = lua.load(&text).eval::<i32>().unwrap_err().to_string();
@@ -22197,7 +22206,7 @@ mod tests {
         assert_eq!(lua.load(text.as_bytes()).set_mode(mlua::chunk::ChunkMode::Binary).eval::<i32>().unwrap(), 42);
         // Source text: expressions and statements, with and without a
         // compiler set on the state.
-        let lua = Lua::new();
+        let lua = new_lua();
         assert_eq!(lua.load("1 + 2").eval::<i32>().unwrap(), 3);
         lua.set_compiler(crate::bytecode_cache::compiler());
         assert_eq!(lua.load("1 + 2").eval::<i32>().unwrap(), 3);
@@ -22209,7 +22218,7 @@ mod tests {
     /// free the value the closure holds. After it returns, it can.
     #[test]
     fn app_data_is_fixed_while_a_scoped_accessor_runs() {
-        let lua = Lua::new();
+        let lua = new_lua();
         lua.set_app_data(1u32);
         let refused = unsafe { lua.with_app_data_mut::<u32, _>(|_| lua.try_set_app_data(2u8).is_err()) };
         assert_eq!(refused, Some(true));
@@ -24228,20 +24237,11 @@ mod legacy_tests {
 
     #[test]
     fn cyclic_require_placeholder_populates_and_rejects_early_access() {
-        struct Guard {
-            prev_export_flag: bool,
+        // (the beta's Luau flags hold for the whole process)
+        if !rustudio_core::test_files::own_process("runtime::legacy_tests::cyclic_require_placeholder_populates_and_rejects_early_access") {
+            return;
         }
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                TEST_CYCLIC_REQUIRE_OVERRIDE.with(|c| c.set(None));
-                let _ = Lua::set_fflag("LuauExportValueSyntax", self.prev_export_flag);
-            }
-        }
-        luau_flags();
-        let prev_export_flag = beta::enabled(&beta::LUAU_EXPORT_CYCLIC);
-        TEST_CYCLIC_REQUIRE_OVERRIDE.with(|c| c.set(Some(true)));
-        Lua::set_fflag("LuauExportValueSyntax", true).expect("LuauExportValueSyntax flag");
-        let _guard = Guard { prev_export_flag };
+        rustudio_core::test_files::turn_on_beta(&beta::LUAU_EXPORT_CYCLIC);
 
         let module = |name: &str, src: &str| {
             InstanceBuilder::new("ModuleScript")

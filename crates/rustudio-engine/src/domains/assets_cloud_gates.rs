@@ -170,7 +170,7 @@ mod tests {
     use super::*;
     #[test]
     fn disabled_services_preserve_native_errors() {
-        let lua=Lua::new();
+        let lua=crate::runtime::new_lua();
         lua.globals().set("__rs_lua_methods",lua.create_table().unwrap()).unwrap();
         lua.load("task={wait=function() end}").exec().unwrap();
         install(&lua).unwrap();

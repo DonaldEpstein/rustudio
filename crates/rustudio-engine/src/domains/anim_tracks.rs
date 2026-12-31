@@ -3620,7 +3620,7 @@ mod tests {
 
     #[test]
     fn replication_preserves_priority_enum_values_without_changing_blend_order() {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         // API dump: Core's value is 1000, but it blends below Idle (0).
         let priorities = [
             ("Core", 1000, -1),

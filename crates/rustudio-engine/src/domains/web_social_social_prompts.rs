@@ -162,7 +162,7 @@ mod tests {
     use super::*;
     #[test]
     fn link_preparation_returns_native_tuple_without_opening_share_sheet()->mlua::Result<()> {
-        let lua=Lua::new();lua.globals().set("source",SOURCE)?;
+        let lua=crate::runtime::new_lua();lua.globals().set("source",SOURCE)?;
         lua.load(r#"
 local p={UserId=5,IsA=function(_,name)return name=='Player'end};local old=typeof;typeof=function(v)if v==p then return 'Instance'end;return old(v)end
 local server=true;local requests={};local logs={};local failure
@@ -182,7 +182,7 @@ ok,e=pcall(module.methods.PromptLinkSharing,{},nil);assert(not ok and e=='Social
     }
     #[test]
     fn invite_duplicate_cancel_and_replication_match_modal_manager()->mlua::Result<()> {
-        let lua=Lua::new();lua.globals().set("source",SOURCE)?;
+        let lua=crate::runtime::new_lua();lua.globals().set("source",SOURCE)?;
         lua.load(r#"
 local p={IsA=function(_,c)return c=='Player'end};local other={IsA=p.IsA};local options={IsA=function(_,c)return c=='ExperienceInviteOptions'end}
 local oldtypeof=typeof;typeof=function(v)if v==p or v==other or v==options then return 'Instance'end;return oldtypeof(v)end

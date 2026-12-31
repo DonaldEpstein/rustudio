@@ -2151,7 +2151,7 @@ struct LocalAnalysisJob {
 }
 
 /// Runs `analysis::analyze_local` (including C++ `luau_parse_errors` and
-/// `mlua::Lua::new()` compile checks) on a single reusable background thread so
+/// compile checks in a Luau state) on a single reusable background thread so
 /// typing in large scripts never stalls the UI / Android main thread.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]

@@ -415,7 +415,7 @@ mod tests {
 
     #[test]
     fn values_become_json() {
-        let lua = Lua::new();
+        let lua = rustudio_engine::runtime::new_lua();
         let t: Value = lua.load(r#"return { 1, "two", true, { x = 1.5 } }"#).eval().unwrap();
         let j = to_json(&lua, &t, 0, &mut Vec::new());
         assert_eq!(j, json!([1, "two", true, { "x": 1.5 }]));

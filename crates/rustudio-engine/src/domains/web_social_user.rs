@@ -382,7 +382,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn private_user_guards_cache_and_window_match_native() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         install(&lua)?;
         let ctx = lua.create_table()?;
         lua.globals().set("ctx", ctx.clone())?;
@@ -410,7 +410,7 @@ ctx.now=function()return 60.001 end;assert(resolve({},101).Id==201 and ctx.calls
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn private_user_request_waits_for_the_web_job() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         install(&lua)?;
         let ctx = lua.create_table()?;
         lua.globals().set("ctx", ctx.clone())?;
@@ -442,7 +442,7 @@ local ok,e=pcall(resolve,{},3);assert(not ok and e:find('can only be called from
     /// read-only (measured with User.fromId/fromString in Studio).
     #[test]
     fn native_user_values_serialize_compare_and_reject_writes() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         install(&lua)?;
         lua.load(r#"
 assert(tostring(User.fromString('U1.AQAAAAAAAAAAAAAAAAAAAHs='))=='U1.AQAAAAAAAAAAAAAAAAAAAHs')

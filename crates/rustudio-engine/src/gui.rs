@@ -6651,7 +6651,7 @@ mod tests {
     fn editable_image_resample_modes_are_lazy_and_filtered() {
         use crate::runtime::editable;
 
-        let lua = mlua::Lua::new();
+        let lua = crate::runtime::new_lua();
         editable::install(&lua).expect("install editable source");
         let ctx = egui::Context::default();
         let mut gui = Gui::default();
