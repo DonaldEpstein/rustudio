@@ -89,6 +89,13 @@ and MeshParts (`CSGPHS` versions 3 to 8 and `CSGK` keys) that
 `crates/rustudio-physics/src/csgphs.rs` reads. The reader is rustudio's own;
 no code of rbx_mesh is copied or built in.
 
+## libc++
+
+`crates/rustudio-physics/src/split/select.rs` is `std::nth_element` of
+[libc++](https://github.com/llvm/llvm-project) (LLVM 17), © the LLVM Project's
+contributors, Apache-2.0 with LLVM Exceptions (https://llvm.org/LICENSE.txt),
+rewritten in Rust.
+
 ## ReShade FX language
 
 `crates/rustudio-reshade-fx` compiles ReShade FX effects (`.fx`) to WGSL. Its

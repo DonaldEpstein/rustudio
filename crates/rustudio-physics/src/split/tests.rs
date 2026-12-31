@@ -1,0 +1,298 @@
+//! Where a test speaks of Studio, its numbers are what Studio 0.751 made of the
+//! same meshes.
+
+use std::f64::consts::{PI, TAU};
+
+use glam::DVec3;
+use rapier3d::rayon::ThreadPoolBuilder;
+
+use super::hull::volume_and_area;
+use super::tunable::{merges_at, Piece, Split};
+use super::*;
+
+/// Triangles, three points each.
+type Triangles = Vec<Vec3>;
+
+fn quad(out: &mut Triangles, [a, b, c, d]: [Vec3; 4]) {
+    out.extend([a, b, c, a, c, d]);
+}
+
+/// A box without the sides (-x, +x, -y, +y, -z, +z) in `skip`.
+fn cuboid(lo: [f32; 3], hi: [f32; 3], skip: &[usize]) -> Triangles {
+    let at = |i: usize| Vec3::from_array(std::array::from_fn(|k| if i >> k & 1 == 0 { lo[k] } else { hi[k] }));
+    let mut out = Vec::new();
+    for (side, corners) in [[0, 4, 6, 2], [1, 3, 7, 5], [0, 1, 5, 4], [2, 6, 7, 3], [0, 2, 3, 1], [4, 5, 7, 6]].into_iter().enumerate() {
+        if !skip.contains(&side) {
+            quad(&mut out, corners.map(at));
+        }
+    }
+    out
+}
+
+/// An outline (counter-clockwise) from z 0 to `depth`.
+fn prism(outline: &[(f32, f32)], depth: f32) -> Triangles {
+    let side = |a: (f32, f32), b: (f32, f32), c: (f32, f32)| (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+    let at = |i: usize, z: f32| Vec3::new(outline[i].0, outline[i].1, z);
+    let mut left: Vec<usize> = (0..outline.len()).collect();
+    let mut out = Vec::new();
+    while left.len() > 2 {
+        // The first corner that is an ear.
+        let n = left.len();
+        let ear = (0..n).find(|&k| {
+            let [a, b, c] = [left[(k + n - 1) % n], left[k], left[(k + 1) % n]].map(|i| outline[i]);
+            let within = |p| side(a, b, p) >= 0.0 && side(b, c, p) >= 0.0 && side(c, a, p) >= 0.0;
+            n == 3 || side(a, b, c) > 1e-6 && (0..n - 3).all(|m| !within(outline[left[(k + 2 + m) % n]]))
+        });
+        let k = ear.expect("an outline has an ear");
+        let [a, b, c] = [left[(k + n - 1) % n], left[k], left[(k + 1) % n]];
+        out.extend([at(a, depth), at(b, depth), at(c, depth), at(a, 0.0), at(c, 0.0), at(b, 0.0)]);
+        left.remove(k);
+    }
+    for i in 0..outline.len() {
+        let j = (i + 1) % outline.len();
+        quad(&mut out, [at(i, 0.0), at(j, 0.0), at(j, depth), at(i, depth)]);
+    }
+    out
+}
+
+fn l_shape() -> Triangles {
+    prism(&[(0.0, 0.0), (4.0, 0.0), (4.0, 1.0), (1.0, 1.0), (1.0, 5.0), (0.0, 5.0)], 2.0)
+}
+
+/// A floor plate with a hole that a slit leads to.
+fn plate() -> Triangles {
+    let inner = [(0.0, 5.0), (0.0, 2.0), (2.0, 2.0), (2.0, -2.0), (-2.0, -2.0), (-2.0, 2.0), (-0.5, 2.0), (-0.5, 5.0)];
+    prism(&[&[(-5.0, -5.0), (5.0, -5.0), (5.0, 5.0)][..], &inner, &[(-5.0, 5.0)]].concat(), 0.1)
+}
+
+fn star() -> Triangles {
+    let at = |i: usize| {
+        let (r, turn) = (if i % 2 == 0 { 5.0 } else { 2.0 }, PI * i as f64 / 5.0 + 0.1);
+        ((r * turn.cos()) as f32, (r * turn.sin()) as f32)
+    };
+    prism(&(0..10).map(at).collect::<Vec<_>>(), 1.5)
+}
+
+fn comb() -> Triangles {
+    let mut outline = vec![(0.0, 0.0), (24.0, 0.0)];
+    for i in 0..12 {
+        let (x, tip) = ((24 - 2 * i) as f32, (5 + i % 3) as f32);
+        outline.extend([(x, 1.0), (x, tip), (x - 1.0, tip), (x - 1.0, 1.0)]);
+    }
+    outline.push((0.0, 1.0));
+    prism(&outline, 2.0)
+}
+
+fn table() -> Triangles {
+    let mut out = cuboid([-4.0, 3.0, -3.0], [4.0, 3.5, 3.0], &[]);
+    for (x, z) in [(-3.6, -2.6), (-3.6, 2.2), (3.2, -2.6), (3.2, 2.2)] {
+        out.extend(cuboid([x, 0.0, z], [x + 0.4, 3.0, z + 0.4], &[]));
+    }
+    out
+}
+
+fn torus() -> Triangles {
+    let at = |i: usize, j: usize| {
+        let (a, b) = (TAU * (i % 24) as f64 / 24.0, TAU * (j % 12) as f64 / 12.0);
+        let r = 4.0 + 1.2 * b.cos();
+        DVec3::new(r * a.cos(), r * a.sin(), 1.2 * b.sin()).as_vec3()
+    };
+    let mut out = Vec::new();
+    for i in 0..24 {
+        for j in 0..12 {
+            quad(&mut out, [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)]);
+        }
+    }
+    out
+}
+
+/// A bent surface without thickness.
+fn sheet() -> Triangles {
+    let mut out = Vec::new();
+    for i in 0..8 {
+        let [a, b] = [i, i + 1].map(|i| -2.0 + 0.5 * i as f32);
+        let at = |x: f32, z: f32| Vec3::new(x, 0.3 * x * x, z);
+        quad(&mut out, [at(a, -2.0), at(a, 2.0), at(b, 2.0), at(b, -2.0)]);
+    }
+    out
+}
+
+/// A block with a surface standing on it.
+fn fin() -> Triangles {
+    let mut out = cuboid([-2.0, 0.0, -2.0], [2.0, 1.0, 2.0], &[]);
+    quad(&mut out, [Vec3::new(0.0, 1.0, -2.0), Vec3::new(0.0, 1.0, 2.0), Vec3::new(0.0, 3.0, 2.0), Vec3::new(0.0, 3.0, -2.0)]);
+    out
+}
+
+fn split_within(points: &[Vec3], steps: u64) -> Result<Split, Unsplit> {
+    let triangles: Vec<[u32; 3]> = (0..points.len() as u32 / 3).map(|t| [0, 1, 2].map(|k| 3 * t + k)).collect();
+    Split::new(points, &triangles, &Work::new(steps, &|| false))
+}
+
+fn split(points: &[Vec3]) -> Split {
+    split_within(points, u64::MAX).expect("it has a surface")
+}
+
+/// The volumes from large to small.
+fn volumes(pieces: &[Piece]) -> Vec<f32> {
+    let mut all: Vec<f32> = pieces.iter().map(|p| volume_and_area(&p.points, &p.triangles).0).collect();
+    all.sort_by(|a, b| b.total_cmp(a));
+    all
+}
+
+/// The mesh stretched so that its longest side is `longest`. (From corners
+/// rounded as in the recorded ones: symmetric meshes hang on it.)
+fn sized(mesh: &[Vec3], longest: f32) -> Triangles {
+    let mesh = mesh.iter().map(|p| ((p.as_dvec3() * 1e5).round() / 1e5).as_vec3());
+    let (lo, hi) = mesh.clone().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), p| (lo.min(p), hi.max(p)));
+    let scale = longest / (hi - lo).max_element();
+    mesh.map(|p| p * scale).collect()
+}
+
+/// Of a sword, a room, a table, a ring and an L.
+#[test]
+fn a_precision_leaves_as_many_pieces_as_in_studio() {
+    for (full, at_eighths) in [
+        (32, [1, 1, 1, 3, 5, 9, 14, 22, 32]),
+        (8, [1, 1, 1, 1, 2, 3, 4, 6, 8]),
+        (3, [1, 1, 1, 1, 1, 1, 2, 2, 3]),
+        (4, [1, 1, 1, 1, 1, 2, 2, 3, 4]),
+        (2, [1, 1, 1, 1, 1, 1, 1, 2, 2]),
+    ] {
+        let steps: [f32; 9] = std::array::from_fn(|i| (i as f32 / 8.0 * 255.0).round() / 255.0);
+        assert_eq!(steps.map(|p| full - merges_at(p, full - 1)), at_eighths, "{full}");
+    }
+    assert_eq!([0.5, 0.75].map(|p| 96 - merges_at(p, 95)), [13, 41]);
+}
+
+/// The precision (0 to 255) a part of a size starts with, and its pieces.
+#[test]
+fn parts_start_with_studios_precision_and_pieces() {
+    #[rustfmt::skip]
+    let recorded: [(&str, Triangles, f32, f32, &[f32]); 14] = [
+        ("l", l_shape(), 5.0, 255.0, &[8.999979, 7.0]),
+        ("l", l_shape(), 60.0, 255.0, &[15551.964, 12096.0]),
+        ("plate", plate(), 8.0, 202.0, &[5.12, 0.5376, 0.4608]),
+        ("plate", plate(), 60.0, 255.0, &[453.6, 453.6, 453.6, 226.8, 194.4]),
+        ("star", star(), 8.0, 232.0, &[13.44337, 5.32705, 5.32704, 5.32704]),
+        ("star", star(), 500.0, 255.0, &[1300551.0, 1300549.0, 1300546.8, 1300546.0, 1300545.9]),
+        ("comb", comb(), 8.0, 161.0, &[8.296296, 2.0925972, 1.3518518, 0.4629632]),
+        ("comb", comb(), 24.0, 190.0, &[244.0, 56.5, 12.5, 12.5, 10.5, 8.5]),
+        ("comb", comb(), 60.0, 248.0, &[2671.873, 195.313, 195.3126, 195.3125, 195.3125, 164.063, 164.0625, 164.0625, 140.625, 132.8128, 132.8125, 132.8125]),
+        ("table", table(), 8.0, 255.0, &[24.0, 0.48, 0.48, 0.48, 0.48]),
+        ("torus", torus(), 8.0, 172.0, &[9.039047, 9.039047, 9.039047, 9.039047, 4.164797, 4.164796, 4.164795, 4.164792]),
+        ("open box", cuboid([-2.0; 3], [2.0; 3], &[3]), 4.0, 255.0, &[64.0]),
+        ("fin", fin(), 4.0, 161.0, &[16.0, 0.0]),
+        ("sheet", sheet(), 8.0, 105.0, &[4.8, 4.8, 1.2]),
+    ];
+    for (name, mesh, size, byte, want) in recorded {
+        let split = split(&sized(&mesh, size));
+        let precision = split.automatic_precision(size);
+        let got = volumes(&split.pieces(precision));
+        assert_eq!((precision * 255.0).round(), byte, "{name} at {size}: {got:?}");
+        assert_eq!(got.len(), want.len(), "{name} at {size}: {got:?}");
+        assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3 * want[0]), "{name} at {size}: {got:?}");
+    }
+}
+
+/// The counts at precision 1 are Studio's.
+#[test]
+fn a_mesh_is_split_and_merged_to_one() {
+    let of = |mesh: &[Vec3], precisions: &[f32]| precisions.iter().map(|p| split(mesh).pieces(*p).len()).collect::<Vec<_>>();
+    // Thirteen in all, and at 1/2 and 0 what the cube leaves of them.
+    assert_eq!(of(&comb(), &[1.0, 0.5, 0.0]), [13, 2, 1]);
+    assert_eq!(of(&sized(&torus(), 500.0), &[1.0, 0.0]), [24, 1]);
+    assert_eq!(of(&sized(&sheet(), 500.0), &[1.0]), [30]);
+    assert_eq!(of(&sized(&fin(), 500.0), &[1.0]), [5]);
+    // At 0 it is the hull of the mesh.
+    let hull = &split(&star()).pieces(0.0)[0];
+    assert_eq!(hull.points.len(), 10);
+}
+
+/// Every edge of a piece has a triangle on both sides, flat pieces too.
+#[test]
+fn pieces_are_closed() {
+    for mesh in [comb(), torus(), sheet(), fin()] {
+        for piece in split(&mesh).pieces(1.0) {
+            let mut edges: Vec<[u32; 2]> = piece.triangles.iter().flat_map(|&[a, b, c]| [[a, b], [b, c], [c, a]]).collect();
+            edges.sort_unstable();
+            assert!(edges.windows(2).all(|w| w[0] != w[1]) && edges.iter().all(|&[a, b]| edges.binary_search(&[b, a]).is_ok()));
+        }
+    }
+}
+
+#[test]
+fn any_number_of_threads_gives_the_same_pieces() {
+    let all = |threads: usize| {
+        ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+            [comb(), torus(), sheet()].map(|mesh| {
+                let split = split(&mesh);
+                [1.0, 0.7, 0.3].map(|p| split.pieces(p).into_iter().map(|p| (p.points, p.triangles)).collect::<Vec<_>>())
+            })
+        })
+    };
+    let one = all(1);
+    assert_eq!(one, all(1));
+    assert_eq!(one, all(7));
+}
+
+/// Mesh files come from anyone.
+#[test]
+fn broken_meshes_end_without_a_panic() {
+    let mut seed = 1u32;
+    let mut random = move || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) as f32 / (1 << 23) as f32 - 1.0
+    };
+    let mut point = || Vec3::new(random(), random(), random());
+    let cube = cuboid([-1.0; 3], [1.0; 3], &[]);
+    let soup: Triangles = (0..120).map(|_| point()).collect();
+    let fan: Triangles = (0..80).flat_map(|_| [Vec3::ZERO, point(), point()]).collect();
+    let mut dust = Triangles::new();
+    for _ in 0..200 {
+        let near = point();
+        dust.extend((0..3).map(|_| near + point() * 1e-3));
+    }
+    for mesh in [&soup, &fan, &dust] {
+        // (What it makes of them is not the point, only that it is usable.)
+        if let Ok(split) = split_within(mesh, 1_000_000_000) {
+            for precision in [1.0, 0.5, 0.0, f32::NAN] {
+                assert!(split.pieces(precision).iter().flat_map(|p| &p.points).all(|p| p.is_finite()));
+            }
+        }
+    }
+    let twice = [&cube[..], &cube[..]].concat();
+    let inside_out: Triangles = cube.as_chunks::<3>().0.iter().flat_map(|&[a, b, c]| [a, c, b]).collect();
+    for mesh in [twice, inside_out, sized(&cube, 1e-6), sized(&cube, 1e18)] {
+        let _ = split_within(&mesh, 1_000_000_000);
+    }
+    let no_surface: [Triangles; 8] = [
+        vec![],
+        vec![Vec3::ONE; 3],
+        vec![Vec3::ONE; 300],
+        vec![Vec3::ZERO, Vec3::X, Vec3::X * 2.0],
+        cube.iter().map(|p| *p * f32::NAN).collect(),
+        cube.iter().map(|p| *p * f32::INFINITY).collect(),
+        cube.iter().map(|p| *p * 3e38).collect(),
+        cube.iter().map(|p| *p * 1e-44).collect(),
+    ];
+    for (i, mesh) in no_surface.iter().enumerate() {
+        assert!(split_within(mesh, u64::MAX).map_or(true, |s| s.pieces(1.0).is_empty()), "{i}");
+    }
+}
+
+#[test]
+fn work_has_a_bound_and_can_be_stopped() {
+    let mesh = torus();
+    let most = Work::new(u64::MAX, &|| false);
+    let triangles: Vec<[u32; 3]> = (0..mesh.len() as u32 / 3).map(|t| [0, 1, 2].map(|k| 3 * t + k)).collect();
+    assert!(Split::new(&mesh, &triangles, &most).is_ok());
+    let used = u64::MAX - most.left();
+    assert!(split_within(&mesh, used).is_ok());
+    assert_eq!(split_within(&mesh, used - 1).err(), Some(Unsplit::TooMuchWork));
+    for after in [0, 1, 100, 1000] {
+        let asked = AtomicU64::new(0);
+        let stop = || asked.fetch_add(1, Ordering::Relaxed) >= after;
+        assert_eq!(Split::new(&mesh, &triangles, &Work::new(u64::MAX, &stop)).err(), Some(Unsplit::Stopped));
+    }
+}

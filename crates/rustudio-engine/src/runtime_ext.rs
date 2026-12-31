@@ -13591,9 +13591,12 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                     .flatten()
             } else if coll_fid == rustudio_physics::physics_mesh::FIDELITY_BOX {
                 Some(match &parsed_mesh {
-                    Some(m) => rustudio_physics::physics_mesh::stored_config(m, size, coll_fid, 1.0),
+                    Some(m) => rustudio_physics::physics_mesh::stored_config(m, size, coll_fid, Default::default()),
                     None => rustudio_physics::physics_mesh::build_box_physical_config(size),
                 })
+            } else if coll_fid == rustudio_physics::physics_mesh::FIDELITY_TUNABLE {
+                // (Split by now on a worker, which the script waited for.)
+                parsed_mesh.as_ref().map(|m| rustudio_physics::physics_mesh::stored_config(m, size, coll_fid, Default::default()))
             } else {
                 // On single-threaded wasm32, bake fast single-hull PhysicalConfigData
                 // inline, but skip slow V-HACD for Default/Precise so anchored parts
@@ -13622,7 +13625,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                         };
                         parsed_mesh.as_ref().map(|m| match cached_hulls {
                             Some(h) => rustudio_physics::physics_mesh::stored_config_from_hulls(m, &h, size, coll_fid),
-                            None => rustudio_physics::physics_mesh::stored_config(m, size, coll_fid, 1.0),
+                            None => rustudio_physics::physics_mesh::stored_config(m, size, coll_fid, Default::default()),
                         })
                     })
                     .flatten()

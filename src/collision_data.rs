@@ -9,7 +9,9 @@
 //! themselves only stay on the part until then.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::Arc;
 
 use rbx_dom_weak::types::{Enum, Ref, SharedString, Variant};
 use rbx_dom_weak::{Instance, Ustr};
@@ -17,6 +19,7 @@ use rustudio_core::assets::{AssetStore, Fetch};
 use rustudio_core::collision_data::{airflow_mesh, stored_fidelity};
 use rustudio_core::doc::{self, Document, Mark, Marks, Reader};
 use rustudio_core::{mesh, ukey};
+use rustudio_physics::collision::Tuning;
 use rustudio_physics::physics_mesh::{stored_config, FIDELITY_BOX, FIDELITY_TUNABLE};
 
 /// Enum.FluidFidelity.UsePreciseGeometry.
@@ -27,10 +30,25 @@ pub(crate) const PRECISE_AIRFLOW: u32 = 2;
 pub(crate) struct CollisionEdits {
     doc_id: u64,
     parts: Vec<Ref>,
-    /// What a worker is making: splitting a big mesh takes a second.
-    making: Option<(Shape, Receiver<Option<Data>>)>,
+    /// What a worker is making: splitting a big mesh takes seconds.
+    making: Option<Making>,
+    made_in_frame: bool,
     /// None: the mesh can't be read.
     made: HashMap<Shape, Option<Data>>,
+}
+
+struct Making {
+    shape: Shape,
+    result: Receiver<Option<Data>>,
+    /// Whether a part still has the value: not after undo or a newer one.
+    wanted: bool,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Making {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 /// What a part stores for a value.
@@ -48,8 +66,16 @@ struct Shape {
 /// A value that needs data made from the part's mesh.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Value {
-    Collision { fidelity: u32, precision: u32 },
+    Collision { fidelity: u32, tuning: Option<TunedFor> },
     PreciseAirflow { union: bool },
+}
+
+/// What Tunable's pieces depend on besides the mesh: the part's Size, and its
+/// precision where it has one.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TunedFor {
+    size: [u32; 3],
+    precision: Option<u32>,
 }
 
 impl Value {
@@ -63,13 +89,18 @@ impl Value {
 }
 
 impl Shape {
-    fn data(&self, mesh: &[u8]) -> Option<Data> {
+    fn data(&self, mesh: &[u8], stop: &AtomicBool) -> Option<Data> {
         let mesh = mesh::parse(mesh).ok()?;
         let extent = mesh::initial_size(&mesh)?;
         let size = self.size.map_or(extent, |s| glam::Vec3::from_array(s.map(f32::from_bits)));
         Some(match self.value {
-            Value::Collision { fidelity, precision } => {
-                stored_config(&mesh, size, fidelity, f32::from_bits(precision)).dom_properties().into()
+            Value::Collision { fidelity, tuning } => {
+                let tuning = Tuning {
+                    size: tuning.map(|t| glam::Vec3::from_array(t.size.map(f32::from_bits))),
+                    precision: tuning.and_then(|t| t.precision).map(f32::from_bits),
+                    stop: &|| stop.load(Ordering::Relaxed),
+                };
+                stored_config(&mesh, size, fidelity, tuning).dom_properties().into()
             }
             Value::PreciseAirflow { union } => airflow(PRECISE_AIRFLOW, airflow_mesh(&mesh, size, union)),
         })
@@ -105,19 +136,24 @@ fn is_set(inst: &Instance) -> bool {
 }
 
 /// The CollisionFidelity and CollisionPrecision `inst` is to have: those set on
-/// it, else its data's. Precision is as the data keeps it, in steps of 1/255.
-pub(crate) fn wanted(doc: &Document, inst: &Instance) -> (u32, f32) {
+/// it, else its data's. Precision is as the data keeps it, in steps of 1/255;
+/// a part that only now becomes Tunable has none until its mesh is split.
+pub(crate) fn wanted(doc: &Document, inst: &Instance) -> (u32, Option<f32>) {
     let (stored, stored_precision) = stored_fidelity(doc, inst);
     let [fidelity, precision] = value_keys().map(|key| inst.properties.get(&key));
     let fidelity = if let Some(Variant::Enum(e)) = fidelity { e.to_u32() } else { stored };
     let precision = match precision {
-        Some(Variant::Float32(p)) => p.max(0.0).min(1.0),
-        _ if stored == FIDELITY_TUNABLE => stored_precision,
-        // An estimate: Studio 0.751 starts most parts at 1 too, but works out
-        // a lower value for some from their size.
-        _ => 1.0,
+        Some(Variant::Float32(p)) => Some(p.max(0.0).min(1.0)),
+        _ => (stored == FIDELITY_TUNABLE).then_some(stored_precision),
     };
-    (fidelity, (precision * 255.0).round() / 255.0)
+    (fidelity, precision.map(|p| (p * 255.0).round() / 255.0))
+}
+
+/// The properties that set what `wanted` says.
+pub(crate) fn values(fidelity: u32, precision: Option<f32>) -> impl Iterator<Item = (Ustr, Variant)> {
+    let [fidelity_key, precision_key] = value_keys();
+    let precision = precision.filter(|_| fidelity == FIDELITY_TUNABLE).map(|p| (precision_key, Variant::Float32(p)));
+    std::iter::once((fidelity_key, Variant::Enum(Enum::from_u32(fidelity)))).chain(precision)
 }
 
 fn mesh_uri(doc: &Document, r: Ref) -> Option<String> {
@@ -143,7 +179,23 @@ impl CollisionEdits {
         if let Some(made) = self.made.get(&shape) {
             return made.clone().map_or(Lookup::Failed, Lookup::Made);
         }
-        if self.making.is_some() {
+        if let Some(making) = self.making.as_mut() {
+            if making.shape == shape {
+                making.wanted = true;
+                if !all {
+                    return Lookup::Making;
+                }
+                let made = making.result.recv().ok().flatten();
+                self.making = None;
+                self.made.insert(shape, made.clone());
+                return made.map_or(Lookup::Failed, Lookup::Made);
+            }
+            if !all {
+                return Lookup::Making;
+            }
+        }
+        // (The browser makes them in the frame: one each.)
+        if cfg!(target_arch = "wasm32") && !all && std::mem::replace(&mut self.made_in_frame, true) {
             return Lookup::Making;
         }
         let mesh = match rustudio_core::assets::cached_bytes(&shape.mesh, folder) {
@@ -156,11 +208,12 @@ impl CollisionEdits {
         let made = match mesh {
             Fetch::Pending => return Lookup::Downloading,
             Fetch::Unavailable(_) => None,
-            Fetch::Ready(mesh) if all || cfg!(target_arch = "wasm32") => shape.data(&mesh),
+            Fetch::Ready(mesh) if all || cfg!(target_arch = "wasm32") => shape.data(&mesh, &AtomicBool::new(false)),
             Fetch::Ready(mesh) => {
-                let (send, worker) = channel();
-                self.making = Some((shape.clone(), worker));
-                let work = move || drop(send.send(shape.data(&mesh)));
+                let (send, result) = channel();
+                let stop = Arc::new(AtomicBool::new(false));
+                self.making = Some(Making { shape: shape.clone(), result, wanted: true, stop: stop.clone() });
+                let work = move || drop(send.send(shape.data(&mesh, &stop)));
                 if let Err(e) = std::thread::Builder::new().name("collision-data".into()).spawn(work) {
                     log::warn!("collision data: {e}");
                 }
@@ -200,12 +253,13 @@ impl crate::app::Editor {
                 }
             }
         }
-        if let Some((shape, worker)) = edits.making.take() {
-            let made = if all { worker.recv().map_err(|_| TryRecvError::Disconnected) } else { worker.try_recv() };
-            if made == Err(TryRecvError::Empty) {
-                edits.making = Some((shape, worker));
-            } else {
-                edits.made.insert(shape, made.ok().flatten());
+        edits.made_in_frame = false;
+        if let Some(making) = &mut edits.making {
+            making.wanted = false;
+            let made = making.result.try_recv();
+            if made != Err(TryRecvError::Empty) {
+                edits.made.insert(making.shape.clone(), made.ok().flatten());
+                edits.making = None;
             }
         }
         let folder = doc.path.as_deref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
@@ -218,8 +272,15 @@ impl crate::app::Editor {
             if let Some(cause) = value_keys().into_iter().find(|key| inst.properties.contains_key(key)) {
                 let (fidelity, precision) = wanted(doc, inst);
                 let stored = stored_fidelity(doc, inst);
-                let same = stored.0 == fidelity && (fidelity != FIDELITY_TUNABLE || stored.1 == precision);
-                let value = Value::Collision { fidelity, precision: precision.to_bits() };
+                let same = stored.0 == fidelity && (fidelity != FIDELITY_TUNABLE || Some(stored.1) == precision);
+                let tuning = (fidelity == FIDELITY_TUNABLE).then(|| {
+                    let size = match inst.properties.get(&ukey!("Size")) {
+                        Some(Variant::Vector3(v)) => [v.x, v.y, v.z],
+                        _ => [1.0; 3],
+                    };
+                    TunedFor { size: size.map(f32::to_bits), precision: precision.map(f32::to_bits) }
+                });
+                let value = Value::Collision { fidelity, tuning };
                 // (A part reads as Box without any data too, and the box may
                 // belong around its mesh.)
                 let done = same && fidelity != FIDELITY_BOX;
@@ -285,6 +346,9 @@ impl crate::app::Editor {
                 }
             }
         }
+        if edits.making.as_ref().is_some_and(|making| !making.wanted) {
+            edits.making = None;
+        }
         if edits.parts.is_empty() {
             edits.made.clear();
         }
@@ -329,10 +393,11 @@ mod tests {
         }
         let shape = l_shape(id);
         let size = mesh::initial_size(&shape).unwrap();
-        let data = stored_config(&shape, size, FIDELITY_DEFAULT, 1.0).dom_properties();
+        let data = stored_config(&shape, size, FIDELITY_DEFAULT, Tuning::default()).dom_properties();
         let part = |class: &str, name: &str| {
-            let size = Variant::Vector3(rustudio_core::math::rv3(size));
-            let part = InstanceBuilder::new(class).with_name(name).with_property("InitialSize", size.clone()).with_property("Size", size);
+            // (At its own 2 studs Tunable would start with a single piece.)
+            let [size, initial] = [size * 8.0, size].map(|v| Variant::Vector3(rustudio_core::math::rv3(v)));
+            let part = InstanceBuilder::new(class).with_name(name).with_property("InitialSize", initial).with_property("Size", size);
             data.iter().cloned().fold(part, |part, (name, value)| part.with_property(name, value))
         };
         let mesh_part = |name| part("MeshPart", name).with_property("MeshId", Variant::ContentId(ContentId::from(id)));
@@ -594,6 +659,27 @@ mod tests {
             ed.settle_collision_data(false);
             assert_eq!((fidelity(&ed.game.doc, r), data(&ed.game.doc)), (FIDELITY_HULL, after));
         }
+    }
+
+    /// Undo and a newer value end the work on the old one.
+    #[test]
+    fn a_value_that_is_gone_is_not_made_any_longer() {
+        let (mut app, [part, _]) = editor(&egui::Context::default());
+        let ed = &mut app.ed;
+        let tunable = |ed: &mut crate::app::Editor, precision: f32| {
+            let set = values(FIDELITY_TUNABLE, Some(precision)).map(|(name, value)| (part, name, value)).collect();
+            ed.game.doc.set_props("Set CollisionFidelity", set, None);
+            // (The first frame ends the old work, the next starts the new.)
+            ed.settle_collision_data(false);
+            ed.settle_collision_data(false);
+            ed.collision_edits.making.as_ref().map(|making| making.stop.clone()).expect("a worker is on it")
+        };
+        ed.settle_collision_data(true);
+        let old = tunable(ed, 0.5);
+        let new = tunable(ed, 1.0);
+        assert_eq!((old.load(Ordering::Relaxed), new.load(Ordering::Relaxed)), (true, false));
+        ed.settle_collision_data(true);
+        assert_eq!((fidelity(&ed.game.doc, part), precision(&ed.game.doc, part)), (FIDELITY_TUNABLE, 1.0));
     }
 
     /// Frames go on while the data is made; the parts get it when it is there.

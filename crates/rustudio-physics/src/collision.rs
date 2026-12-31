@@ -2,6 +2,7 @@
 //!
 //! - Box (2): the part's box (physics.rs builds it, no mesh needed).
 //! - Hull (1): one convex hull of the mesh's vertices.
+//! - Tunable (4): split along its concave edges (split/), at the part's Size.
 //! - Default (0) and PreciseConvexDecomposition (3): an approximate convex
 //!   decomposition of the mesh (parry's V-HACD). Studio decomposes with its
 //!   own HACD, tuned by fast-ints read from Studio:
@@ -24,6 +25,9 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use glam::Vec3;
 use rapier3d::parry::transformation::vhacd::{VHACDParameters, VHACD};
 use rapier3d::prelude as rp;
+
+use crate::split::tunable::{Piece, Split};
+use crate::split::{Unsplit, Work};
 
 /// Enum.CollisionFidelity values (Roblox docs).
 pub const FIDELITY_DEFAULT: u32 = 0;
@@ -53,7 +57,7 @@ struct Store {
 }
 
 /// Bump when the decomposition settings change (old cache files are ignored).
-const CACHE_VERSION: &str = "hacd-c0.01-v1";
+const CACHE_VERSION: &str = "hacd-c0.01-v2";
 
 fn store() -> &'static Store {
     static S: OnceLock<Store> = OnceLock::new();
@@ -104,80 +108,103 @@ fn store() -> &'static Store {
     })
 }
 
-/// Pieces of a Tunable part at `precision` (CollisionPrecision, 0 to 1) which
-/// has `full` at 1, as observed in Studio 0.751: all are joined into one at 0,
-/// and `precision` cubed of those joins are left out.
-fn tunable_pieces(full: usize, precision: f32) -> usize {
-    let joins = full.saturating_sub(1);
-    full - joins.min((joins as f32 * (1.0 - precision.powi(3))).round() as usize)
+/// What Tunable depends on besides the mesh.
+#[derive(Clone, Copy)]
+pub struct Tuning<'a> {
+    /// The part's Size, None for its InitialSize.
+    pub size: Option<Vec3>,
+    /// CollisionPrecision, None for the one Studio 0.751 starts a part with.
+    pub precision: Option<f32>,
+    /// Asked now and then: true gives the work up, and the result is no use.
+    pub stop: &'a (dyn Fn() -> bool + Sync),
 }
 
-/// Joins `hulls` two at a time until `count` are left, first those that take
-/// in the least empty space.
-fn join_pieces(hulls: Vec<Vec<Vec3>>, count: usize) -> Vec<Vec<Vec3>> {
-    use rapier3d::parry::shape::Shape;
-    struct Piece {
-        points: Vec<rp::Vector>,
-        volume: f32,
-        lo: rp::Vector,
-        hi: rp::Vector,
+impl Default for Tuning<'_> {
+    fn default() -> Self {
+        Tuning { size: None, precision: None, stop: &|| false }
     }
-    struct Join {
-        of: [usize; 2],
-        filled: f32,
-        piece: Piece,
-    }
-    let piece = |points: Vec<rp::Vector>| {
-        let hull = convex_piece(&points)?;
-        let aabb = hull.local_aabb();
-        Some(Piece { volume: hull.mass_properties(1.0).mass(), points: hull.points().to_vec(), lo: aabb.mins, hi: aabb.maxs })
-    };
-    let mut left = hulls.len();
-    let mut pieces: Vec<Option<Piece>> =
-        hulls.iter().map(|h| piece(h.iter().map(|p| rp::Vector::new(p.x, p.y, p.z)).collect())).collect();
-    if left <= count || pieces.iter().any(Option::is_none) {
-        return hulls;
-    }
-    let join = |pieces: &[Option<Piece>], a: usize, b: usize, apart: bool| {
-        let (p, q) = (pieces[a].as_ref()?, pieces[b].as_ref()?);
-        const NEAR: f32 = 1e-3;
-        let near = |k: usize| p.lo[k] <= q.hi[k] + NEAR && q.lo[k] <= p.hi[k] + NEAR;
-        if !apart && !(0..3).all(near) {
+}
+
+/// The threads that split meshes. (The browser has none.)
+fn split_pool() -> Option<&'static rapier3d::rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rapier3d::rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        if cfg!(target_arch = "wasm32") {
             return None;
         }
-        let joined = piece(p.points.iter().chain(&q.points).copied().collect())?;
-        Some(Join { of: [a, b], filled: joined.volume - p.volume - q.volume, piece: joined })
-    };
-    let all = |pieces: &[Option<Piece>], apart: bool| -> Vec<Join> {
-        (0..pieces.len()).flat_map(|b| (0..b).map(move |a| (a, b))).filter_map(|(a, b)| join(pieces, a, b, apart)).collect()
-    };
-    let mut joins = all(&pieces, false);
-    while left > count {
-        if joins.is_empty() {
-            joins = all(&pieces, true);
-        }
-        let Some(best) = (0..joins.len()).min_by(|&i, &j| joins[i].filled.total_cmp(&joins[j].filled)) else { break };
-        let Join { of, piece, .. } = joins.swap_remove(best);
-        joins.retain(|j| !j.of.iter().any(|k| of.contains(k)));
-        for k in of {
-            pieces[k] = None;
-        }
-        pieces.push(Some(piece));
-        let new = pieces.len() - 1;
-        joins.extend((0..new).filter_map(|k| join(&pieces, k, new, false)));
-        left -= 1;
+        // (Two are left for the editor's window and the game.)
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(2).clamp(1, 8);
+        rapier3d::rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("split-{i}")).build().ok()
+    })
+    .as_ref()
+}
+
+/// The meshes split last, so that another precision, or another part with the
+/// same mesh at the same size, only takes making the merges.
+type Splits = VecDeque<(Vec<Vec3>, Result<Arc<Split>, Unsplit>)>;
+static SPLITS: Mutex<Splits> = Mutex::new(VecDeque::new());
+
+fn split_mesh(points: &[Vec3], stop: &(dyn Fn() -> bool + Sync)) -> Result<Arc<Split>, Unsplit> {
+    const KEPT: usize = if cfg!(any(target_os = "ios", target_os = "android", target_arch = "wasm32")) { 1 } else { 4 };
+    if let Some((_, split)) = SPLITS.lock().expect("split meshes").iter().find(|(of, _)| *of == points) {
+        return split.clone();
     }
-    pieces.into_iter().flatten().map(|p| p.points.iter().map(|v| Vec3::new(v.x, v.y, v.z)).collect()).collect()
+    let steps = if cfg!(target_arch = "wasm32") { rustudio_core::mech::SPLIT_MAX_STEPS_BROWSER } else { rustudio_core::mech::SPLIT_MAX_STEPS };
+    let work = Work::new(steps, stop);
+    let triangles: Vec<[u32; 3]> = (0..points.len() as u32 / 3).map(|t| [3 * t, 3 * t + 1, 3 * t + 2]).collect();
+    let split = || Split::new(points, &triangles, &work).map(Arc::new);
+    let split = match split_pool() {
+        Some(pool) => pool.install(split),
+        None => split(),
+    };
+    if matches!(split, Err(Unsplit::TooMuchWork)) {
+        let text = format!("CollisionFidelity.Tunable: a mesh of {} triangles is too complex to split here, so it collides as one convex hull", triangles.len());
+        rustudio_core::studio_content::post(false, text);
+    }
+    if !matches!(split, Err(Unsplit::Stopped)) {
+        let mut splits = SPLITS.lock().expect("split meshes");
+        splits.truncate(KEPT - 1);
+        splits.push_front((points.to_vec(), split.clone()));
+    }
+    split
+}
+
+/// The pieces of a Tunable part whose mesh has these triangles (three points
+/// each, at the part's size), and its precision. `longest`: the part's longest
+/// side.
+pub(crate) fn tunable_pieces(points: Vec<Vec3>, longest: f32, tuning: Tuning) -> Option<(Vec<Piece>, f32)> {
+    let mut points = points;
+    if !points.iter().all(|p| p.is_finite()) {
+        points = points.as_chunks::<3>().0.iter().filter(|t| t.iter().all(|p| p.is_finite())).flatten().copied().collect();
+    }
+    match split_mesh(&points, tuning.stop) {
+        Ok(split) => {
+            let precision = tuning.precision.unwrap_or_else(|| split.automatic_precision(longest));
+            Some((split.pieces(precision), precision)).filter(|(pieces, _)| !pieces.is_empty())
+        }
+        // All in one is what precision 0 is.
+        Err(Unsplit::TooMuchWork) => Some((vec![Piece::around(&points)?], 0.0)),
+        Err(Unsplit::Stopped | Unsplit::NoSurface) => None,
+    }
+}
+
+/// `tunable_pieces` for a mesh without a part, in its unit box.
+fn tunable_unit_pieces(id: &str) -> Option<Vec<Vec<Vec3>>> {
+    let bytes = rustudio_core::assets::cached_bytes(id, None)?;
+    let mesh = rustudio_core::mesh::parse(&bytes).ok()?;
+    let (centre, extent) = ((mesh.max + mesh.min) * 0.5, (mesh.max - mesh.min).max(Vec3::splat(1e-4)));
+    let (pieces, _) = tunable_pieces(mesh.positions, extent.max_element(), Tuning::default())?;
+    Some(pieces.into_iter().map(|p| p.points.iter().map(|p| (*p - centre) / extent).collect()).collect())
 }
 
 /// V-HACD settings for a fidelity: concavity 0.01 from Studio's HACD flags;
-/// the voxel grid is V-HACD's own default 64³ for Precise and Tunable and half
-/// that for Default, which Roblox documents as the coarser of the two.
+/// the voxel grid is V-HACD's own default 64³ for Precise and half that for
+/// Default, which Roblox documents as the coarser of the two.
 fn params(fidelity: u32) -> VHACDParameters {
     let resolution = if cfg!(any(target_os = "ios", target_os = "android")) {
         // 24³ (~14k voxels vs 262k at 64³) avoids 100+ MiB per-mesh spikes on iOS.
         24
-    } else if matches!(fidelity, FIDELITY_PRECISE | FIDELITY_TUNABLE) {
+    } else if fidelity == FIDELITY_PRECISE {
         64
     } else {
         32
@@ -205,6 +232,9 @@ pub fn clear_cache() {
     }
     if let Ok(mut st) = s.states.lock() {
         st.clear();
+    }
+    if let Ok(mut splits) = SPLITS.lock() {
+        splits.clear();
     }
     if let Some(m) = UNIT_PIECES_DONE.get() {
         if let Ok(mut g) = m.write() {
@@ -382,8 +412,8 @@ pub(crate) fn is_convex_positions(positions: &[Vec3]) -> bool {
 
 /// Normalizes raw triangle-list vertex positions into the unit box `[-0.5, 0.5]`
 /// (matching `assets::mesh_triangles`) and computes convex hulls for `fidelity`
-/// (and, for Tunable, `precision`).
-pub fn compute_from_positions(positions: &[Vec3], fidelity: u32, precision: f32) -> Option<Vec<Vec<Vec3>>> {
+/// (not Tunable, which depends on the size: `tunable_pieces`).
+pub fn compute_from_positions(positions: &[Vec3], fidelity: u32) -> Option<Vec<Vec<Vec3>>> {
     if positions.len() < 3 {
         return None;
     }
@@ -410,14 +440,13 @@ pub fn compute_from_positions(positions: &[Vec3], fidelity: u32, precision: f32)
         }
     }
     let (verts, faces) = weld_unit_triangles(&tris)?;
-    decompose_geometry(&verts, &faces, fidelity, precision, "<inline>")
+    decompose_geometry(&verts, &faces, fidelity, "<inline>")
 }
 
 fn decompose_geometry(
     verts: &[rp::Vector],
     faces: &[[u32; 3]],
     fidelity: u32,
-    precision: f32,
     label: &str,
 ) -> Option<Vec<Vec<Vec3>>> {
     if fidelity != FIDELITY_HULL && is_convex(verts, faces) {
@@ -446,11 +475,7 @@ fn decompose_geometry(
             }
         }
     };
-    let mut hulls = if fidelity == FIDELITY_HULL { whole() } else { pieces() };
-    if fidelity == FIDELITY_TUNABLE {
-        let count = tunable_pieces(hulls.len(), precision);
-        hulls = if count <= 1 { whole() } else { join_pieces(hulls, count) };
-    }
+    let hulls = if fidelity == FIDELITY_HULL { whole() } else { pieces() };
     (!hulls.is_empty()).then_some(hulls)
 }
 
@@ -505,7 +530,7 @@ fn is_convex(verts: &[rp::Vector], faces: &[[u32; 3]]) -> bool {
 fn compute(id: &str, fidelity: u32) -> Option<Vec<Vec<Vec3>>> {
     // A convex mesh is its own hull at every fidelity (checked before the
     // disk cache: older cache files hold V-HACD's pieces of these).
-    let geometry = (fidelity != FIDELITY_HULL).then(|| mesh_geometry(id)).flatten();
+    let geometry = (!matches!(fidelity, FIDELITY_HULL | FIDELITY_TUNABLE)).then(|| mesh_geometry(id)).flatten();
     if let Some((verts, faces)) = &geometry {
         if is_convex(verts, faces) {
             return Some(vec![verts.iter().map(|v| Vec3::new(v.x, v.y, v.z)).collect()]);
@@ -515,8 +540,12 @@ fn compute(id: &str, fidelity: u32) -> Option<Vec<Vec<Vec3>>> {
     if let Some(h) = path.as_deref().and_then(load_cached) {
         return Some(h);
     }
-    let (verts, faces) = geometry.or_else(|| mesh_geometry(id))?;
-    let hulls = decompose_geometry(&verts, &faces, fidelity, 1.0, id)?;
+    let hulls = if fidelity == FIDELITY_TUNABLE {
+        tunable_unit_pieces(id)?
+    } else {
+        let (verts, faces) = geometry.or_else(|| mesh_geometry(id))?;
+        decompose_geometry(&verts, &faces, fidelity, id)?
+    };
     // Hull just copies vertices on the caller's thread. Keep disk writes and
     // the initial directory scan on the background decomposition workers.
     if let Some(path) = path.filter(|_| fidelity != FIDELITY_HULL) {
@@ -565,7 +594,7 @@ pub fn is_pending(id: &str, fidelity: u32) -> bool {
     }
 }
 
-/// The convex pieces for a mesh at a fidelity (Hull, Default or Precise),
+/// The convex pieces for a mesh at a fidelity (Hull, Default, Precise or Tunable),
 /// starting the work in the background the first time.
 pub fn hulls(id: &str, fidelity: u32) -> Lookup {
     // On single-threaded wasm32 there are no V-HACD worker threads; wait for
@@ -857,44 +886,6 @@ pub fn l_prism_obj() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// As observed in Studio 0.751, for a sword, a room, a table, a ring, an L
-    /// and a comb.
-    #[test]
-    fn a_precision_leaves_as_many_pieces_as_in_studio() {
-        for (full, at_eighths) in [
-            (32, [1, 1, 1, 3, 5, 9, 14, 22, 32]),
-            (8, [1, 1, 1, 1, 2, 3, 4, 6, 8]),
-            (3, [1, 1, 1, 1, 1, 1, 2, 2, 3]),
-            (4, [1, 1, 1, 1, 1, 2, 2, 3, 4]),
-            (2, [1, 1, 1, 1, 1, 1, 1, 2, 2]),
-        ] {
-            let steps = std::array::from_fn(|i| (i as f32 / 8.0 * 255.0).round() / 255.0);
-            assert_eq!(steps.map(|p| tunable_pieces(full, p)), at_eighths, "{full}");
-        }
-        assert_eq!([0.5, 0.75].map(|p| tunable_pieces(96, p)), [13, 41]);
-    }
-
-    /// A row of cubes with a gap in the middle: joining goes on across it, but
-    /// only once every touching pair is one.
-    #[test]
-    fn pieces_join_where_the_least_is_filled_in() {
-        let cube = |x: f32| -> Vec<Vec3> {
-            (0..8).map(|i| Vec3::new(x + (i & 1) as f32, (i >> 1 & 1) as f32, (i >> 2) as f32)).collect()
-        };
-        let row: Vec<_> = [0.0, 1.0, 5.0, 6.0].map(cube).into();
-        let spans = |count: usize| {
-            let mut spans: Vec<_> = join_pieces(row.clone(), count)
-                .iter()
-                .map(|h| h.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p.x), hi.max(p.x))))
-                .collect();
-            spans.sort_by(|a, b| a.0.total_cmp(&b.0));
-            spans
-        };
-        assert_eq!(spans(4).len(), 4);
-        assert_eq!(spans(2), [(0.0, 2.0), (5.0, 7.0)]);
-        assert_eq!(spans(1), [(0.0, 7.0)]);
-    }
 
     #[test]
     fn collision_cache_bounds_writes_and_rejects_corrupt_entries() {

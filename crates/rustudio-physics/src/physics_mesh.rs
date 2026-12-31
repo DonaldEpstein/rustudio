@@ -25,6 +25,8 @@ use rbx_dom_weak::ustr;
 
 use rustudio_core::doc::Document;
 
+use crate::collision::Tuning;
+
 /// Enum.CollisionFidelity values.
 pub const FIDELITY_DEFAULT: u32 = 0;
 pub const FIDELITY_HULL: u32 = 1;
@@ -1406,10 +1408,16 @@ fn geometry_type(fidelity: u32) -> u8 {
 
 /// Encodes convex hulls (in `InitialSize` space) into a `CSGPHS` v8 blob.
 pub fn encode_hulls(fidelity: u32, hulls: &[Vec<Vec3>]) -> Result<Vec<u8>, String> {
+    let canonical: Vec<CanonicalHull> = hulls.iter().filter_map(|pts| canonicalize_hull(pts)).collect();
+    // (`hulls` are all the pieces: precision 1.)
+    encode_canonical(fidelity, 1.0, &canonical)
+}
+
+/// `precision`: CollisionPrecision, which only Tunable has.
+fn encode_canonical(fidelity: u32, precision: f32, canonical: &[CanonicalHull]) -> Result<Vec<u8>, String> {
     if fidelity == FIDELITY_BOX {
         return Ok(encode_block());
     }
-    let canonical: Vec<CanonicalHull> = hulls.iter().filter_map(|pts| canonicalize_hull(pts)).collect();
     if canonical.is_empty() {
         return Err("no valid convex hulls to encode".into());
     }
@@ -1420,7 +1428,7 @@ pub fn encode_hulls(fidelity: u32, hulls: &[Vec<Vec3>]) -> Result<Vec<u8>, Strin
     let mut max_verts = 0u32;
     let mut max_tris = 0u32;
     let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-    for h in &canonical {
+    for h in canonical {
         let (ordered, bits) = edgebreaker_encode(h);
         let nv = ordered.len() as u32;
         let nt = h.faces.len() as u32;
@@ -1460,8 +1468,8 @@ pub fn encode_hulls(fidelity: u32, hulls: &[Vec<Vec3>]) -> Result<Vec<u8>, Strin
     let mut blob = Vec::with_capacity(12 + compressed.len());
     blob.extend_from_slice(b"CSGPHS");
     blob.extend_from_slice(&8u32.to_le_bytes());
-    // (`hulls` are all the pieces: precision 1.)
-    blob.extend_from_slice(&[geometry_type(fidelity), if fidelity == FIDELITY_TUNABLE { 255 } else { 0 }]);
+    let precision = if fidelity == FIDELITY_TUNABLE { (precision * 255.0).round() as u8 } else { 0 };
+    blob.extend_from_slice(&[geometry_type(fidelity), precision]);
     blob.extend_from_slice(&compressed);
     Ok(blob)
 }
@@ -1703,18 +1711,18 @@ fn triangle_config(tris: &[[Vec3; 3]], size: Vec3, fidelity: u32) -> Option<Phys
 }
 
 /// What a MeshPart or union with this mesh stores for a CollisionFidelity (and,
-/// for Tunable, a CollisionPrecision from 0 to 1), as Studio 0.751 does: the
-/// collision hulls in the mesh's own coordinates, and at every fidelity the
-/// mass of the mesh itself. `size`: the part's InitialSize.
+/// for Tunable, a `Tuning`), as Studio 0.751 does: the collision hulls in the
+/// mesh's own coordinates, and at every fidelity the mass of the mesh itself.
+/// `size`: the part's InitialSize.
 ///
 /// Files and Team Create carry nothing else about the fidelity.
-pub fn stored_config(mesh: &rustudio_core::mesh::MeshData, size: Vec3, fidelity: u32, precision: f32) -> PhysicalConfig {
+pub fn stored_config(mesh: &rustudio_core::mesh::MeshData, size: Vec3, fidelity: u32, tuning: Tuning) -> PhysicalConfig {
     let scale = size / (mesh.max - mesh.min).max(Vec3::splat(1e-5));
     let positions: Vec<Vec3> = mesh.positions.iter().map(|p| *p * scale).collect();
     let mut config = (fidelity == FIDELITY_PRECISE && uses_precise_triangles(&positions))
         .then(|| triangle_config(positions.as_chunks().0, size, fidelity))
         .flatten()
-        .unwrap_or_else(|| config_in_part_space(&positions, &[], size, fidelity, precision));
+        .unwrap_or_else(|| config_in_part_space(&positions, &[], size, fidelity, tuning));
     config.set_mass(integrate_closed_mesh_mass_props(&positions, &[]));
     config
 }
@@ -1768,7 +1776,14 @@ pub fn build_physical_config(positions: &[Vec3], initial_size: Vec3, fidelity: u
             }
         }
     }
-    let Some(unit_hulls) = crate::collision::compute_from_positions(positions, fidelity, 1.0) else {
+    if fidelity == FIDELITY_TUNABLE {
+        let finite = || positions.iter().filter(|p| p.is_finite());
+        let (lo, hi) = finite().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+        let (centre, extent) = ((lo + hi) * 0.5, (hi - lo).max(Vec3::splat(1e-5)));
+        let sized: Vec<Vec3> = positions.iter().map(|p| (*p - centre) / extent * size).collect();
+        return config_in_part_space(&sized, &[], size, fidelity, Tuning::default());
+    }
+    let Some(unit_hulls) = crate::collision::compute_from_positions(positions, fidelity) else {
         return build_box_physical_config(size);
     };
     build_physical_config_from_hulls(&unit_hulls, size, fidelity)
@@ -1940,7 +1955,7 @@ pub fn build_physical_config_in_part_space(
     initial_size: Vec3,
     fidelity: u32,
 ) -> PhysicalConfig {
-    config_in_part_space(positions, indices, initial_size, fidelity, 1.0)
+    config_in_part_space(positions, indices, initial_size, fidelity, Tuning::default())
 }
 
 fn config_in_part_space(
@@ -1948,7 +1963,7 @@ fn config_in_part_space(
     indices: &[u32],
     initial_size: Vec3,
     fidelity: u32,
-    precision: f32,
+    tuning: Tuning,
 ) -> PhysicalConfig {
     let mut lo = Vec3::splat(f32::INFINITY);
     let mut hi = Vec3::splat(f32::NEG_INFINITY);
@@ -1988,35 +2003,35 @@ fn config_in_part_space(
         &flat_owned
     };
 
-    let Some(unit_hulls) = crate::collision::compute_from_positions(tri_pos, fidelity, precision) else {
-        return box_cfg(centre);
-    };
-    if unit_hulls.is_empty() {
-        return box_cfg(centre);
-    }
-    let part_hulls: Vec<Vec<Vec3>> = unit_hulls
-        .iter()
-        .map(|pts| pts.iter().map(|&u| u * ext + centre).collect())
-        .collect();
-    let Ok(mut data) = encode_hulls(fidelity, &part_hulls) else {
-        return box_cfg(centre);
-    };
-    if fidelity == FIDELITY_TUNABLE {
-        data[11] = (precision * 255.0).round() as u8;
-    }
-
-    let (unscaled_volume, unscaled_cofm, unscaled_vol_inertia_diags, unscaled_vol_inertia_off_diags) =
-        if fidelity == FIDELITY_HULL {
-            let canonical: Vec<CanonicalHull> =
-                part_hulls.iter().filter_map(|pts| canonicalize_hull(pts)).collect();
-            integrate_hulls_mass_props(&canonical, initial_size.max(Vec3::splat(0.05)))
-        } else if let Some(props) = integrate_closed_mesh_mass_props(positions, indices) {
-            props
-        } else {
-            let canonical: Vec<CanonicalHull> =
-                part_hulls.iter().filter_map(|pts| canonicalize_hull(pts)).collect();
-            integrate_hulls_mass_props(&canonical, initial_size.max(Vec3::splat(0.05)))
+    let (canonical, precision) = if fidelity == FIDELITY_TUNABLE {
+        let part = tuning.size.unwrap_or(initial_size);
+        let stretch = part / initial_size;
+        let stretch = if stretch.is_finite() && stretch.min_element() > 0.0 { stretch } else { Vec3::ONE };
+        let sized = tri_pos.iter().map(|p| *p * stretch).collect();
+        let Some((pieces, precision)) = crate::collision::tunable_pieces(sized, part.max_element(), tuning) else {
+            return box_cfg(centre);
         };
+        let canonical = pieces.into_iter().map(|p| CanonicalHull {
+            verts: p.points.iter().map(|p| *p / stretch).collect(),
+            // (With each triangle started here, the corners are stored in the same
+            // order as in Studio's files.)
+            faces: p.triangles.iter().map(|&[a, b, c]| [c, a, b].map(|i| i as usize)).collect(),
+        });
+        (canonical.collect(), precision)
+    } else {
+        let Some(unit_hulls) = crate::collision::compute_from_positions(tri_pos, fidelity) else {
+            return box_cfg(centre);
+        };
+        let hulls = unit_hulls.iter().filter_map(|pts| canonicalize_hull(&pts.iter().map(|&u| u * ext + centre).collect::<Vec<_>>()));
+        (hulls.collect::<Vec<_>>(), 0.0)
+    };
+    let Ok(data) = encode_canonical(fidelity, precision, &canonical) else {
+        return box_cfg(centre);
+    };
+
+    let of_the_mesh = (fidelity != FIDELITY_HULL).then(|| integrate_closed_mesh_mass_props(positions, indices)).flatten();
+    let (unscaled_volume, unscaled_cofm, unscaled_vol_inertia_diags, unscaled_vol_inertia_off_diags) =
+        of_the_mesh.unwrap_or_else(|| integrate_hulls_mass_props(&canonical, initial_size.max(Vec3::splat(0.05))));
 
     PhysicalConfig {
         data,
@@ -2393,9 +2408,9 @@ pub(crate) mod tests {
         }
         let size = (mesh.max - mesh.min) * 2.0;
         let mass = |c: &PhysicalConfig| (c.unscaled_volume, c.unscaled_cofm, c.unscaled_vol_inertia_diags);
-        let first = stored_config(&mesh, size, FIDELITY_DEFAULT, 1.0);
+        let first = stored_config(&mesh, size, FIDELITY_DEFAULT, Tuning::default());
         for fidelity in [FIDELITY_BOX, FIDELITY_HULL, FIDELITY_PRECISE, FIDELITY_TUNABLE] {
-            let config = stored_config(&mesh, size, fidelity, 1.0);
+            let config = stored_config(&mesh, size, fidelity, Tuning::default());
             assert_eq!(mass(&config), mass(&first), "fidelity {fidelity}");
             // (Box: a box around the mesh, not the part's.)
             let read = if fidelity == FIDELITY_BOX { FIDELITY_HULL } else { fidelity };
@@ -2407,6 +2422,25 @@ pub(crate) mod tests {
     }
 
     /// The limit up to which Studio 0.751 takes a mesh for centred.
+    /// Tunable goes by the part's Size, and its data stays at InitialSize.
+    #[test]
+    fn a_tunable_part_is_split_at_its_size() {
+        let mesh = rustudio_core::mesh::parse(crate::collision::l_prism_obj().as_bytes()).unwrap();
+        let size = mesh.max - mesh.min;
+        let read = |part: Vec3, precision: Option<f32>| {
+            let config = stored_config(&mesh, size, FIDELITY_TUNABLE, Tuning { size: Some(part), precision, ..Default::default() });
+            let Ok(Geometry::Pieces(p)) = decode(&config.data) else { panic!("no pieces") };
+            let (lo, hi) = p.bounds().unwrap();
+            assert!((hi - lo - size).abs().max_element() < 1e-4, "{lo} {hi}");
+            (p.hulls.len(), rustudio_core::collision_data::read(&config.data).unwrap())
+        };
+        let tiny = size * (0.5 / size.max_element());
+        assert_eq!(read(tiny, None), (1, (FIDELITY_TUNABLE, 0.0)));
+        assert_eq!(read(tiny, Some(1.0)), (2, (FIDELITY_TUNABLE, 1.0)));
+        assert_eq!(read(size * 100.0, None), (2, (FIDELITY_TUNABLE, 1.0)));
+        assert_eq!(read(size * 100.0, Some(0.0)), (1, (FIDELITY_TUNABLE, 0.0)));
+    }
+
     #[test]
     fn a_box_is_the_parts_own_up_to_a_small_offset() {
         let half = Vec3::new(1.0, 2.0, 3.0);

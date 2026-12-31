@@ -3660,7 +3660,7 @@ pub(crate) mod studio_parity_tests {
             .with_property("InitialSize", rustudio_core::math::rv3(initial))
             .with_property("Size", rustudio_core::math::rv3(initial))
             .with_property("CFrame", Xform { pos: Vec3::new(0.0, 5.0, 2.0), rot: turn }.to_cframe()));
-        for (k, v) in physics_mesh::stored_config(&mesh, initial, FIDELITY_DEFAULT, 1.0).dom_properties() {
+        for (k, v) in physics_mesh::stored_config(&mesh, initial, FIDELITY_DEFAULT, Default::default()).dom_properties() {
             ed.game.doc.set_prop_live(r, k, v);
         }
         ed.game.scene.sync(&mut ed.game.doc);

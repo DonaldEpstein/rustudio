@@ -6843,7 +6843,13 @@ impl SizedMesh {
         }
         if collision {
             let (fidelity, precision) = crate::collision_data::wanted(doc, inst);
-            changes.extend(rustudio_physics::physics_mesh::stored_config(&self.mesh, self.size, fidelity, precision).dom_properties());
+            if fidelity == rustudio_physics::physics_mesh::FIDELITY_TUNABLE {
+                // (Takes seconds for a big mesh: made as if set just now.)
+                changes.extend(crate::collision_data::values(fidelity, precision));
+                changes.push((ustr("PhysicalConfigData"), Variant::SharedString(rbx_dom_weak::types::SharedString::new(Vec::new()))));
+            } else {
+                changes.extend(rustudio_physics::physics_mesh::stored_config(&self.mesh, self.size, fidelity, Default::default()).dom_properties());
+            }
         }
         changes
     }
@@ -6898,10 +6904,7 @@ fn mesh_id_prop_changes(
             // The old data also said the part's fidelity: keep it for the new.
             if collision {
                 let (fidelity, precision) = crate::collision_data::wanted(doc, inst);
-                changes.push((r, ustr("CollisionFidelity"), Variant::Enum(Enum::from_u32(fidelity))));
-                if fidelity == rustudio_physics::physics_mesh::FIDELITY_TUNABLE {
-                    changes.push((r, ustr("CollisionPrecision"), Variant::Float32(precision)));
-                }
+                changes.extend(crate::collision_data::values(fidelity, precision).map(|(name, value)| (r, name, value)));
             }
             waiting.push((r, collision));
         }
@@ -7509,7 +7512,7 @@ mod tests {
         let mesh = std::sync::Arc::new(rustudio_physics::collision::l_prism_obj().into_bytes());
         app.ed.props.poll_meshes(&mut app.ed.game.doc, false, |_| Fetch::Ready(mesh.clone()));
         let sized = super::SizedMesh::parse(&mesh).unwrap();
-        let new = physics_mesh::stored_config(&sized.mesh, sized.size, FIDELITY_HULL, 1.0);
+        let new = physics_mesh::stored_config(&sized.mesh, sized.size, FIDELITY_HULL, Default::default());
         for (name, value) in new.dom_properties() {
             assert_eq!(own(&app, part, name.as_str()), Some(value), "{name}");
         }
