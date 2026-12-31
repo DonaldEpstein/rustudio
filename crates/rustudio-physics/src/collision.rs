@@ -3,7 +3,8 @@
 //! - Box (2): the part's box (physics.rs builds it, no mesh needed).
 //! - Hull (1): one convex hull of the mesh's vertices.
 //! - Tunable (4): split along its concave edges (split/), at the part's Size.
-//! - Default (0) and PreciseConvexDecomposition (3): an approximate convex
+//! - Default (0) of a union: cut in half until the hulls fit (split/).
+//! - Default of a mesh and PreciseConvexDecomposition (3): an approximate convex
 //!   decomposition of the mesh (parry's V-HACD). Studio decomposes with its
 //!   own HACD, tuned by fast-ints read from Studio:
 //!   HACDConcavityMillionth 10 000 000 against HACDNormalizationDistanceMillionth
@@ -27,7 +28,7 @@ use rapier3d::parry::transformation::vhacd::{VHACDParameters, VHACD};
 use rapier3d::prelude as rp;
 
 use crate::split::tunable::{Piece, Split};
-use crate::split::{Unsplit, Work};
+use crate::split::{halves, Unsplit, Work};
 
 /// Enum.CollisionFidelity values (Roblox docs).
 pub const FIDELITY_DEFAULT: u32 = 0;
@@ -108,10 +109,12 @@ fn store() -> &'static Store {
     })
 }
 
-/// What Tunable depends on besides the mesh.
+/// What the pieces depend on besides the mesh and the fidelity.
 #[derive(Clone, Copy)]
 pub struct Tuning<'a> {
-    /// The part's Size, None for its InitialSize.
+    /// Not a MeshPart: Default splits it in another way.
+    pub union: bool,
+    /// The part's Size, None for its InitialSize. (For Tunable.)
     pub size: Option<Vec3>,
     /// CollisionPrecision, None for the one Studio 0.751 starts a part with.
     pub precision: Option<f32>,
@@ -121,7 +124,7 @@ pub struct Tuning<'a> {
 
 impl Default for Tuning<'_> {
     fn default() -> Self {
-        Tuning { size: None, precision: None, stop: &|| false }
+        Tuning { union: false, size: None, precision: None, stop: &|| false }
     }
 }
 
@@ -144,23 +147,52 @@ fn split_pool() -> Option<&'static rapier3d::rayon::ThreadPool> {
 type Splits = VecDeque<(Vec<Vec3>, Result<Arc<Split>, Unsplit>)>;
 static SPLITS: Mutex<Splits> = Mutex::new(VecDeque::new());
 
+/// Splits on the threads for it, up to the most work. Output hears when that
+/// isn't enough.
+fn bounded<T: Send>(
+    fidelity: &str,
+    triangles: usize,
+    stop: &(dyn Fn() -> bool + Sync),
+    split: impl FnOnce(&Work) -> Result<T, Unsplit> + Send,
+) -> Result<T, Unsplit> {
+    let steps = if cfg!(target_arch = "wasm32") { rustudio_core::mech::SPLIT_MAX_STEPS_BROWSER } else { rustudio_core::mech::SPLIT_MAX_STEPS };
+    let work = Work::new(steps, stop);
+    let split = match split_pool() {
+        Some(pool) => pool.install(|| split(&work)),
+        None => split(&work),
+    };
+    if matches!(split, Err(Unsplit::TooMuchWork)) {
+        let text = format!("CollisionFidelity.{fidelity}: a mesh of {triangles} triangles is too complex to split here, so it collides as one convex hull");
+        rustudio_core::studio_content::post(false, text);
+    }
+    split
+}
+
+/// Leaves out triangles whose corners aren't all numbers.
+fn finite(points: Vec<Vec3>) -> Vec<Vec3> {
+    if points.iter().all(|p| p.is_finite()) {
+        return points;
+    }
+    points.as_chunks::<3>().0.iter().filter(|t| t.iter().all(|p| p.is_finite())).flatten().copied().collect()
+}
+
+/// The pieces of a union at Default. `points`: its triangles, three each.
+pub(crate) fn union_pieces(points: &[Vec3], stop: &(dyn Fn() -> bool + Sync)) -> Option<Vec<Piece>> {
+    let points = finite(points.to_vec());
+    match bounded("Default", points.len() / 3, stop, |work| halves::split(&points, work)) {
+        Ok(pieces) if !pieces.is_empty() => Some(pieces),
+        Err(Unsplit::Stopped) => None,
+        _ => Piece::around(&points).map(|whole| vec![whole]),
+    }
+}
+
 fn split_mesh(points: &[Vec3], stop: &(dyn Fn() -> bool + Sync)) -> Result<Arc<Split>, Unsplit> {
     const KEPT: usize = if cfg!(any(target_os = "ios", target_os = "android", target_arch = "wasm32")) { 1 } else { 4 };
     if let Some((_, split)) = SPLITS.lock().expect("split meshes").iter().find(|(of, _)| *of == points) {
         return split.clone();
     }
-    let steps = if cfg!(target_arch = "wasm32") { rustudio_core::mech::SPLIT_MAX_STEPS_BROWSER } else { rustudio_core::mech::SPLIT_MAX_STEPS };
-    let work = Work::new(steps, stop);
     let triangles: Vec<[u32; 3]> = (0..points.len() as u32 / 3).map(|t| [3 * t, 3 * t + 1, 3 * t + 2]).collect();
-    let split = || Split::new(points, &triangles, &work).map(Arc::new);
-    let split = match split_pool() {
-        Some(pool) => pool.install(split),
-        None => split(),
-    };
-    if matches!(split, Err(Unsplit::TooMuchWork)) {
-        let text = format!("CollisionFidelity.Tunable: a mesh of {} triangles is too complex to split here, so it collides as one convex hull", triangles.len());
-        rustudio_core::studio_content::post(false, text);
-    }
+    let split = bounded("Tunable", triangles.len(), stop, |work| Split::new(points, &triangles, work).map(Arc::new));
     if !matches!(split, Err(Unsplit::Stopped)) {
         let mut splits = SPLITS.lock().expect("split meshes");
         splits.truncate(KEPT - 1);
@@ -173,10 +205,7 @@ fn split_mesh(points: &[Vec3], stop: &(dyn Fn() -> bool + Sync)) -> Result<Arc<S
 /// each, at the part's size), and its precision. `longest`: the part's longest
 /// side.
 pub(crate) fn tunable_pieces(points: Vec<Vec3>, longest: f32, tuning: Tuning) -> Option<(Vec<Piece>, f32)> {
-    let mut points = points;
-    if !points.iter().all(|p| p.is_finite()) {
-        points = points.as_chunks::<3>().0.iter().filter(|t| t.iter().all(|p| p.is_finite())).flatten().copied().collect();
-    }
+    let points = finite(points);
     match split_mesh(&points, tuning.stop) {
         Ok(split) => {
             let precision = tuning.precision.unwrap_or_else(|| split.automatic_precision(longest));

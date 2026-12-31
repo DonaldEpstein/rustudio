@@ -34,6 +34,10 @@ impl Piece {
         compact(&mut points, &mut triangles);
         (!points.is_empty()).then_some(Piece { points, triangles })
     }
+
+    pub fn bounds(&self) -> (Vec3, Vec3) {
+        self.points.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), p| (lo.min(*p), hi.max(*p)))
+    }
 }
 
 /// A mesh split as finely as it gets, and how to merge the pieces.

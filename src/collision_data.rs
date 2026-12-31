@@ -66,7 +66,7 @@ struct Shape {
 /// A value that needs data made from the part's mesh.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Value {
-    Collision { fidelity: u32, tuning: Option<TunedFor> },
+    Collision { fidelity: u32, union: bool, tuning: Option<TunedFor> },
     PreciseAirflow { union: bool },
 }
 
@@ -94,8 +94,9 @@ impl Shape {
         let extent = mesh::initial_size(&mesh)?;
         let size = self.size.map_or(extent, |s| glam::Vec3::from_array(s.map(f32::from_bits)));
         Some(match self.value {
-            Value::Collision { fidelity, tuning } => {
+            Value::Collision { fidelity, union, tuning } => {
                 let tuning = Tuning {
+                    union,
                     size: tuning.map(|t| glam::Vec3::from_array(t.size.map(f32::from_bits))),
                     precision: tuning.and_then(|t| t.precision).map(f32::from_bits),
                     stop: &|| stop.load(Ordering::Relaxed),
@@ -280,7 +281,7 @@ impl crate::app::Editor {
                     };
                     TunedFor { size: size.map(f32::to_bits), precision: precision.map(f32::to_bits) }
                 });
-                let value = Value::Collision { fidelity, tuning };
+                let value = Value::Collision { fidelity, union: inst.class != "MeshPart", tuning };
                 // (A part reads as Box without any data too, and the box may
                 // belong around its mesh.)
                 let done = same && fidelity != FIDELITY_BOX;

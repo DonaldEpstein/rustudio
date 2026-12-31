@@ -23,9 +23,11 @@ use rapier3d::parry::{
 use rbx_dom_weak::types::{Ref, SharedString, Variant, Vector3};
 use rbx_dom_weak::ustr;
 
+use rustudio_core::collision_data::{HALVED_TYPE, TUNABLE_TYPE};
 use rustudio_core::doc::Document;
 
 use crate::collision::Tuning;
+use crate::split::tunable::Piece;
 
 /// Enum.CollisionFidelity values.
 pub const FIDELITY_DEFAULT: u32 = 0;
@@ -1208,6 +1210,18 @@ struct CanonicalHull {
     faces: Vec<[usize; 3]>,
 }
 
+impl CanonicalHull {
+    /// A piece of a mesh that is `stretch` times as big as the stored one.
+    fn of(piece: Piece, stretch: Vec3) -> CanonicalHull {
+        CanonicalHull {
+            verts: piece.points.iter().map(|p| *p / stretch).collect(),
+            // (With each triangle started here, the corners are stored in the same
+            // order as in Studio's files.)
+            faces: piece.triangles.iter().map(|&[a, b, c]| [c, a, b].map(|i| i as usize)).collect(),
+        }
+    }
+}
+
 fn canonicalize_hull(points: &[Vec3]) -> Option<CanonicalHull> {
     if points.len() < 4 {
         return None;
@@ -1401,7 +1415,7 @@ fn geometry_type(fidelity: u32) -> u8 {
     match fidelity {
         FIDELITY_HULL => 1,
         FIDELITY_PRECISE => 3,
-        FIDELITY_TUNABLE => rustudio_core::collision_data::TUNABLE_TYPE,
+        FIDELITY_TUNABLE => TUNABLE_TYPE,
         _ => 2, // FIDELITY_DEFAULT
     }
 }
@@ -1409,15 +1423,15 @@ fn geometry_type(fidelity: u32) -> u8 {
 /// Encodes convex hulls (in `InitialSize` space) into a `CSGPHS` v8 blob.
 pub fn encode_hulls(fidelity: u32, hulls: &[Vec<Vec3>]) -> Result<Vec<u8>, String> {
     let canonical: Vec<CanonicalHull> = hulls.iter().filter_map(|pts| canonicalize_hull(pts)).collect();
-    // (`hulls` are all the pieces: precision 1.)
-    encode_canonical(fidelity, 1.0, &canonical)
-}
-
-/// `precision`: CollisionPrecision, which only Tunable has.
-fn encode_canonical(fidelity: u32, precision: f32, canonical: &[CanonicalHull]) -> Result<Vec<u8>, String> {
     if fidelity == FIDELITY_BOX {
         return Ok(encode_block());
     }
+    // (`hulls` are all the pieces: precision 1.)
+    encode_canonical(geometry_type(fidelity), 1.0, &canonical)
+}
+
+/// `precision`: CollisionPrecision, which only Tunable has.
+fn encode_canonical(geometry_type: u8, precision: f32, canonical: &[CanonicalHull]) -> Result<Vec<u8>, String> {
     if canonical.is_empty() {
         return Err("no valid convex hulls to encode".into());
     }
@@ -1468,8 +1482,8 @@ fn encode_canonical(fidelity: u32, precision: f32, canonical: &[CanonicalHull]) 
     let mut blob = Vec::with_capacity(12 + compressed.len());
     blob.extend_from_slice(b"CSGPHS");
     blob.extend_from_slice(&8u32.to_le_bytes());
-    let precision = if fidelity == FIDELITY_TUNABLE { (precision * 255.0).round() as u8 } else { 0 };
-    blob.extend_from_slice(&[geometry_type(fidelity), precision]);
+    let precision = if geometry_type == TUNABLE_TYPE { (precision * 255.0).round() as u8 } else { 0 };
+    blob.extend_from_slice(&[geometry_type, precision]);
     blob.extend_from_slice(&compressed);
     Ok(blob)
 }
@@ -1958,6 +1972,11 @@ pub fn build_physical_config_in_part_space(
     config_in_part_space(positions, indices, initial_size, fidelity, Tuning::default())
 }
 
+/// The same for a union, which Default splits in its own way.
+pub fn build_union_config(positions: &[Vec3], initial_size: Vec3, fidelity: u32) -> PhysicalConfig {
+    config_in_part_space(positions, &[], initial_size, fidelity, Tuning { union: true, ..Tuning::default() })
+}
+
 fn config_in_part_space(
     positions: &[Vec3],
     indices: &[u32],
@@ -2003,7 +2022,14 @@ fn config_in_part_space(
         &flat_owned
     };
 
-    let (canonical, precision) = if fidelity == FIDELITY_TUNABLE {
+    let halved = tuning.union && fidelity == FIDELITY_DEFAULT;
+    let kind = if halved { HALVED_TYPE } else { geometry_type(fidelity) };
+    let (canonical, precision) = if halved {
+        let Some(pieces) = crate::collision::union_pieces(tri_pos, tuning.stop) else {
+            return box_cfg(centre);
+        };
+        (pieces.into_iter().map(|p| CanonicalHull::of(p, Vec3::ONE)).collect(), 0.0)
+    } else if fidelity == FIDELITY_TUNABLE {
         let part = tuning.size.unwrap_or(initial_size);
         let stretch = part / initial_size;
         let stretch = if stretch.is_finite() && stretch.min_element() > 0.0 { stretch } else { Vec3::ONE };
@@ -2011,13 +2037,7 @@ fn config_in_part_space(
         let Some((pieces, precision)) = crate::collision::tunable_pieces(sized, part.max_element(), tuning) else {
             return box_cfg(centre);
         };
-        let canonical = pieces.into_iter().map(|p| CanonicalHull {
-            verts: p.points.iter().map(|p| *p / stretch).collect(),
-            // (With each triangle started here, the corners are stored in the same
-            // order as in Studio's files.)
-            faces: p.triangles.iter().map(|&[a, b, c]| [c, a, b].map(|i| i as usize)).collect(),
-        });
-        (canonical.collect(), precision)
+        (pieces.into_iter().map(|p| CanonicalHull::of(p, stretch)).collect(), precision)
     } else {
         let Some(unit_hulls) = crate::collision::compute_from_positions(tri_pos, fidelity) else {
             return box_cfg(centre);
@@ -2025,7 +2045,7 @@ fn config_in_part_space(
         let hulls = unit_hulls.iter().filter_map(|pts| canonicalize_hull(&pts.iter().map(|&u| u * ext + centre).collect::<Vec<_>>()));
         (hulls.collect::<Vec<_>>(), 0.0)
     };
-    let Ok(data) = encode_canonical(fidelity, precision, &canonical) else {
+    let Ok(data) = encode_canonical(kind, precision, &canonical) else {
         return box_cfg(centre);
     };
 
@@ -2422,6 +2442,16 @@ pub(crate) mod tests {
     }
 
     /// The limit up to which Studio 0.751 takes a mesh for centred.
+    /// Default of a union has data of its own kind, which reads as Default too.
+    #[test]
+    fn a_unions_default_is_stored_as_studio_does() {
+        let mesh = rustudio_core::mesh::parse(crate::collision::l_prism_obj().as_bytes()).unwrap();
+        for (union, kind) in [(false, 2), (true, 6)] {
+            let config = stored_config(&mesh, mesh.max - mesh.min, FIDELITY_DEFAULT, Tuning { union, ..Default::default() });
+            assert_eq!((config.data[10], rustudio_core::collision_data::read(&config.data)), (kind, Some((FIDELITY_DEFAULT, 0.0))));
+        }
+    }
+
     /// Tunable goes by the part's Size, and its data stays at InitialSize.
     #[test]
     fn a_tunable_part_is_split_at_its_size() {

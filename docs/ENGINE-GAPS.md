@@ -623,17 +623,21 @@ again, which is all that files, Team Create and the game have of them. FluidFide
 UsePreciseGeometry is stored together with its AeroMeshData. What still differs from
 the data Studio 0.751 makes:
 
-- **The pieces of Default and PreciseConvexDecomposition.** Studio splits meshes in
-  its own way, so they have other pieces than here, though close to the same shape.
-  On phones and tablets they are coarser still, to save memory.
+- **The pieces of a MeshPart's Default and of PreciseConvexDecomposition.** Studio
+  splits these in its own way, so they have other pieces than here, though close to
+  the same shape. On phones and tablets they are coarser still, to save memory.
+- **A few pieces of a union's Default.** There are as many as in Studio for every
+  union recorded, and most are the same. Where several parts of a symmetric union are
+  equally bad, another one of them may be split.
 - **A few pieces of Tunable.** They are Studio's for nearly every mesh recorded.
   Where merges are equally good, as in symmetric meshes, another pair may be merged
   first below precision 1, and then the first precision can be off by up to 4/255. A
   knot of 18,000 triangles has 1003 pieces where Studio has 1004. Flat pieces can
   have their corners stored in another order.
-- **Tunable for very complex meshes.** Past a fixed amount of work (about 100,000
+- **Very complex meshes** at Tunable. Past a fixed amount of work (about 100,000
   triangles of a dense mesh, or a few thousand triangles that all cross each other)
-  the mesh collides as one convex hull with precision 0, and Output says so. In the
+  the mesh collides as one convex hull with precision 0, and Output says so. (A union's
+  Default has the same bound, but hardly reaches it.) In the
   browser, where the work is done within a frame, that is so from about a tenth of a
   second of work: shapes with round holes or many bends already reach it.
 - **Faces inside a mesh** stay in AeroMeshData. Studio leaves out those that no air

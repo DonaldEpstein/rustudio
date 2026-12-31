@@ -17,14 +17,16 @@ const BOX: u32 = 2;
 
 /// The geometry type of `Enum.CollisionFidelity.Tunable`.
 pub const TUNABLE_TYPE: u8 = 7;
+/// Default of a union made in the editor.
+pub const HALVED_TYPE: u8 = 6;
 
 /// Enum.CollisionFidelity by geometry type, which says how the hulls were made.
 pub fn fidelity_of(geometry_type: u8) -> Option<u32> {
     Some(match geometry_type {
         0 => BOX,
         1 => HULL,
-        // 5: unions made by a running game. 6: a newer way to split a mesh.
-        2 | 5 | 6 => DEFAULT,
+        // 5: unions made by a running game.
+        2 | 5 | HALVED_TYPE => DEFAULT,
         // 4: unions made by a running game.
         3 | 4 => 3,
         TUNABLE_TYPE => 4,

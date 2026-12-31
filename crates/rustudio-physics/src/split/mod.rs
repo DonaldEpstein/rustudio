@@ -1,9 +1,11 @@
-//! Splits a mesh into the convex pieces it collides with. tunable.rs has the
-//! whole way; the other files are its steps.
+//! Splits a mesh into the convex pieces it collides with: tunable.rs for
+//! Tunable, halves.rs for a union's Default. The other files are their steps.
 
 mod cells;
 mod edges;
 mod grid;
+pub mod halves;
+mod heap;
 mod hull;
 mod merge;
 mod select;

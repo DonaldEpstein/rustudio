@@ -225,15 +225,64 @@ fn pieces_are_closed() {
 fn any_number_of_threads_gives_the_same_pieces() {
     let all = |threads: usize| {
         ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
-            [comb(), torus(), sheet()].map(|mesh| {
+            let halved = halved(&toothed_slab()).into_iter().map(|p| (p.points, p.triangles)).collect::<Vec<_>>();
+            let split = [comb(), torus(), sheet()].map(|mesh| {
                 let split = split(&mesh);
                 [1.0, 0.7, 0.3].map(|p| split.pieces(p).into_iter().map(|p| (p.points, p.triangles)).collect::<Vec<_>>())
-            })
+            });
+            (halved, split)
         })
     };
     let one = all(1);
     assert_eq!(one, all(1));
     assert_eq!(one, all(7));
+}
+
+/// A slab with 16 teeth through it, 6 to 8 high in turn.
+fn toothed_slab() -> Triangles {
+    let teeth = (0..16).map(|i| (2.0 * i as f32 - 16.0, 3.0 + (i % 3) as f32 * 0.5));
+    let mut outline = vec![(-17.0, -3.5)];
+    for (x, top) in teeth.clone().filter(|t| t.1 == 4.0) {
+        outline.extend([(x, -3.5), (x, -top), (x + 1.0, -top), (x + 1.0, -3.5)]);
+    }
+    outline.extend([(17.0, -3.5), (17.0, -2.5)]);
+    for (x, top) in teeth.rev() {
+        outline.extend([(x + 1.0, -2.5), (x + 1.0, top), (x, top), (x, -2.5)]);
+    }
+    outline.push((-17.0, -2.5));
+    prism(&outline, 4.0)
+}
+
+fn halved(points: &[Vec3]) -> Vec<Piece> {
+    halves::split(points, &Work::new(u64::MAX, &|| false)).expect("it has a surface")
+}
+
+/// Unions at Default.
+#[test]
+fn unions_are_halved_into_studios_pieces() {
+    let boxes: Vec<_> = halved(&l_shape()).iter().map(Piece::bounds).collect();
+    let recorded = [([0.0, 0.0], [2.0, 1.25]), ([2.0, 0.0], [4.0, 1.0]), ([0.0, 1.25], [1.0, 2.5]), ([0.0, 2.5], [1.0, 5.0])];
+    assert_eq!(boxes, recorded.map(|(lo, hi)| (Vec3::new(lo[0], lo[1], 0.0), Vec3::new(hi[0], hi[1], 2.0))));
+
+    // Some of its faces lie in a cut, and some cuts part it.
+    let pieces = halved(&toothed_slab());
+    assert_eq!(pieces.len(), 46);
+    let volumes = volumes(&pieces);
+    assert!((volumes.iter().sum::<f32>() - 629.5).abs() < 1e-2, "{volumes:?}");
+}
+
+/// What the hulls of a union fill in stays within its bounds.
+#[test]
+fn halves_fill_in_little_and_are_not_many() {
+    let shell: Triangles = cuboid([-3.0; 3], [3.0; 3], &[]).into_iter().rev().collect();
+    let hollow = [cuboid([-4.0; 3], [4.0; 3], &[]), shell].concat();
+    let apart = [cuboid([0.0; 3], [1.0; 3], &[]), cuboid([5.0, 0.0, 0.0], [6.0, 1.0, 1.0], &[])].concat();
+    for (mesh, volume, count) in [(hollow, 512.0 - 216.0, 2..=256), (apart, 2.0, 2..=2), (torus(), 111.0, 2..=256), (cuboid([0.0; 3], [2.0; 3], &[]), 8.0, 1..=1)] {
+        let volumes = volumes(&halved(&mesh));
+        assert!(count.contains(&volumes.len()), "{}", volumes.len());
+        let filled = volumes.iter().sum::<f32>() / volume;
+        assert!(filled > 0.99 && filled < 1.21, "{filled} of {volume}");
+    }
 }
 
 /// Mesh files come from anyone.
@@ -260,11 +309,15 @@ fn broken_meshes_end_without_a_panic() {
                 assert!(split.pieces(precision).iter().flat_map(|p| &p.points).all(|p| p.is_finite()));
             }
         }
+        if let Ok(pieces) = halves::split(mesh, &Work::new(1_000_000_000, &|| false)) {
+            assert!(pieces.len() <= 256 && pieces.iter().flat_map(|p| &p.points).all(|p| p.is_finite()));
+        }
     }
     let twice = [&cube[..], &cube[..]].concat();
     let inside_out: Triangles = cube.as_chunks::<3>().0.iter().flat_map(|&[a, b, c]| [a, c, b]).collect();
     for mesh in [twice, inside_out, sized(&cube, 1e-6), sized(&cube, 1e18)] {
         let _ = split_within(&mesh, 1_000_000_000);
+        let _ = halves::split(&mesh, &Work::new(1_000_000_000, &|| false));
     }
     let no_surface: [Triangles; 8] = [
         vec![],
@@ -278,6 +331,7 @@ fn broken_meshes_end_without_a_panic() {
     ];
     for (i, mesh) in no_surface.iter().enumerate() {
         assert!(split_within(mesh, u64::MAX).map_or(true, |s| s.pieces(1.0).is_empty()), "{i}");
+        let _ = halves::split(mesh, &Work::new(u64::MAX, &|| false));
     }
 }
 
@@ -295,4 +349,7 @@ fn work_has_a_bound_and_can_be_stopped() {
         let stop = || asked.fetch_add(1, Ordering::Relaxed) >= after;
         assert_eq!(Split::new(&mesh, &triangles, &Work::new(u64::MAX, &stop)).err(), Some(Unsplit::Stopped));
     }
+    let slab = toothed_slab();
+    assert_eq!(halves::split(&slab, &Work::new(100_000, &|| false)).err(), Some(Unsplit::TooMuchWork));
+    assert_eq!(halves::split(&slab, &Work::new(u64::MAX, &|| true)).err(), Some(Unsplit::Stopped));
 }

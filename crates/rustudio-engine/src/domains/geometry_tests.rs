@@ -670,7 +670,8 @@ local function ray(x) local h=workspace:Raycast(Vector3.new(x,50,0),Vector3.new(
 print("ray", ray(3.9), ray(-1.9), ray(-2.5), ray(43.9))
 print("parts", #workspace:GetPartBoundsInBox(CFrame.new(3.5,12.5,0),Vector3.new(0.5,0.5,0.5)))
 "#, 30);
-    assert!(out.contains("ray GS 13.00 GS 12.00 miss BP 13.00"), "{out}");
+    // (At Default a slope fills the step in, as observed in Studio 0.751.)
+    assert!(out.contains("ray GS 13.00 GS 12.05 miss BP 13.00"), "{out}");
     assert!(out.contains("parts 1"), "{out}");
 
     let check = |doc: &mut rustudio_core::doc::Document, label: &str| {

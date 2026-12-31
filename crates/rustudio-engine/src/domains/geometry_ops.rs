@@ -239,7 +239,7 @@ fn piece_in_str(
     for (tri, _) in &out {
         positions.extend_from_slice(tri);
     }
-    let phys = physics_mesh::build_physical_config_in_part_space(&positions, &[], size, collision_fidelity);
+    let phys = physics_mesh::build_union_config(&positions, size, collision_fidelity);
     let pos = if centred {
         let p = (rot.as_dmat3() * center).as_vec3();
         Vec3::new(
