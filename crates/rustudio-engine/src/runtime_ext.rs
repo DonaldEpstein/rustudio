@@ -2528,7 +2528,7 @@ impl QueryGrid {
 
 /// Computes a `BasePart`'s physics-collider extents `(local_center, extents_size)`
 /// in part-local space.
-pub(crate) fn part_extents_local(d: &Document, r: Ref, class: &str, size: Vec3) -> (Vec3, Vec3) {
+pub fn part_extents_local(d: &Document, r: Ref, class: &str, size: Vec3) -> (Vec3, Vec3) {
     if class != "MeshPart" && !doc::is_a(class, "PartOperation") {
         return (Vec3::ZERO, size);
     }
