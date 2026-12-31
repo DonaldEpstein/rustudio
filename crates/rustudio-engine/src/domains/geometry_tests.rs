@@ -541,6 +541,91 @@ end
     rustudio_core::assets::unregister_generated(id);
 }
 
+/// Queries find a part whose collision lies partly or wholly outside its Size
+/// box, wherever that is after it was turned, stretched, moved or given
+/// another mesh, and don't find it in the empty part of that box (as observed
+/// in Studio 0.751).
+#[test]
+fn queries_find_an_off_centre_part_where_its_collision_is() {
+    use glam::Vec3;
+    let meshes = [
+        ("WHOLLY", "rbxtemp://rustudio/test/off-centre-wholly", Vec3::new(30.0, -1.0, -1.0), Vec3::new(34.0, 1.0, 1.0)),
+        ("PARTLY", "rbxtemp://rustudio/test/off-centre-partly", Vec3::new(0.0, -1.0, -1.0), Vec3::new(40.0, 1.0, 1.0)),
+        ("CENTRED", "rbxtemp://rustudio/test/off-centre-not", Vec3::new(-2.0, -1.0, -1.0), Vec3::new(2.0, 1.0, 1.0)),
+    ];
+    let mut src = String::from(r#"
+local AS = game:GetService("AssetService")
+for i = 1, 400 do
+    local f = Instance.new("Part")
+    f.Anchored = true
+    f.Position = Vector3.new(i % 20 * 12, -100, i // 20 * 12)
+    f.Parent = workspace
+end
+local cam = workspace.CurrentCamera
+local function found(at, p)
+    local up = p.CFrame.UpVector
+    local cf = p.CFrame.Rotation + at
+    local probe = Instance.new("Part")
+    probe.Size, probe.CFrame = Vector3.one / 2, cf
+    cam.CFrame, cam.Focus = CFrame.new(at + up * 20), CFrame.new(at - up * 20)
+    local function hit(r) return r ~= nil and r.Instance == p end
+    return table.concat({
+        hit(workspace:Raycast(at + up * 10, up * -20)) and "ray" or "-",
+        hit(workspace:Spherecast(at + up * 10, .25, up * -20)) and "sphere" or "-",
+        hit(workspace:Blockcast(cf + up * 10, Vector3.one / 2, up * -20)) and "block" or "-",
+        table.find(workspace:GetPartBoundsInBox(cf, Vector3.one / 2), p) and "box" or "-",
+        table.find(workspace:GetPartBoundsInRadius(at, .25), p) and "radius" or "-",
+        table.find(workspace:GetPartsInPart(probe), p) and "part" or "-",
+        cam:GetLargestCutoffDistance({}) > 0 and "camera" or "-",
+    }, " ")
+end
+local function look(what, p)
+    print(what, "there:", found(p.ExtentsCFrame * Vector3.new(p.ExtentsSize.X * .45, 0, 0), p),
+        "empty:", found(p.CFrame * Vector3.new(p.Size.X * -.45, 0, 0), p))
+end
+local function make(id)
+    local p = AS:CreateMeshPartAsync(Content.fromUri(id), {CollisionFidelity = Enum.CollisionFidelity.Hull})
+    p.Anchored = true
+    p.Parent = workspace
+    return p
+end
+for name, id in {WHOLLY = "ID_WHOLLY", PARTLY = "ID_PARTLY"} do
+    local p = make(id)
+    p.CFrame = CFrame.new(0, 200, 0)
+    look(name .. " made", p)
+    p.CFrame *= CFrame.Angles(math.rad(20), math.rad(70), math.rad(35))
+    look(name .. " turned", p)
+    p.Size *= Vector3.new(2, 3, 1)
+    look(name .. " stretched", p)
+    p.CFrame += Vector3.new(300, 40, -170)
+    look(name .. " moved", p)
+    workspace:BulkMoveTo({p}, {CFrame.new(-90, 300, 55) * CFrame.Angles(0, 0, math.rad(90))})
+    look(name .. " moved in bulk", p)
+    p:Destroy()
+    local c = make("ID_CENTRED")
+    c.CFrame = CFrame.new(0, 200, 0)
+    workspace:Raycast(Vector3.new(0, 210, 0), Vector3.new(0, -20, 0))
+    c:ApplyMesh(make(id))
+    look(name .. " other mesh", c)
+    c:Destroy()
+end
+"#);
+    for (name, id, lo, hi) in meshes {
+        rustudio_core::assets::register_generated(id, box_mesh_file(lo, hi));
+        src = src.replace(&format!("ID_{name}"), id);
+    }
+    let out = run_with(&src, |_| {}, 30);
+    for name in ["WHOLLY", "PARTLY"] {
+        for what in ["made", "turned", "stretched", "moved", "moved in bulk", "other mesh"] {
+            let want = format!("{name} {what} there: ray sphere block box radius part camera empty: - - - - - - -");
+            assert!(out.contains(&want), "missing {want:?} in\n{out}");
+        }
+    }
+    for (_, id, ..) in meshes {
+        rustudio_core::assets::unregister_generated(id);
+    }
+}
+
 /// The same part before its collision data is stored: its hulls sit where
 /// the mesh is, its box around the CFrame.
 #[test]

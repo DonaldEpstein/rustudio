@@ -582,7 +582,7 @@ pub fn of_part(d: &Document, r: Ref) -> Option<Geometry> {
 }
 
 /// The pieces stretched by `scale` (to a part of `size`) and pulled
-/// in by SWEEP_SHRINK, as parry shapes (convex hulls, then the explicit
+/// in towards their middle by SWEEP_SHRINK, as parry shapes (convex hulls, then the explicit
 /// triangles) in the part's space, for sweeps; cached.
 pub fn shapes(p: &Pieces, scale: Vec3, size: Vec3) -> Option<Arc<Vec<rapier3d::prelude::SharedShape>>> {
     use rapier3d::prelude::{SharedShape, Vector};
@@ -592,8 +592,11 @@ pub fn shapes(p: &Pieces, scale: Vec3, size: Vec3) -> Option<Arc<Vec<rapier3d::p
     }
     let half = size * 0.5;
     let pull = Vec3::select(half.cmpgt(Vec3::splat(SWEEP_SHRINK)), (half - SWEEP_SHRINK) / half, Vec3::ZERO);
-    let k = scale * pull;
-    let v = |q: Vec3| Vector::new(q.x * k.x, q.y * k.y, q.z * k.z);
+    let middle = p.bounds().map_or(Vec3::ZERO, |(lo, hi)| (lo + hi) * 0.5 * scale);
+    let v = |q: Vec3| {
+        let q = middle + (q * scale - middle) * pull;
+        Vector::new(q.x, q.y, q.z)
+    };
     let mut out: Vec<SharedShape> = p
         .hulls
         .iter()

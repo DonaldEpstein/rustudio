@@ -2573,7 +2573,22 @@ pub fn part_extents_local(d: &Document, r: Ref, class: &str, size: Vec3) -> (Vec
 
 /// Where a part's Size box sits: its CFrame, shifted by any off-centre mesh,
 /// union or EditableMesh collider extents.
-fn geometry_box(d: &Document, r: Ref, class: &str, xf: Xform, size: Vec3) -> Xform {
+pub(crate) fn geometry_box(d: &Document, r: Ref, class: &str, xf: Xform, size: Vec3) -> Xform {
+    use rustudio_physics::physics_mesh::{of_part, Geometry, FIDELITY_BOX};
+    if class == "Part" || (class != "MeshPart" && !doc::is_a(class, "PartOperation")) {
+        return xf;
+    }
+    // Asked at every move of a part. Most meshes are centred, which their
+    // pieces say at once.
+    let boxed = d.dom.get_by_ref(r).is_some_and(|i| {
+        matches!(i.properties.get(&rustudio_core::ukey!("CollisionFidelity")), Some(Variant::Enum(e)) if e.to_u32() == FIDELITY_BOX)
+    });
+    if !boxed
+        && matches!(of_part(d, r), Some(Geometry::Pieces(p))
+            if p.bounds().is_some_and(|(lo, hi)| (lo + hi).abs().max_element() < 1e-5))
+    {
+        return xf;
+    }
     let (local_center, _) = part_extents_local(d, r, class, size);
     if local_center == Vec3::ZERO {
         xf
@@ -2890,10 +2905,10 @@ pub(crate) fn camera_cutoff_ray(
         if transp > 0.95 {
             return;
         }
-        let Some(xf) = rustudio_render::scene::xform_of(d, r) else { return };
+        let (Some(class), Some(xf)) = (d.class_of(r), rustudio_render::scene::xform_of(d, r)) else { return };
         let size = rustudio_render::scene::vec3_of(d.prop(r, "Size"))
             .unwrap_or(Vec3::new(4.0, 1.0, 2.0));
-        let Some(t) = ray.enter_obb(&xf, size) else { return };
+        let Some(t) = ray.enter_obb(&geometry_box(d, r, &class, xf, size), size) else { return };
         if t < 0.0 || t > len || best.is_some_and(|bt| t >= bt) {
             return;
         }
@@ -2967,6 +2982,7 @@ fn mouse_index_cast(lua: &Lua, origin: Vec3, dir: Vec3, target_filter: Option<Re
         let Some(class) = d.class_of(r) else { return };
         let Some(xf) = rustudio_render::scene::xform_of(d, r) else { return };
         let size = rustudio_render::scene::vec3_of(d.prop(r, "Size")).unwrap_or(Vec3::new(4.0, 1.0, 2.0));
+        let xf = geometry_box(d, r, &class, xf, size);
         let kind = rustudio_physics::query_shapes::kind_of(d, r, &class);
         let t = if kind == rustudio_physics::query_shapes::BOX {
             ray.enter_obb(&xf, size)

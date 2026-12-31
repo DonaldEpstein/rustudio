@@ -97,6 +97,38 @@ impl ClientBroadphase {
         }
     }
 
+    /// Where the middle of a part's collider sits in the part's own space:
+    /// off its CFrame when its mesh or union isn't centred on it.
+    fn collider_middle(cd: &Document, r: Ref, class: &str, size: Vec3) -> Vec3 {
+        use crate::physics_mesh::{fidelity, of_part, scale, Geometry, FIDELITY_BOX};
+        let union = doc::is_a(class, "PartOperation");
+        if class != "MeshPart" && !union {
+            return Vec3::ZERO;
+        }
+        let initial = || {
+            vec3_of(cd.prop(r, "InitialSize"))
+                .or_else(|| vec3_of(cd.prop(r, "MeshSize")))
+                .filter(|v| v.max_element() > 0.0)
+                .unwrap_or(size)
+        };
+        let boxed = fidelity(cd, r) == Some(FIDELITY_BOX);
+        if !boxed {
+            if let Some(Geometry::Pieces(p)) = of_part(cd, r) {
+                return p.bounds().map_or(Vec3::ZERO, |(lo, hi)| (lo + hi) * 0.5 * scale(initial(), size));
+            }
+        }
+        let id = if union {
+            rustudio_core::mesh::union_mesh(cd, r).map(|m| m.id)
+        } else {
+            doc::content_string(cd.prop(r, "MeshId"))
+        };
+        let Some(id) = id else { return Vec3::ZERO };
+        if rustudio_core::editable_source::is_raw_local_mesh(&id) {
+            return vec3_of(cd.prop(r, "UnscaledCofm")).map_or(Vec3::ZERO, |c| c * scale(initial(), size));
+        }
+        rustudio_core::mesh_bvh::collider_offset(&id, boxed) * size
+    }
+
     fn part_aabb(cd: &Document, r: Ref) -> Option<(Vec3, Vec3)> {
         let inst = cd.dom.get_by_ref(r)?;
         if !doc::is_a(&inst.class, "BasePart") || inst.class == "Terrain" {
@@ -124,8 +156,9 @@ impl ClientBroadphase {
         let ext = xf.rot.x_axis.abs() * half.x
             + xf.rot.y_axis.abs() * half.y
             + xf.rot.z_axis.abs() * half.z;
-        let lo = xf.pos - ext;
-        let hi = xf.pos + ext;
+        let middle = xf.pos + xf.rot * Self::collider_middle(cd, r, &inst.class, size);
+        let lo = middle - ext;
+        let hi = middle + ext;
         if !(lo.is_finite() && hi.is_finite()) {
             return None;
         }
@@ -275,6 +308,7 @@ impl ClientBroadphase {
                     if matches!(
                         key.as_str(),
                         "CFrame" | "Position" | "Orientation" | "Rotation" | "Size" | "CanCollide" | "CanTouch"
+                            | "PhysicalConfigData" | "MeshId" | "InitialSize" | "CollisionFidelity"
                     ) =>
                 {
                     if seen.insert(r) {
@@ -2444,6 +2478,51 @@ mod tests {
         let mut nan_hits = HashSet::default();
         bp.query_aabb(&doc, ws, Vec3::NAN, Vec3::splat(10.0), &mut nan_hits);
         assert!(nan_hits.is_empty());
+    }
+
+    /// The client's character looks for the ground around itself: a mesh's
+    /// collision is found where it is, also outside the part's Size box, and
+    /// after the part turned or got the mesh's data later.
+    #[test]
+    fn client_broadphase_finds_an_off_centre_mesh_where_its_collision_is() {
+        use rbx_dom_weak::types::{CFrame, Vector3};
+        // A floor 40 x 2 x 40 whose middle is 100 studs from the CFrame.
+        let corners: Vec<Vec3> = (0..8)
+            .map(|i| Vec3::new(if i & 1 == 0 { 80. } else { 120. }, if i & 2 == 0 { -1. } else { 1. }, if i & 4 == 0 { -20. } else { 20. }))
+            .collect();
+        let floor = [0, 2, 3, 0, 3, 1, 4, 5, 7, 4, 7, 6, 0, 1, 5, 0, 5, 4, 2, 6, 7, 2, 7, 3, 0, 4, 6, 0, 6, 2, 1, 3, 7, 1, 7, 5]
+            .map(|i: usize| corners[i]);
+        let size = Vec3::new(40., 2., 40.);
+        let data = crate::physics_mesh::build_physical_config_in_part_space(&floor, &[], size, crate::physics_mesh::FIDELITY_HULL);
+        let mut cd = Document::new_place();
+        let ws = cd.workspace().unwrap();
+        let v = |v: Vec3| Variant::Vector3(Vector3::new(v.x, v.y, v.z));
+        let part = cd.dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_property("Anchored", Variant::Bool(true))
+                .with_property("Size", v(size * Vec3::new(2., 1., 1.)))
+                .with_property("InitialSize", v(size))
+                .with_property("CFrame", Variant::CFrame(CFrame::new(Vector3::new(0., 50., 0.), CFrame::identity().orientation))),
+        );
+        let mut bp = ClientBroadphase::default();
+        let mut found = |cd: &Document, at: Vec3| {
+            bp.sync(cd);
+            let mut out = HashSet::default();
+            bp.query_aabb(cd, ws, at - Vec3::splat(2.), at + Vec3::splat(2.), &mut out);
+            out.contains(&part)
+        };
+        assert!(found(&cd, Vec3::new(0., 50., 0.)), "a box around the CFrame until its data is here");
+        for (key, value) in data.dom_properties() {
+            cd.set_prop_live(part, key, value);
+        }
+        // (stretched twice along X about the CFrame)
+        assert!(found(&cd, Vec3::new(200., 50., 0.)));
+        assert!(!found(&cd, Vec3::new(0., 50., 0.)));
+        let turned = Xform { pos: Vec3::new(0., 50., 0.), rot: Mat3::from_rotation_y(std::f32::consts::FRAC_PI_2) };
+        cd.set_prop_live(part, ustr("CFrame"), Variant::CFrame(turned.to_cframe()));
+        assert!(found(&cd, Vec3::new(0., 50., -200.)));
+        assert!(!found(&cd, Vec3::new(200., 50., 0.)));
     }
 
     /// A client world whose character drifts from `HERE` at `DRIFT` without a
