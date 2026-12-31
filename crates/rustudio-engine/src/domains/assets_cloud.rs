@@ -546,9 +546,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 crate::runtime::ext::call_routed(lua, "CreateMeshPartAsync", this, &args, 0)
             })?,
         )?;
-        // On mobile (Android / iOS), cap the synchronous VHACD convex-hull wait
+        // On mobile (Android / iOS), cap the wait for a mesh's convex pieces
         // to ~2s so cutscene rig/prop instantiation never stalls for minutes;
-        // collision hulls swap in asynchronously once background VHACD finishes.
+        // the pieces swap in once a worker has made them.
         let coll_wait_secs: f64 = if cfg!(any(target_os = "android", target_os = "ios")) {
             2.0
         } else {

@@ -1,14 +1,18 @@
 //! Splits a mesh into the convex pieces it collides with: tunable.rs for
-//! Tunable, halves.rs for a union's Default, shells.rs for a MeshPart's. The
-//! other files are their steps.
+//! Tunable, halves.rs for a union's Default, shells.rs for a MeshPart's, and
+//! hacd.rs for PreciseConvexDecomposition. The other files are their steps.
 
 mod cells;
 mod edges;
 mod grid;
+pub mod hacd;
+mod hacd_hull;
 pub mod halves;
 mod heap;
 mod hull;
 mod merge;
+mod precise;
+mod ring;
 mod select;
 pub mod shells;
 mod solids;

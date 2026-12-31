@@ -235,7 +235,8 @@ fn any_number_of_threads_gives_the_same_pieces() {
                 [1.0, 0.7, 0.3].map(|p| split.pieces(p).into_iter().map(|p| (p.points, p.triangles)).collect::<Vec<_>>())
             });
             let cut = [comb(), torus(), sheet()].map(|mesh| cut(&mesh).into_iter().map(|p| (p.points, p.triangles)).collect::<Vec<_>>());
-            (halved, cut, split)
+            let merged = [comb(), torus(), sheet()].map(|mesh| merged(&mesh).into_iter().map(|p| (p.points, p.triangles)).collect::<Vec<_>>());
+            (halved, cut, split, merged)
         })
     };
     let one = all(1);
@@ -317,6 +318,42 @@ fn meshes_are_cut_into_studios_pieces() {
     assert_eq!(corners, recorded);
 }
 
+fn merged(points: &[Vec3]) -> Vec<Piece> {
+    hacd::split(points, &Work::new(u64::MAX, &|| false)).expect("it has a surface")
+}
+
+/// PreciseConvexDecomposition. The ring has enough triangles to be merged in
+/// groups first; the table's sides and the fin stay flat.
+#[test]
+fn meshes_are_merged_into_studios_pieces() {
+    let recorded = [
+        ("cube", cuboid([-1.0, -2.0, -3.0], [1.0, 2.0, 3.0], &[]), 1, 0, 48.0),
+        ("open box", cuboid([-2.0; 3], [2.0; 3], &[3]), 1, 0, 64.0),
+        ("l", l_shape(), 2, 0, 16.0),
+        ("plate", plate(), 5, 0, 8.25),
+        ("star", star(), 5, 0, 44.0839),
+        ("comb", comb(), 13, 0, 168.0),
+        ("table", table(), 5, 20, 12.96),
+        ("torus", torus(), 28, 0, 232.2755),
+        ("sheet", sheet(), 0, 8, 0.0),
+        ("fin", fin(), 1, 1, 16.0),
+    ];
+    for (name, mesh, solid, flat, volume) in recorded {
+        let volumes = volumes(&merged(&rounded(&mesh).collect::<Vec<_>>()));
+        let thin = volumes.iter().filter(|v| **v < 1e-6).count();
+        assert_eq!((volumes.len() - thin, thin), (solid, flat), "{name}: {volumes:?}");
+        let sum = volumes.iter().sum::<f32>();
+        assert!((sum - volume).abs() <= 1e-4 * volume.max(1e-3), "{name}: {sum}");
+    }
+
+    // A triangle by itself is a piece, unless the part is so small that it is
+    // no more than a point or a line.
+    let triangle = [Vec3::ZERO, Vec3::X, Vec3::Y];
+    assert_eq!(merged(&triangle).len(), 1);
+    let small = triangle.map(|p| p * 0.1);
+    assert_eq!(hacd::split(&small, &Work::new(u64::MAX, &|| false)).err(), Some(Unsplit::NoSurface));
+}
+
 /// The hull of points on a grid: closed, and around all of them but for a step.
 #[test]
 fn hulls_on_the_grid_are_closed_and_hold_their_points() {
@@ -393,6 +430,9 @@ fn broken_meshes_end_without_a_panic() {
         }
         let pieces = cut(mesh);
         assert!(pieces.len() <= 64 && pieces.iter().flat_map(|p| &p.points).all(|p| p.is_finite()));
+        if let Ok(pieces) = hacd::split(mesh, &Work::new(1_000_000_000, &|| false)) {
+            assert!(pieces.len() <= mesh.len() / 3 && pieces.iter().flat_map(|p| &p.points).all(|p| p.is_finite()));
+        }
     }
     let twice = [&cube[..], &cube[..]].concat();
     let inside_out: Triangles = cube.as_chunks::<3>().0.iter().flat_map(|&[a, b, c]| [a, c, b]).collect();
@@ -400,6 +440,7 @@ fn broken_meshes_end_without_a_panic() {
         let _ = split_within(&mesh, 1_000_000_000);
         let _ = halves::split(&mesh, &Work::new(1_000_000_000, &|| false));
         assert!(cut(&mesh).len() <= most);
+        let _ = hacd::split(&mesh, &Work::new(1_000_000_000, &|| false));
     }
     let no_surface: [Triangles; 8] = [
         vec![],
@@ -415,6 +456,7 @@ fn broken_meshes_end_without_a_panic() {
         assert!(split_within(mesh, u64::MAX).map_or(true, |s| s.pieces(1.0).is_empty()), "{i}");
         let _ = halves::split(mesh, &Work::new(u64::MAX, &|| false));
         let _ = shells::split(mesh, &Work::new(u64::MAX, &|| false));
+        let _ = hacd::split(mesh, &Work::new(u64::MAX, &|| false));
     }
 }
 
@@ -436,10 +478,12 @@ fn work_has_a_bound_and_can_be_stopped() {
     assert_eq!(halves::split(&slab, &Work::new(100_000, &|| false)).err(), Some(Unsplit::TooMuchWork));
     assert_eq!(halves::split(&slab, &Work::new(u64::MAX, &|| true)).err(), Some(Unsplit::Stopped));
 
-    let most = Work::new(u64::MAX, &|| false);
-    assert!(shells::split(&mesh, &most).is_ok());
-    let used = u64::MAX - most.left();
-    assert!(shells::split(&mesh, &Work::new(used, &|| false)).is_ok());
-    assert_eq!(shells::split(&mesh, &Work::new(used - 1, &|| false)).err(), Some(Unsplit::TooMuchWork));
-    assert_eq!(shells::split(&mesh, &Work::new(u64::MAX, &|| true)).err(), Some(Unsplit::Stopped));
+    for split in [shells::split, hacd::split] {
+        let most = Work::new(u64::MAX, &|| false);
+        assert!(split(&mesh, &most).is_ok());
+        let used = u64::MAX - most.left();
+        assert!(split(&mesh, &Work::new(used, &|| false)).is_ok());
+        assert_eq!(split(&mesh, &Work::new(used - 1, &|| false)).err(), Some(Unsplit::TooMuchWork));
+        assert_eq!(split(&mesh, &Work::new(u64::MAX, &|| true)).err(), Some(Unsplit::Stopped));
+    }
 }

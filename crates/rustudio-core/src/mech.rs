@@ -594,10 +594,10 @@ pub const SEAT_COOLDOWN_S: f32 = 1.0; // after leaving a seat the humanoid doesn
 pub const CSGPHS_MAX_BYTES: usize = 64 << 20; // most it may unpack to (matches Studio)
 pub const CSGPHS_MAX_VERTS: usize = 1 << 18; // corners of all hulls of one part (estimate; the largest seen has 3704)
 pub const CSGPHS_MAX_COORD: f32 = 1_000_000.0; // studs from the part's centre (estimate; past it a float can't place a hull's corners)
-// Splitting a mesh for CollisionFidelity.Tunable (rustudio-physics/src/split), in
+// Splitting a mesh for its CollisionFidelity (rustudio-physics/src/split), in
 // steps of about a nanosecond on one core of a laptop from 2023. Past the bound
 // the mesh collides as one hull.
-pub const SPLIT_MAX_STEPS: u64 = 60_000_000_000; // on a worker thread (measured: a knot of 50,000 triangles takes 18e9, one of 100,000 58e9)
+pub const SPLIT_MAX_STEPS: u64 = 60_000_000_000; // on a worker thread (measured: a knot of 50,000 triangles takes 18e9, one of 100,000 58e9; at PreciseConvexDecomposition 19e9 and 99e9)
 pub const SPLIT_MAX_STEPS_BROWSER: u64 = 100_000_000; // within a frame, as the browser has no worker thread: about 0.12 s there (measured: 1.2 ms per 1e6)
 
 pub const CLIMB_REACH: f32 = 0.7; // FindLadder caller Studio, (R6; scaled by head size); measured truss face 1.0 accepted, 1.1 rejected. Query length is twice this.

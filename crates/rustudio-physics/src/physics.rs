@@ -678,7 +678,7 @@ fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
         // the fidelity they were made for (a place file doesn't save
         // CollisionFidelity for MeshParts: Studio takes it from the blob, so
         // a Box blob is a box and a PreciseConvexDecomposition blob stays
-        // precise instead of falling back to coarse Default V-HACD once the
+        // precise instead of falling back to Default once the
         // render mesh downloads).
         let fid = crate::physics_mesh::fidelity(doc, r).unwrap_or(crate::collision::FIDELITY_DEFAULT);
         let initial = vec3_of(doc.prop(r, "InitialSize"))
@@ -820,7 +820,7 @@ fn mesh_shape_uncached(sig: &Sig, id: &str) -> Option<(rp::SharedShape, bool)> {
     use crate::collision::{self as col, Lookup};
     #[cfg(target_arch = "wasm32")]
     {
-        // On single-threaded wasm32 there are no V-HACD worker threads:
+        // On single-threaded wasm32 there are no worker threads:
         // - Anchored Default/Precise MeshParts use exact triangle meshes
         //   (fast to build and preserves concave terrain, rooms, and stairs).
         // - Hull or unanchored MeshParts use a fast inline convex hull.
@@ -844,7 +844,7 @@ fn mesh_shape_uncached(sig: &Sig, id: &str) -> Option<(rp::SharedShape, bool)> {
     }
     #[cfg(any(target_os = "ios", target_os = "android"))]
     {
-        // On mobile (tight RAM caps), never run V-HACD on top of interim
+        // On mobile (tight RAM caps), never split a mesh on top of interim
         // trimeshes: anchored Default/Precise MeshParts keep exact concave
         // trimesh collision directly, while Hull or unanchored MeshParts use a
         // single convex hull.

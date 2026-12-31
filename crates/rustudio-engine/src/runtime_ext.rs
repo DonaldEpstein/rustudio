@@ -13596,42 +13596,21 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 })
             } else if matches!(
                 coll_fid,
-                rustudio_physics::physics_mesh::FIDELITY_DEFAULT | rustudio_physics::physics_mesh::FIDELITY_TUNABLE
+                rustudio_physics::physics_mesh::FIDELITY_DEFAULT
+                    | rustudio_physics::physics_mesh::FIDELITY_TUNABLE
+                    | rustudio_physics::physics_mesh::FIDELITY_PRECISE
             ) {
                 // (Split by now on a worker, which the script waited for.)
                 parsed_mesh.as_ref().map(|m| rustudio_physics::physics_mesh::stored_config(m, size, coll_fid, Default::default()))
             } else {
-                // On single-threaded wasm32, bake fast single-hull PhysicalConfigData
-                // inline, but skip slow V-HACD for Precise so anchored parts
-                // use instant, triangle-exact `col::trimesh` in physics.rs.
-                #[cfg(target_arch = "wasm32")]
-                let compute_cfg = coll_fid == rustudio_physics::physics_mesh::FIDELITY_HULL;
-                #[cfg(not(target_arch = "wasm32"))]
-                let compute_cfg = true;
-                compute_cfg
-                    .then(|| {
-                        let precise_tris = coll_fid == rustudio_physics::physics_mesh::FIDELITY_PRECISE
-                            && parsed_mesh.as_ref().is_some_and(|m| {
-                                rustudio_physics::physics_mesh::uses_precise_triangles(&m.positions)
-                            });
-                        // Reuse collision.rs's background-decomposed & disk-cached unit
-                        // hulls when ready so CreateMeshPartAsync never re-runs V-HACD
-                        // synchronously on the Lua thread. Open/thin terrain sheets at
-                        // Precise fidelity encode exact 3-vertex triangle hulls instead.
-                        let cached_hulls = if precise_tris {
-                            None
-                        } else {
-                            match rustudio_physics::collision::hulls(&content, coll_fid) {
-                                rustudio_physics::collision::Lookup::Ready(h) => Some(h),
-                                _ => None,
-                            }
-                        };
-                        parsed_mesh.as_ref().map(|m| match cached_hulls {
-                            Some(h) => rustudio_physics::physics_mesh::stored_config_from_hulls(m, &h, size, coll_fid),
-                            None => rustudio_physics::physics_mesh::stored_config(m, size, coll_fid, Default::default()),
-                        })
-                    })
-                    .flatten()
+                let hull = match rustudio_physics::collision::hulls(&content, coll_fid) {
+                    rustudio_physics::collision::Lookup::Ready(h) => Some(h),
+                    _ => None,
+                };
+                parsed_mesh.as_ref().map(|m| match hull {
+                    Some(h) => rustudio_physics::physics_mesh::stored_config_from_hulls(m, &h, size, coll_fid),
+                    None => rustudio_physics::physics_mesh::stored_config(m, size, coll_fid, Default::default()),
+                })
             };
             // (Box around a mesh that isn't centred reads as Hull.)
             let collision = match &physical_config {

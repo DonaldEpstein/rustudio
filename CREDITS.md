@@ -107,6 +107,16 @@ Both rewritten in Rust from [Bullet](https://github.com/bulletphysics/bullet3)
 | `crates/rustudio-physics/src/solver/held.rs` | [`btPersistentManifold.cpp`](https://github.com/bulletphysics/bullet3/blob/2.82/src/BulletCollision/NarrowPhaseCollision/btPersistentManifold.cpp), © 2003-2006 Erwin Coumans | zlib (`crates/rustudio-physics/LICENSE-BULLET`) |
 | `crates/rustudio-physics/src/split/whole.rs` | [`btConvexHullComputer.cpp`](https://github.com/bulletphysics/bullet3/blob/2.82/src/LinearMath/btConvexHullComputer.cpp), © 2011 Ole Kniemeyer, MAXON | zlib (`crates/rustudio-physics/LICENSE-BULLET`) |
 
+## HACD
+
+Rewritten in Rust from [HACD](https://sourceforge.net/projects/hacd/) by Khaled
+Mamou, with a notice at the top of each derived file:
+
+| rustudio file | Derived from | Licence |
+|---|---|---|
+| `crates/rustudio-physics/src/split/hacd.rs` | `hacdHACD.cpp`, `hacdGraph.cpp`, © 2011 Khaled Mamou | BSD-3-Clause (`crates/rustudio-physics/LICENSE-HACD`) |
+| `crates/rustudio-physics/src/split/hacd_hull.rs` | `hacdICHull.cpp`, `hacdManifoldMesh.cpp`, `hacdCircularList.h`, © 2011 Khaled Mamou | BSD-3-Clause (`crates/rustudio-physics/LICENSE-HACD`) |
+
 ## ReShade FX language
 
 `crates/rustudio-reshade-fx` compiles ReShade FX effects (`.fx`) to WGSL. Its

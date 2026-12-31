@@ -14,7 +14,7 @@ rustudio_core::isolate_tests!();
 /// The licences that parts of split/ and solver/held.rs are derived under. Their notices have to
 /// come with every build, so the About window shows them.
 pub const COLLISION_NOTICES: &str =
-    concat!(include_str!("../LICENSE-CONVEXDECOMPOSITION"), "\n", include_str!("../LICENSE-BULLET"));
+    concat!(include_str!("../LICENSE-CONVEXDECOMPOSITION"), "\n", include_str!("../LICENSE-BULLET"), "\n", include_str!("../LICENSE-HACD"));
 
 pub mod client_joints;
 pub mod collision;
