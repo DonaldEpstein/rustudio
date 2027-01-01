@@ -140,7 +140,7 @@ rustudio changed and why:
 | Crate | Licence | Change |
 |---|---|---|
 | `luau0-src` (Luau) | MIT | host hooks, incl. `lua_hostcall` (`vendor/luau0-src/PATCHES.md`) |
-| `mlua` 0.12.2 | MIT | `Lua::with_current_state` for the direct Instance bridge (`vendor/mlua/PATCHES.md`) |
+| `mlua` 0.12.2 | MIT | host hooks, incl. `Lua::with_current_state`, and chunks that load as text unless marked as binary (`vendor/mlua/PATCHES.md`) |
 | `rbx_dom_weak` 4.2.0 (rbx-dom) | MIT | bulk child detach and end-first child removal (`vendor/rbx_dom_weak/PATCHES.md`) |
 | `rustls` 0.23.46 | Apache-2.0 / ISC / MIT | `vendor/rustls/RUSTUDIO-PATCH.md` |
 | `egui` 0.36.2 | MIT / Apache-2.0 | click selection on press (see the root `Cargo.toml`) |
