@@ -514,6 +514,10 @@ fn box_mesh_file(lo: glam::Vec3, hi: glam::Vec3) -> Vec<u8> {
 fn off_centre_mesh_part_collides_in_the_meshs_own_place() {
     let id = "rbxtemp://rustudio/test/off-centre-box";
     rustudio_core::assets::register_generated(id, box_mesh_file(glam::Vec3::new(1.0, 0.0, -0.5), glam::Vec3::new(3.0, 1.0, 0.5)));
+    // (The script would wait for the worker that splits the mesh, and its frames pass faster.)
+    for fidelity in [0, 3] {
+        rustudio_physics::collision::wait_ready(id, fidelity, std::time::Duration::from_secs(60));
+    }
     let out = run_with(&r#"
 local AS = game:GetService("AssetService")
 local function ray(p, x)
