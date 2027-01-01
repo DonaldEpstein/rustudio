@@ -5961,6 +5961,20 @@ impl Editor {
         (universe, origin)
     }
 
+    pub(crate) fn team_chat_identity(&self) -> Option<crate::team_chat::TeamChatIdentity> {
+        let live = self.cloud.live.as_ref()?;
+        let peer = self
+            .live_peer_infos()
+            .into_iter()
+            .find(|peer| peer.is_self && peer.user_id != 0)?;
+        Some(crate::team_chat::TeamChatIdentity {
+            universe: live.universe,
+            place: live.place,
+            user_id: peer.user_id,
+            name: peer.name,
+        })
+    }
+
     pub(crate) fn live_peer_infos(&self) -> Vec<LivePeerInfo> {
         let Some(live) = self.cloud.live.as_ref() else {
             return Vec::new();

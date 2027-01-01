@@ -44,6 +44,7 @@ pub mod macos;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cloud_ui;
 pub mod collaborate_ui;
+pub mod team_chat;
 pub mod game_settings_ui;
 pub mod join_ui;
 pub mod app;

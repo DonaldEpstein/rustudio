@@ -203,6 +203,7 @@ impl Editor {
             "experience_settings" | "account" | "add_account" => (true, None),
             a if a.starts_with("experience_settings:") => (true, None),
             "live_collaborators" | "invite_collaborators" => (true,None),
+            "team_chat" => (true, Some(self.team_chat.open)),
             "avatar_settings" => (true, Some(self.avatar_settings_open || self.ui.panels_open.contains("Avatar Settings"))),
             "terrain_editor" => {
                 if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::TerrainEditor) {
@@ -609,6 +610,7 @@ impl Editor {
     fn ui_action_here(&mut self, ctx: &egui::Context, a: &str) {
         match a {
             "live_collaborators" | "invite_collaborators" => self.cloud.live_collaborators_open=true,
+            "team_chat" => self.team_chat.open = !self.team_chat.open,
             "new" => self.request(PendingAction::New),
             "close_place" => self.request(PendingAction::Close),
             "open" => self.request(PendingAction::Open(None)),

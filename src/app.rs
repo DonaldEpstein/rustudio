@@ -497,6 +497,8 @@ pub struct Editor {
     pub drafts_panel: crate::drafts_panel::DraftsPanelState,
     /// Team Create 3D part commenting overlay & popover state (src/part_comments.rs).
     pub part_comments: crate::part_comments::PartCommentsState,
+    /// Rustudio-only Team Create chat relay window (src/team_chat.rs).
+    pub team_chat: crate::team_chat::TeamChatState,
     /// Luau Bytecode inspector panel state (src/bytecode_panel.rs).
     pub bytecode_panel: crate::bytecode_panel::BytecodePanelState,
     pub reshade_panel: crate::reshade_panel::ReShadePanelState,
@@ -1025,6 +1027,7 @@ impl RustudioApp {
             collaborate: Default::default(),
             drafts_panel: Default::default(),
             part_comments: Default::default(),
+            team_chat: crate::team_chat::TeamChatState::new(),
             bytecode_panel: Default::default(),
             reshade_panel: Default::default(),
             switch_to_viewport: false,
@@ -7725,6 +7728,15 @@ impl RustudioApp {
         ed.confirm_ui(&ctx);
         ed.autosave_windows(&ctx);
         ed.account_window(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        let chat_identity = if ed.team_chat.open {
+            ed.team_chat_identity()
+        } else {
+            None
+        };
+        #[cfg(target_arch = "wasm32")]
+        let chat_identity = None;
+        ed.team_chat.ui(&ctx, chat_identity);
         if ed.native_tool_loaded(crate::plugin_host::builtin_suite::RIG_BUILDER_ID) {
             ed.character_builder_window(&ctx);
         }
