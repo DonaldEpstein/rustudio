@@ -1852,18 +1852,21 @@ fn quant(x: f32) -> f32 {
 
 /// One corner as the GPU holds a loaded 2.00 mesh (assets.rs
 /// `load_mesh_projected` of `to_mesh_bytes`): position in the unit box,
-/// unit normal (the triangle's when none) × extent, UV, colour bytes.
+/// unit normal (the triangle's when none) × extent, UV, the plane of its
+/// triangle (`flat` is that one's normal), colour bytes.
 fn gpu_vertex(
     p: Vec3, n: Option<Vec3>, flat: Vec3, uv: Vec2, c: ([f32; 3], f32), tint: bool, centre: Vec3, extent: Vec3,
 ) -> rustudio_render::render::Vertex {
     let face = flat.try_normalize().unwrap_or(Vec3::Y);
     let n = n.filter(|n| n.length_squared() > 1e-12).and_then(Vec3::try_normalize).unwrap_or(face);
     let color = if tint { [quant(c.0[0]), quant(c.0[1]), quant(c.0[2]), -1.0 - quant(c.1)] } else { [0.0; 4] };
+    let pos = (p - centre) / extent;
+    let plane = rustudio_core::mesh::mesh_file_plane(flat);
     rustudio_render::render::Vertex {
-        pos: ((p - centre) / extent).to_array(),
+        pos: pos.to_array(),
         normal: (n * extent).to_array(),
         uv: uv.to_array(),
-        projection: extent.extend(0.0).to_array(),
+        projection: rustudio_core::vertex::mesh_file_projection(pos, centre, extent, plane).to_array(),
         color,
     }
 }
@@ -2141,8 +2144,7 @@ fn patch_copy(m: &Mesh, copy: &mut Copy, j: &em::Journal, lo: Vec3, hi: Vec3) ->
         let uv = m.uv(id[2]).unwrap_or(Vec2::ZERO);
         let col = m.color(id[3]).unwrap_or(([1.0; 3], 1.0));
         let pos = m.pos(id[0]).unwrap_or(Vec3::ZERO);
-        let flat_n = if n.is_some_and(|n| n.length_squared() > 1e-12) { flat } else { flat.normalize_or_zero() };
-        copy.verts[c as usize] = gpu_vertex(pos, n, flat_n, uv, col, copy.tint, centre, extent);
+        copy.verts[c as usize] = gpu_vertex(pos, n, flat, uv, col, copy.tint, centre, extent);
         // Runs of corners, joined over short gaps (one write each).
         match runs.last_mut() {
             Some(r) if c <= r.1 + 8 => r.1 = c,

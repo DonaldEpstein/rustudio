@@ -4485,6 +4485,7 @@ mod tests {
                 normals: vec![Vec3::Z],
                 uvs: vec![glam::Vec2::ZERO],
                 colors: Vec::new(),
+                planes: Vec::new(),
                 extent: Vec3::ONE,
                 center: Vec3::ZERO,
                 facs: None,
