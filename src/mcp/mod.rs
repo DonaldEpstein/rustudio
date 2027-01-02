@@ -650,12 +650,19 @@ impl Mcp {
         {
             self.port().map(|p| format!("http://127.0.0.1:{p}/mcp"))
         }
-        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+        #[cfg(target_arch = "wasm32")]
         {
             self.web
                 .as_ref()
                 .and_then(|w| w.mcp_url())
                 .or_else(|| Some(web_transport::fallback_mcp_url(&self.settings.session_id)))
+        }
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            self.web
+                .as_ref()
+                .and_then(|w| w.mcp_url())
+                .or_else(|| Some(web_transport::fallback_mcp_url_for(&self.settings.session_id, &self.settings.relay_url)))
         }
     }
 
@@ -747,6 +754,17 @@ impl Mcp {
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     fn sync_server_web(&mut self, ctx: &egui::Context, info: &J) {
         let want = self.wanted();
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let desired_ws_url = web_transport::derive_relay_ws_url(&self.settings.relay_url);
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        if self
+            .web
+            .as_ref()
+            .is_some_and(|w| w.session_id() != self.settings.session_id || w.ws_url() != desired_ws_url)
+        {
+            self.stop_server();
+        }
+        #[cfg(target_arch = "wasm32")]
         if self
             .web
             .as_ref()
@@ -755,13 +773,27 @@ impl Mcp {
             self.stop_server();
         }
         if want && self.web.is_none() && self.error.is_none() {
-            self.web = Some(web_transport::WebTransport::start(
-                self.settings.session_id.clone(),
-                self.settings.token.clone(),
-                self.settings.require_token,
-                info.clone(),
-                ctx.clone(),
-            ));
+            #[cfg(target_arch = "wasm32")]
+            {
+                self.web = Some(web_transport::WebTransport::start(
+                    self.settings.session_id.clone(),
+                    self.settings.token.clone(),
+                    self.settings.require_token,
+                    info.clone(),
+                    ctx.clone(),
+                ));
+            }
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            {
+                self.web = Some(web_transport::WebTransport::start_with_override(
+                    &self.settings.relay_url,
+                    self.settings.session_id.clone(),
+                    self.settings.token.clone(),
+                    self.settings.require_token,
+                    info.clone(),
+                    ctx.clone(),
+                ));
+            }
         } else if !want && self.web.is_some() {
             self.stop_server();
         }
