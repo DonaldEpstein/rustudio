@@ -902,7 +902,10 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
             let out = with(|s| {
                 let img = s.images.get(&this).ok_or_else(|| rt_err("the EditableImage was destroyed"))?;
                 let (x0, y0, w, h) = (pos.x.floor() as i64, pos.y.floor() as i64, size.x.floor() as i64, size.y.floor() as i64);
-                if pos.x < 0.0 || pos.y < 0.0 || pos.x + size.x > img.w as f32 || pos.y + size.y > img.h as f32 || w < 0 || h < 0 {
+                // (a NaN would pass the comparisons below)
+                if !pos.is_finite() || !size.is_finite()
+                    || pos.x < 0.0 || pos.y < 0.0 || pos.x + size.x > img.w as f32 || pos.y + size.y > img.h as f32 || w < 0 || h < 0
+                {
                     return Err(rt_err("EditableImage:ReadPixelsBuffer expects position + size to be within EditableImage bounds"));
                 }
                 let mut out = Vec::with_capacity((w * h * 4) as usize);
@@ -937,10 +940,14 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
             let data = b.to_vec();
             edit_pixels(this, |iw, ih, px| {
                 let (x0, y0, w, h) = (pos.x.floor() as i64, pos.y.floor() as i64, size.x.floor() as i64, size.y.floor() as i64);
-                if data.len() != (w.max(0) * h.max(0) * 4) as usize {
+                let len = w.max(0).checked_mul(h.max(0)).and_then(|n| n.checked_mul(4));
+                if len.and_then(|n| usize::try_from(n).ok()) != Some(data.len()) {
                     return Err(rt_err("EditableImage:WritePixelsBuffer expects buffer length to equal size.X * size.Y * 4 bytes"));
                 }
-                if pos.x < 0.0 || pos.y < 0.0 || pos.x + size.x > iw as f32 || pos.y + size.y > ih as f32 || w < 0 || h < 0 {
+                // (a NaN would pass the comparisons below)
+                if !pos.is_finite() || !size.is_finite()
+                    || pos.x < 0.0 || pos.y < 0.0 || pos.x + size.x > iw as f32 || pos.y + size.y > ih as f32 || w < 0 || h < 0
+                {
                     return Err(rt_err("EditableImage:WritePixelsBuffer expects position + size to be within EditableImage bounds"));
                 }
                 for y in 0..h {
@@ -970,8 +977,8 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
                 let rh = size.y.floor() as i64;
                 let x0 = rx.max(0);
                 let y0 = ry.max(0);
-                let x1 = (rx + rw).min(w as i64);
-                let y1 = (ry + rh).min(h as i64);
+                let x1 = rx.saturating_add(rw).min(w as i64);
+                let y1 = ry.saturating_add(rh).min(h as i64);
                 for y in y0..y1 {
                     for x in x0..x1 {
                         let o = ((y * w as i64 + x) * 4) as usize;
@@ -1001,18 +1008,16 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
             edit_pixels(this, |w, h, px| {
                 let cx = c.x.floor() as i64;
                 let cy = c.y.floor() as i64;
-                let r2 = (radius * radius) as f64;
                 let rf = radius as f64;
-                for y in (cy - radius)..=(cy + radius) {
-                    if y < 0 || y >= h as i64 {
-                        continue;
-                    }
-                    for x in (cx - radius)..=(cx + radius) {
-                        if x < 0 || x >= w as i64 {
-                            continue;
-                        }
-                        let dx = (x - cx) as f64;
-                        let dy = (y - cy) as f64;
+                let r2 = rf * rf;
+                // Only the rows and columns inside the image (a huge radius
+                // or centre walked them all).
+                let (ys, ye) = (cy.saturating_sub(radius).max(0), cy.saturating_add(radius).min(h as i64 - 1));
+                let (xs, xe) = (cx.saturating_sub(radius).max(0), cx.saturating_add(radius).min(w as i64 - 1));
+                for y in ys..=ye {
+                    for x in xs..=xe {
+                        let dx = x.saturating_sub(cx) as f64;
+                        let dy = y.saturating_sub(cy) as f64;
                         let d2 = dx * dx + dy * dy;
                         let cov = if soft {
                             let t = (rf - d2.sqrt()).clamp(0.0, 1.0);
@@ -1076,8 +1081,12 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
                         blend_ex(&mut px[o..o + 4], src, mode, true, cov);
                     }
                 };
+                // Columns from x0 (never negative) up to the image's edge
+                // only: past it nothing is drawn, and a huge end point walked
+                // them all.
+                let edge = if steep { h as i64 } else { w as i64 };
                 if !soft {
-                    for x in x0..=x1 {
+                    for x in x0..=x1.min(edge - 1) {
                         let y = (y0 as f32 + grad * (x - x0) as f32 + 0.5).floor() as i64;
                         put(x, y, 1.0);
                     }
@@ -1085,11 +1094,11 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
                     put(x0, y0, 0.5);
                     put(x1, y1, 0.5);
                     let mut y: f32 = y0 as f32 + grad;
-                    for x in (x0 + 1)..x1 {
+                    for x in x0.saturating_add(1)..x1.min(edge) {
                         let row = y.floor() as i64;
                         let frac = y - row as f32;
                         put(x, row, 1.0 - frac);
-                        put(x, row + 1, frac);
+                        put(x, row.saturating_add(1), frac);
                         y += grad;
                     }
                 }

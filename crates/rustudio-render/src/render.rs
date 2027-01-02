@@ -14138,6 +14138,16 @@ impl Renderer {
         self.render_with_culling(rs, size, frame, fx, CullOff::now())
     }
 
+    /// In place of `render_with_effects` for a frame nobody will see: what
+    /// goes on from frame to frame still does.
+    pub fn skip_frame(&mut self, rs: &egui_wgpu::RenderState, water: crate::water::WaterLook) {
+        self.water_clock.advance(water);
+        self.finish_frame(rs);
+        self.pool.flush();
+        self.material_uploads = 0;
+        self.tick_material_cooldown();
+    }
+
     fn render_with_culling(
         &mut self,
         rs: &egui_wgpu::RenderState,
@@ -18711,6 +18721,24 @@ impl Renderer {
         self.st = StaticLayout::default();
         self.static_gen += 1;
         self.caster_gen += 1;
+    }
+
+    /// The world's items (no ViewportFrame's) that `pick` names, and whether
+    /// any other is left.
+    pub fn world_items_where(&self, pick: impl Fn(Ref) -> bool) -> (Vec<Ref>, bool) {
+        let mut left = false;
+        let picked = self
+            .items
+            .keys()
+            .copied()
+            .filter(|r| !self.vf.layer_of.contains_key(r))
+            .filter(|&r| {
+                let picked = pick(r);
+                left |= !picked;
+                picked
+            })
+            .collect();
+        (picked, left)
     }
 
     /// Releases all per-place GPU resources (part textures, material texture

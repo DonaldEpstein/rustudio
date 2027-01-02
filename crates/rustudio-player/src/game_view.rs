@@ -665,7 +665,9 @@ fn release_client_buttons(win: &mut crate::play::ClientWindowState) {
 
 // Touch generates a synthetic pointer jump to the new finger. Touch look
 // already receives that finger's motion, so never feed it to mouse look.
-fn locked_mouse_motion(events: &[egui::Event], pointer_delta: Vec2) -> Vec2 {
+// A Confined grab puts the cursor back every frame, which comes back as a
+// pointer move of its own: only raw motion counts then.
+fn locked_mouse_motion(events: &[egui::Event], pointer_delta: Vec2, confined: bool) -> Vec2 {
     let mut raw = None;
     let mut moved = false;
     let mut touch = false;
@@ -677,7 +679,7 @@ fn locked_mouse_motion(events: &[egui::Event], pointer_delta: Vec2) -> Vec2 {
             _ => {}
         }
     }
-    raw.unwrap_or(if moved && !touch { pointer_delta } else { Vec2::ZERO })
+    raw.unwrap_or(if moved && !touch && !confined { pointer_delta } else { Vec2::ZERO })
 }
 
 #[test]
@@ -685,12 +687,41 @@ fn first_person_tap_cannot_rotate_the_mouse_camera() {
     use egui::Event;
     let jump = Vec2::new(500., 300.);
     let mut events = vec![Event::PointerMoved(jump.to_pos2())];
-    assert_eq!(locked_mouse_motion(&events, jump), jump);
+    assert_eq!(locked_mouse_motion(&events, jump, false), jump);
     events.push(Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
         phase: egui::TouchPhase::Start, pos: jump.to_pos2(), force: None });
-    assert_eq!(locked_mouse_motion(&events, jump), Vec2::ZERO);
+    assert_eq!(locked_mouse_motion(&events, jump, false), Vec2::ZERO);
     events.push(Event::MouseMoved(Vec2::X));
-    assert_eq!(locked_mouse_motion(&events, jump), Vec2::X);
+    assert_eq!(locked_mouse_motion(&events, jump, false), Vec2::X);
+}
+
+// Windows and X11 can't lock the cursor, so it is put back every frame.
+#[test]
+fn putting_a_confined_cursor_back_does_not_turn_the_camera_back() {
+    use egui::Event;
+    let mut game = Game::new(None);
+    game.start_play_joined();
+    game.show_core_gui = false;
+    game.grab_use_confined = true;
+    game.play.as_mut().unwrap().mouse_behavior = 2;
+    let ctx = egui::Context::default();
+    let at = Pos2::new(120.0, 100.0);
+    let mut frame = |delta: Vec2, events: Vec<Event>| {
+        ctx.run_ui(egui::RawInput { focused: true, events, ..Default::default() }, |ui| {
+            let resp = ui.allocate_rect(ui.max_rect(), egui::Sense::click_and_drag());
+            game.update_game_mouse(&ctx, &resp, delta, &[]);
+        })
+        .textures_delta
+        .clear();
+        std::mem::take(&mut game.play.as_mut().unwrap().mouse_delta)
+    };
+    for _ in 0..3 {
+        frame(Vec2::ZERO, vec![Event::PointerMoved(at)]);
+    }
+    let step = Vec2::new(2.0, 0.0);
+    let turned = frame(step, vec![Event::MouseMoved(step), Event::PointerMoved(at + step)]);
+    assert!(turned.x > 0.0);
+    assert_eq!(frame(-step, vec![Event::PointerMoved(at)]), glam::Vec2::ZERO);
 }
 
 #[test]
@@ -1253,7 +1284,8 @@ impl Game {
         } else if raw_only {
             raw_mouse_delta(ctx).unwrap_or(Vec2::ZERO)
         } else {
-            ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta))
+            let confined = self.game_grab.as_ref().is_some_and(|g| g.confined);
+            ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta, confined))
         };
         // With the virtual mouse enabled a finger also moves egui's
         // compatibility pointer. Sending MouseMovement after Touch would
@@ -1387,6 +1419,9 @@ impl Game {
             let has_rect = rect != egui::Rect::NOTHING;
             let grabbed = win.game_grab.is_some();
             let grab_ready = win.game_grab.as_ref().is_some_and(|g| g.frames >= 1);
+            // LockCenter aims at the middle of the view, wherever the cursor is held.
+            let lock_center = grabbed && win.mouse_behavior == 1;
+            let aim = |p: egui::Pos2| if lock_center { rect.center() } else { p };
             let vp_layer = win.viewport_layer;
             let egui_using_other_pointer = ctx.egui_is_using_pointer_other_than(win.viewport_widget_id);
             let point_uncovered = |p: egui::Pos2| -> bool {
@@ -1402,7 +1437,8 @@ impl Game {
             };
             if allow_mouse && !free_for_ui {
                 if grab_ready && win.mouse_behavior != 0 {
-                    let d = ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta));
+                    let confined = win.game_grab.as_ref().is_some_and(|g| g.confined);
+                    let d = ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta, confined));
                     win.pending_mouse_delta += glam::Vec2::new(d.x * scale, d.y * scale);
                     if d != Vec2::ZERO {
                         win.pending_mouse_moved = true;
@@ -1419,7 +1455,7 @@ impl Game {
                 if has_rect || grabbed {
                     let latest_pos = ctx.input(|i| i.pointer.latest_pos());
                     let pointer_in_rect = latest_pos.is_some_and(|p| rect.contains(p) && point_uncovered(p));
-                    if let Some(p) = latest_pos.filter(|_| has_rect && pointer_in_rect) {
+                    if let Some(p) = latest_pos.filter(|_| has_rect && pointer_in_rect).map(aim) {
                         let ray = win.cam.ray(rect, p);
                         win.pending_input.pointer = Some(crate::play::game::Pointer {
                             origin: ray.origin,
@@ -1455,7 +1491,7 @@ impl Game {
                     // InputBegan / Tool / ClickDetector / RemoteEvent fire on Frame N.
                     // Extract events first so `point_uncovered` (`ctx.layer_id_at`) never
                     // nests inside `ctx.input`'s Context lock.
-                    let (btn_events, input_focused, decidedly_dragging): (Vec<(egui::Pos2, u8, bool)>, bool, bool) =
+                    let (btn_events, input_focused): (Vec<(egui::Pos2, u8, bool)>, bool) =
                         ctx.input(|i| {
                             let evs = i
                                 .events
@@ -1472,7 +1508,7 @@ impl Game {
                                     _ => None,
                                 })
                                 .collect();
-                            (evs, i.focused, i.pointer.is_decidedly_dragging())
+                            (evs, i.focused)
                         });
                     let mut captured_any_btn = false;
                     for (pos, b, pressed) in btn_events {
@@ -1491,15 +1527,13 @@ impl Game {
                             win.pending_uis_mouse.push((b, pressed, over_gui || !in_view));
                             captured_any_btn = true;
                         }
-                        let press_origin = if pressed { None } else { win.world_mouse.press_pos(b) };
-                        if win.world_mouse.event(b, pressed, in_view && !over_gui && input_focused) {
-                            if pressed {
-                                win.world_mouse.set_press_pos(b, pos);
-                            }
+                        let took = win.world_mouse.event(b, pressed, in_view && !over_gui && input_focused);
+                        if took {
                             win.pending_input.buttons.push((b, pressed));
                             captured_any_btn = true;
                         }
                         if has_rect && in_view {
+                            let pos = aim(pos);
                             let ray = win.cam.ray(rect, pos);
                             let ptr = crate::play::game::Pointer {
                                 origin: ray.origin,
@@ -1511,10 +1545,8 @@ impl Game {
                                 side: rustudio_engine::runtime::Side::Client,
                             };
                             win.pending_input.pointer = Some(if over_gui { ptr.covered() } else { ptr });
-                            let dragged = decidedly_dragging
-                                || press_origin.is_some_and(|orig| orig.distance(pos) > 6.0);
-                            if !pressed && was_held && !over_gui && !dragged {
-                                win.pending_input.ray_clicks.push((ptr, b));
+                            if took && !over_gui {
+                                win.pending_input.detector_buttons.push((ptr, b, pressed));
                             }
                         }
                     }
@@ -1540,7 +1572,8 @@ impl Game {
                 let d = if raw_only {
                     raw_mouse_delta(ctx).unwrap_or(Vec2::ZERO)
                 } else {
-                    ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta))
+                    let confined = self.game_grab.as_ref().is_some_and(|g| g.confined);
+                    ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta, confined))
                 };
                 if let Some(s) = self.play.as_mut() {
                     s.mouse_delta += glam::Vec2::new(d.x * scale, d.y * scale);
@@ -1838,17 +1871,30 @@ impl Game {
         let (device, queue) = (rs.device.clone(), rs.queue.clone());
         let dir = doc_dir.as_deref();
         let use2022 = scene::use_2022_materials(&self.doc);
+        let budgeted = !rustudio_core::sim_clock::on() && (!changes.full || playing);
         if changes.full {
-            if layered {
-                renderer.clear_layered_items();
-            } else {
-                renderer.clear_items();
+            // Parts resolved over several frames (`budgeted`) stay drawn as
+            // they were until their turn: a rebuild of the same DataModel (a
+            // MaterialVariant edited, a journal overrun) took the whole map
+            // away and gave it back group by group.
+            let gone = (budgeted && !layered).then(|| renderer.world_items_where(|r| scene.get(r).is_none()));
+            match gone {
+                Some((gone, true)) => changes.removed.extend(gone),
+                _ => {
+                    if layered {
+                        renderer.clear_layered_items();
+                    } else {
+                        renderer.clear_items();
+                    }
+                    *draw_cache = DrawCache::default();
+                }
+            }
+            if !layered {
                 // Re-sync Terrain properties (water look, materials) after a full rebuild;
                 // streamed solid & water terrain chunks live outside `renderer.items` and stay resident.
                 *terrain_water_look = None;
                 scene.terrain_dirty = true;
             }
-            *draw_cache = DrawCache::default();
         }
         for r in &changes.removed {
             if layered {
@@ -2012,8 +2058,7 @@ impl Game {
         // editor still resolves a whole new scene at once (its shots wait
         // on `waiting` only); runs on the simulated clock (--fixed-dt
         // captures) resolve all.
-        let budget = (!rustudio_core::sim_clock::on() && (!changes.full || playing))
-            .then(|| std::time::Duration::from_secs_f32(rustudio_core::mech::DRAW_SYNC_BUDGET_MS / 1000.0));
+        let budget = budgeted.then(|| std::time::Duration::from_secs_f32(rustudio_core::mech::DRAW_SYNC_BUDGET_MS / 1000.0));
         let (queued, waiting_turn) = draw_cache.queue(fresh, scene, cam_pos, budget.is_some());
         draw_cache.follow(&waiting_turn, scene, renderer);
         redo("count: sd_queued", queued.len());
@@ -2083,7 +2128,7 @@ impl Game {
             let mut recipe = SkinRecipe::default();
             // The drawn mesh has UVs of its own (MeshCache::authored_uvs).
             let mut mesh_uvs = true;
-            // EditableMesh draw-space offset (mesh bounds center × visual scale).
+            // A MeshPart's draw-space offset (mesh bounds center × visual scale).
             let mut skin_draw_offset = Vec3::ZERO;
             if let Some(asset) = &sp.mesh_asset {
                 waiting = true;
@@ -2126,22 +2171,21 @@ impl Game {
                     // Studio: source mesh units
                     // scale by current Size / stored InitialSize (MeshSize).
                     // The upload normalized by extent, so restore that factor.
-                    if asset.fit_to_part
-                        && self.doc.class_of(sp.r).is_some_and(|c| {
-                            c == "MeshPart" || rustudio_core::doc::is_a(c.as_str(), "PartOperation")
-                        })
-                    {
-                        if let Some(initial) = rustudio_render::skin::initial_size_of(&self.doc, sp.r) {
-                            let scale = sp.size / initial;
-                            d.size = sp.size * (m.extent / initial);
-                            if rustudio_core::editable_source::is_raw_local_mesh(mesh_id) {
-                                // EditableMesh vertices stay in raw local coordinates
-                                // around (0, 0, 0) rather than being centered at CFrame.
-                                let off = m.center * scale;
-                                d.xf.pos = sp.xf.pos + sp.xf.rot * off;
-                                skin_draw_offset = off;
-                                updated_draw_bounds.push((sp.r, off, d.size));
-                            }
+                    let class = self.doc.class_of(sp.r).filter(|_| asset.fit_to_part);
+                    let mesh_part = class.as_deref() == Some("MeshPart");
+                    if mesh_part || class.is_some_and(|c| rustudio_core::doc::is_a(c.as_str(), "PartOperation")) {
+                        let initial = rustudio_render::skin::initial_size_of(&self.doc, sp.r);
+                        let scale = sp.size / initial.unwrap_or(m.extent);
+                        if initial.is_some() {
+                            d.size = m.extent * scale;
+                        }
+                        // A mesh stays where its own coordinates put it around the
+                        // part's CFrame, centred or not (Studio 0.751).
+                        let off = m.center * scale;
+                        if mesh_part && (off != Vec3::ZERO || sp.draw_offset != Vec3::ZERO) {
+                            d.xf.pos = sp.xf.pos + sp.xf.rot * off;
+                            skin_draw_offset = off;
+                            updated_draw_bounds.push((sp.r, off, d.size));
                         }
                     }
                     if !asset.fit_to_part {
@@ -4285,7 +4329,7 @@ impl Game {
         let rustudio_auto = rs::performance_value("quality") == "automatic";
         let auto_level = self.automatic_quality.profile().level();
         let platform_cap = rustudio_render::quality::max_auto_level();
-        if self.is_playing() {
+        let mut chosen = if self.is_playing() {
             rustudio_render::quality::resolve_play_quality(
                 rustudio_engine::gui::share().saved_quality,
                 frm,
@@ -4308,7 +4352,14 @@ impl Game {
                 auto_level,
                 platform_cap,
             )
+        };
+        // Simulated time: how long frames take must not change the pictures,
+        // so what would follow it is at full quality.
+        if chosen.observe_auto && rustudio_core::sim_clock::on() {
+            chosen.observe_auto = false;
+            chosen.profile = None;
         }
+        chosen
     }
 
     pub(crate) fn quality_profile(&self) -> Option<rustudio_render::quality::Profile> {
@@ -4440,17 +4491,12 @@ impl Game {
         };
         if self.view_render_size.is_none() && self.fixed_dt.is_none() && !bg_server && self.viewport_drawn {
             let cur_size = self.renderer.as_ref().and_then(|r| r.target_size());
-            let settle = if cfg!(target_os = "windows") {
-                std::time::Duration::from_millis(100)
-            } else {
-                std::time::Duration::from_millis(75)
-            };
             let (render_size, repaint_after) = debounce_viewport_resize(
                 cur_size,
                 size,
                 &mut self.viewport_resize_pending,
                 rustudio_core::time::Instant::now(),
-                settle,
+                viewport_resize_settle(ctx.dragged_id().is_some()),
             );
             size = render_size;
             if let Some(delay) = repaint_after {
@@ -4511,6 +4557,18 @@ impl Game {
                 ctx.request_repaint();
             }
         }
+        let water = rustudio_render::water::WaterLook {
+            time: env_capture_water_time().unwrap_or_else(|| rustudio_core::sim_clock::since(started).as_secs_f32()),
+            ..self.water_waves
+        };
+        // (what the environment probe does a part a frame needs those frames)
+        if self.unseen && probe.as_ref().is_none_or(|p| p.tasks.is_empty() && !p.swap) {
+            if let (Some(r), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
+                r.skip_frame(rs, water);
+                self.viewport_drawn = true;
+                return;
+            }
+        }
         let hl_glass = self.highlighted_glass_refs();
         self.collect_viewport_adornments_into();
         let vp_render = rustudio_core::bench::scope("vp_render");
@@ -4535,10 +4593,7 @@ impl Game {
                         sun_cascades,
                         lines: &lines,
                         sky: self.cam.ortho.is_none(),
-                        water: rustudio_render::water::WaterLook {
-                            time: env_capture_water_time().unwrap_or_else(|| rustudio_core::sim_clock::since(started).as_secs_f32()),
-                            ..self.water_waves
-                        },
+                        water,
                         clouds: quality.is_none_or(|p| p.clouds())
                             .then(|| rustudio_render::clouds::look(&self.doc)).flatten(),
                         probe,
@@ -5048,13 +5103,13 @@ impl Game {
     pub fn finish_view_gui(&mut self, ctx: &egui::Context, rect: Rect, dt: f32) {
         let has_pending = self.renderer.as_ref().is_some_and(|r| r.has_pending_frame());
         let step_dt = self.fixed_dt.unwrap_or(dt);
+        let ff = if has_pending || self.unseen { self.forcefield_draws() } else { Vec::new() };
+        if !ff.is_empty() {
+            self.forcefield_clock += step_dt.clamp(0.0, 0.1);
+            ctx.request_repaint();
+        }
         // SurfaceGuis / BillboardGuis behind the world stay behind it (round 23).
         if has_pending {
-            let ff = self.forcefield_draws();
-            if !ff.is_empty() {
-                self.forcefield_clock += step_dt.clamp(0.0, 0.1);
-                ctx.request_repaint();
-            }
             let mut hl = self.highlight_draws();
             let place_highlights = hl.len();
             if !self.extra_highlights.is_empty() {
@@ -5407,9 +5462,26 @@ impl Game {
         keep_old: bool,
         host: &mut dyn crate::game::GameHost,
     ) -> Option<rustudio_core::doc::Document> {
+        self.rekey_view(&old_doc, rekey_map.as_ref());
+        host.document_changed(&self.doc);
+        if keep_old {
+            Some(old_doc)
+        } else {
+            egui_wgpu::prewarm::drop_later(old_doc);
+            None
+        }
+    }
+
+    /// The viewport's part of `apply_rekeyed_document`: what it draws, from
+    /// `old_doc` to `self.doc`.
+    pub(crate) fn rekey_view(
+        &mut self,
+        old_doc: &rustudio_core::doc::Document,
+        rekey_map: Option<&rustc_hash::FxHashMap<Ref, Ref>>,
+    ) {
         let _p = rustudio_core::bench::scope("scene_rekey");
-        let rekeyed = if let Some(map) = rekey_map.as_ref() {
-            if let Some(res) = self.scene.rekey_and_diff(&old_doc, &mut self.doc, map) {
+        let rekeyed = if let Some(map) = rekey_map {
+            if let Some(res) = self.scene.rekey_and_diff(old_doc, &mut self.doc, map) {
                 self.draw_cache.rekey(&res.surviving, map, self.renderer.as_deref_mut());
                 rustudio_render::skin::rekey_parts(map);
                 if let Some(rend) = self.renderer.as_mut() {
@@ -5448,13 +5520,6 @@ impl Game {
         };
         if !rekeyed {
             self.scene = Default::default();
-        }
-        host.document_changed(&self.doc);
-        if keep_old {
-            Some(old_doc)
-        } else {
-            egui_wgpu::prewarm::drop_later(old_doc);
-            None
         }
     }
 }
@@ -6679,7 +6744,7 @@ struct SkinRecipe {
     /// The part's skinned mesh base: its pose skins every job but the garments.
     base: Option<std::sync::Arc<rustudio_render::skin::Base>>,
     /// Draw-space offset applied to the part's draw transform (non-zero for
-    /// off-center EditableMesh MeshParts).
+    /// a mesh that isn't centred on its own origin).
     draw_offset: Vec3,
     jobs: Vec<SkinJob>,
 }
@@ -7491,7 +7556,8 @@ impl Game {
                 let d = if grabbed && first {
                     Vec2::ZERO
                 } else if grabbed && !already_captured_mouse {
-                    ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta))
+                    let confined = win.game_grab.as_ref().is_some_and(|g| g.confined);
+                    ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta, confined))
                 } else {
                     Vec2::ZERO
                 };
@@ -8701,11 +8767,11 @@ impl Game {
                 let suppress_raw_mouse = use_multi_touch && !vm_active;
                 let already_captured_buttons = win.pre_captured_buttons_frame == self.frame_no;
                 if !suppress_raw_mouse && !already_captured_buttons {
-                    if let Some(p) = pointer.filter(|_| !over_gui && cursor_ready) {
-                        for (btn, id) in [(PointerButton::Primary, 1u8), (PointerButton::Secondary, 2u8)] {
-                            if resp.clicked_by(btn) && !(studio && id == 1) {
-                                win.pending_input.ray_clicks.push((p, id));
-                            }
+                    let mouse = !touch_mode || vm_active;
+                    // (a mouse standing in for a finger taps, as in game_viewport)
+                    if !mouse && !studio && resp.clicked_by(PointerButton::Primary) {
+                        if let Some(p) = pointer.filter(|_| !over_gui && cursor_ready) {
+                            win.pending_input.ray_clicks.push((p, 1));
                         }
                     }
                     ctx.input(|i| {
@@ -8726,10 +8792,12 @@ impl Game {
                                     win.pending_uis_mouse.push((b, *pressed, over_gui || !in_view));
                                 }
                                 if win.world_mouse.event(b, *pressed, in_view && !over_gui && i.focused) {
-                                    if *pressed {
-                                        win.world_mouse.set_press_pos(b, *pos);
-                                    }
                                     win.pending_input.buttons.push((b, *pressed));
+                                    if let Some(p) = pointer.filter(|_| mouse && in_view && !over_gui) {
+                                        let ray = self.cam.ray(rect, if lock_center_held { rect.center() } else { *pos });
+                                        let p = crate::play::game::Pointer { origin: ray.origin, dir: ray.dir, ..p };
+                                        win.pending_input.detector_buttons.push((p, b, *pressed));
+                                    }
                                 }
                             }
                         }
@@ -9154,6 +9222,87 @@ mod sky_turn_tests {
         assert_water_height(&game);
     }
 
+    /// A MeshPart whose mesh file isn't centred is drawn where the file's own
+    /// coordinates put it around the CFrame, stretched about the CFrame by
+    /// Size over InitialSize, and is picked there (as observed in Studio 0.751).
+    #[test]
+    fn an_off_centre_mesh_part_is_drawn_in_the_meshs_own_place() {
+        use rbx_dom_weak::types::{ContentId, Vector3};
+        let instance = egui_wgpu::wgpu::Instance::default();
+        let Some(adapter) = rustudio_render::gpu_caps::block_on(
+            instance.request_adapter(&egui_wgpu::wgpu::RequestAdapterOptions::default()),
+        )
+        .ok() else {
+            return;
+        };
+        let limits = rustudio_render::gpu_caps::required_limits(&adapter.limits());
+        let desc = egui_wgpu::wgpu::DeviceDescriptor {
+            required_limits: limits,
+            required_features: adapter.features()
+                & egui_wgpu::wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+            ..Default::default()
+        };
+        let (device, queue) =
+            rustudio_render::gpu_caps::block_on(adapter.request_device(&desc)).expect("gpu device");
+        let caps = rustudio_render::gpu_caps::GpuCaps::of_adapter(&adapter, &device);
+        let renderer = rustudio_render::render::Renderer::with_caps(&device, &queue, &caps);
+        let rs = egui_wgpu::RenderState {
+            adapter,
+            available_adapters: Vec::new(),
+            instance,
+            device: device.clone(),
+            queue,
+            target_format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            renderer: std::sync::Arc::new(egui::mutex::RwLock::new(egui_wgpu::Renderer::new(
+                &device,
+                egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+                Default::default(),
+            ))),
+            surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
+        };
+        let id = "rbxtemp://rustudio/test/off-centre-drawn";
+        rustudio_core::assets::register_generated(id,
+            b"version 1.01\n1\n[1,0,0][0,0,1][0,0,0][3,0,0][0,0,1][1,0,0][1,1,1][0,0,1][0,1,0]".to_vec());
+        let turned = Xform { pos: glam::Vec3::new(0.0, 5.0, 0.0), rot: glam::Mat3::from_rotation_y(std::f32::consts::FRAC_PI_2) };
+        let mut game = Game::new(Some(rs));
+        game.renderer = Some(Box::new(renderer));
+        let ws = game.doc.workspace().expect("Workspace");
+        let part = game.doc.insert(ws, rbx_dom_weak::InstanceBuilder::new("MeshPart")
+            .with_property("MeshId", ContentId::from(id))
+            .with_property("InitialSize", Vector3::new(2.0, 1.0, 1.0))
+            .with_property("Size", Vector3::new(4.0, 3.0, 1.0))
+            .with_property("CFrame", Variant::CFrame(turned.to_cframe())));
+        let ctx = egui::Context::default();
+        let drawn = |game: &mut Game| {
+            for _ in 0..500 {
+                game.asset_gen += u64::from(game.meshes.poll());
+                game.scene.sync(&mut game.doc);
+                game.sync_view_draws(&ctx);
+                let draw = game.renderer.as_ref().unwrap().item_draws(part).and_then(|d| d.first()).copied();
+                if let Some(d) = draw.filter(|d| d.custom_mesh.is_some()) {
+                    return d;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("the mesh is drawn at last");
+        };
+        // The mesh's centre (2, 0.5, 0.5), stretched.
+        let offset = glam::Vec3::new(4.0, 1.5, 0.5);
+        let d = drawn(&mut game);
+        assert!(d.xf.pos.abs_diff_eq(turned.apply(offset), 1e-4), "drawn at {}", d.xf.pos);
+        assert!(d.size.abs_diff_eq(glam::Vec3::new(4.0, 3.0, 1.0), 1e-4));
+        // (what picking, culling and the selection outline go by)
+        assert!(game.scene.get(part).unwrap().draw_offset.abs_diff_eq(offset, 1e-4));
+
+        // It stays there as another property changes, and follows Size.
+        game.doc.set_prop_live(part, rbx_dom_weak::ustr("Transparency"), Variant::Float32(0.5));
+        assert!(drawn(&mut game).xf.pos.abs_diff_eq(turned.apply(offset), 1e-4));
+        game.doc.set_prop_live(part, rbx_dom_weak::ustr("Size"), Variant::Vector3(Vector3::new(2.0, 1.0, 1.0)));
+        let d = drawn(&mut game);
+        assert!(d.xf.pos.abs_diff_eq(turned.apply(glam::Vec3::new(2.0, 0.5, 0.5)), 1e-4), "drawn at {}", d.xf.pos);
+        rustudio_core::assets::unregister_generated(id);
+    }
+
     /// A part whose redraw the frame's draw budget put off
     /// (`DrawCache::put_off`) is drawn where its part is now: a walking
     /// character's limbs, re-read as they moved, were drawn where they had
@@ -9218,6 +9367,80 @@ mod sky_turn_tests {
         let put_off = game.draw_cache.put_off(glam::Vec3::new(4.0, 5.0, 0.0), limb);
         game.draw_cache.follow(&[put_off], &game.scene, game.renderer.as_mut().unwrap());
         assert!((drawn_x(&game) - 4.0).abs() < 1e-4, "drawn at x {}", drawn_x(&game));
+    }
+
+    /// In Play a whole scene is drawn again within a budget a frame. When it
+    /// is the same DataModel's (a MaterialVariant edited, the journal
+    /// overrun), every part stays drawn until its turn: the map vanished and
+    /// came back group by group. What left the scene goes at once.
+    #[test]
+    fn a_scene_rebuilt_in_play_stays_drawn() {
+        let instance = egui_wgpu::wgpu::Instance::default();
+        let Some(adapter) = rustudio_render::gpu_caps::block_on(
+            instance.request_adapter(&egui_wgpu::wgpu::RequestAdapterOptions::default()),
+        )
+        .ok() else {
+            return;
+        };
+        let desc = egui_wgpu::wgpu::DeviceDescriptor {
+            required_limits: rustudio_render::gpu_caps::required_limits(&adapter.limits()),
+            required_features: adapter.features()
+                & egui_wgpu::wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+            ..Default::default()
+        };
+        let (device, queue) =
+            rustudio_render::gpu_caps::block_on(adapter.request_device(&desc)).expect("gpu device");
+        let caps = rustudio_render::gpu_caps::GpuCaps::of_adapter(&adapter, &device);
+        let renderer = rustudio_render::render::Renderer::with_caps(&device, &queue, &caps);
+        let format = egui_wgpu::wgpu::TextureFormat::Rgba8Unorm;
+        let egui_renderer = egui_wgpu::Renderer::new(&device, format, Default::default());
+        let rs = egui_wgpu::RenderState {
+            adapter,
+            available_adapters: Vec::new(),
+            instance,
+            device,
+            queue,
+            target_format: format,
+            renderer: std::sync::Arc::new(egui::mutex::RwLock::new(egui_renderer)),
+            surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
+        };
+        let mut game = Game::new(Some(rs));
+        game.renderer = Some(Box::new(renderer));
+        game.default_player_scripts = false;
+        game.keep_game_settings = false;
+        let ws = game.doc.workspace().expect("Workspace");
+        for i in 0..4000 {
+            let at = Xform { pos: glam::Vec3::new((i % 80) as f32 * 5.0, 5.0, (i / 80) as f32 * 5.0), rot: glam::Mat3::IDENTITY };
+            game.doc.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part").with_name("Block")
+                .with_property("Anchored", true)
+                .with_property("CFrame", Variant::CFrame(at.to_cframe())));
+        }
+        game.start_play(rustudio_engine::runtime::RunMode::Run, &mut (), false, None);
+        let ctx = egui::Context::default();
+        let blocks = |game: &Game| -> Vec<Ref> {
+            let ws = game.doc.workspace().expect("Workspace");
+            let kids = game.doc.dom.get_by_ref(ws).expect("Workspace").children();
+            kids.iter().copied().filter(|r| game.doc.dom.get_by_ref(*r).is_some_and(|i| i.name == "Block")).collect()
+        };
+        let drawn = |game: &Game, r: Ref| game.renderer.as_ref().unwrap().item_draws(r).is_some_and(|d| !d.is_empty());
+        let all = blocks(&game);
+        assert_eq!(all.len(), 4000);
+        let mut frames = 0;
+        while frames == 0 || !all.iter().all(|r| drawn(&game, *r)) {
+            assert!(frames < 5000, "the parts are drawn at last");
+            frames += 1;
+            game.scene.sync(&mut game.doc);
+            game.sync_view_draws(&ctx);
+        }
+        // (one part leaves as everything is read again)
+        let gone = all[17];
+        game.doc.dom.destroy(gone);
+        game.doc.mark_all();
+        game.scene.sync(&mut game.doc);
+        game.sync_view_draws(&ctx);
+        assert!(!drawn(&game, gone), "a part that left is still drawn");
+        let missing = blocks(&game).iter().filter(|r| !drawn(&game, **r)).count();
+        assert_eq!(missing, 0, "parts of 3999 not drawn while they wait their turn");
     }
 
     /// Solid terrain and water chunks must stream only the chunks nearest to the
@@ -9395,6 +9618,19 @@ fn coalesce_touch_moves(
         out.push((id, phase, pos));
     }
     out
+}
+
+/// How long the viewport's size stands still before its render targets follow
+/// it. A divider held still for a moment while it is `dragging` moves again:
+/// remaking the targets at every such pause made the drag stutter.
+fn viewport_resize_settle(dragging: bool) -> std::time::Duration {
+    std::time::Duration::from_millis(if dragging {
+        mech::VIEW_RESIZE_DRAG_SETTLE_MS
+    } else if cfg!(target_os = "windows") {
+        100
+    } else {
+        75
+    })
 }
 
 /// Coalesces rapid viewport pixel size changes during interactive window/dock
@@ -9756,6 +9992,22 @@ mod decal_tests {
         );
     }
 
+    /// The render targets stay through a drag's short pauses, and follow the
+    /// size as soon as the button is let go.
+    #[test]
+    fn a_pause_in_a_drag_keeps_the_viewport_targets() {
+        let ms = std::time::Duration::from_millis;
+        let (cur, dragged) = ([1000, 600], [900, 600]);
+        let t0 = rustudio_core::time::Instant::now();
+        let mut pending = None;
+        let mut size = |at: u64, dragging: bool| {
+            super::debounce_viewport_resize(Some(cur), dragged, &mut pending, t0 + ms(at), super::viewport_resize_settle(dragging)).0
+        };
+        assert_eq!(size(0, true), cur);
+        assert_eq!(size(200, true), cur, "remade in a pause of the drag");
+        assert_eq!(size(216, false), dragged, "not remade once let go");
+    }
+
     #[test]
     fn debounce_viewport_resize_reuses_target_while_dragging_and_settles_once() {
         let t0 = rustudio_core::time::Instant::now();
@@ -9915,7 +10167,8 @@ mod decal_tests {
             assert!(win.pending_key_taps.is_empty());
         }
 
-        // 2. Drag release (> 6px travel) must not emit ray_clicks; stationary click must emit ray_clicks.
+        // 2. A press and its release reach the detectors with the ray under each,
+        // however far apart they are.
         game.play.as_mut().unwrap().game.menu_open = false;
         game.frame_no = 11;
         let raw_drag = egui::RawInput {
@@ -9942,9 +10195,11 @@ mod decal_tests {
             game.pre_capture_focused_client_input(&ctx);
         });
         out.textures_delta.clear();
-        assert!(
-            game.play.as_ref().unwrap().client_windows[0].pending_input.ray_clicks.is_empty(),
-            "drag release must not emit ray_clicks"
+        let sent = std::mem::take(&mut game.play.as_mut().unwrap().client_windows[0].pending_input.detector_buttons);
+        assert_eq!(
+            sent.iter().map(|(p, b, down)| (p.xy, *b, *down)).collect::<Vec<_>>(),
+            [([100.0, 100.0], 1, true), ([160.0, 100.0], 1, false)],
+            "a moving click must reach the detectors"
         );
 
         game.frame_no = 12;
@@ -9972,15 +10227,41 @@ mod decal_tests {
         });
         out.textures_delta.clear();
         assert_eq!(
-            game.play.as_ref().unwrap().client_windows[0].pending_input.ray_clicks.len(),
-            1,
-            "stationary click release must emit ray_clicks"
+            game.play.as_ref().unwrap().client_windows[0].pending_input.detector_buttons.len(),
+            2,
+            "a still click must reach the detectors"
         );
+
+        // With the mouse locked to the middle, that is where a click lands.
+        {
+            let win = &mut game.play.as_mut().unwrap().client_windows[0];
+            win.pending_input.detector_buttons.clear();
+            win.mouse_behavior = 1;
+            win.game_grab = Some(LookGrab { start: egui::pos2(200.0, 200.0), confined: false, frames: 5, moving: 0 });
+        }
+        let press = |pressed| egui::Event::PointerButton {
+            pos: egui::pos2(200.0, 200.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let raw_locked = egui::RawInput { focused: true, events: vec![press(true), press(false)], ..Default::default() };
+        let mut out = ctx.run_ui(raw_locked, |_ui| {
+            game.pre_capture_focused_client_input(&ctx);
+        });
+        out.textures_delta.clear();
+        {
+            let win = &mut game.play.as_mut().unwrap().client_windows[0];
+            let at: Vec<_> = win.pending_input.detector_buttons.iter().map(|(p, ..)| p.xy).collect();
+            assert_eq!(at, [[320.0, 240.0]; 2]);
+            win.mouse_behavior = 0;
+            win.game_grab = None;
+        }
 
         // 3. Overlapping egui Area must block unlocked click and scroll wheel pre-capture.
         {
             let win = &mut game.play.as_mut().unwrap().client_windows[0];
-            win.pending_input.ray_clicks.clear();
+            win.pending_input.detector_buttons.clear();
             win.pending_wheel.clear();
         }
         // Warm up two passes so egui finishes the Area sizing pass and marks it interactable.
@@ -10046,7 +10327,7 @@ mod decal_tests {
         out.textures_delta.clear();
         let win = &game.play.as_ref().unwrap().client_windows[0];
         assert!(win.pending_wheel.is_empty(), "overlapping egui Area must block unlocked scroll wheel");
-        assert!(win.pending_input.ray_clicks.is_empty(), "overlapping egui Area must block unlocked clicks");
+        assert!(win.pending_input.detector_buttons.is_empty(), "overlapping egui Area must block unlocked clicks");
 
         // 4. Pressing MB1 on the viewport's own click_and_drag widget must still pre-capture
         //    even though egui sets potential_click_id / potential_drag_id to that viewport widget.
@@ -10075,7 +10356,7 @@ mod decal_tests {
             win.viewport_layer = vp_layer;
             win.viewport_widget_id = vp_id;
             win.pending_input.buttons.clear();
-            win.pending_input.ray_clicks.clear();
+            win.pending_input.detector_buttons.clear();
             win.pre_captured_buttons_frame = 0;
         }
         game.frame_no = 14;

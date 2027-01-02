@@ -2151,7 +2151,7 @@ struct LocalAnalysisJob {
 }
 
 /// Runs `analysis::analyze_local` (including C++ `luau_parse_errors` and
-/// `mlua::Lua::new()` compile checks) on a single reusable background thread so
+/// compile checks in a Luau state) on a single reusable background thread so
 /// typing in large scripts never stalls the UI / Android main thread.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
@@ -2312,6 +2312,17 @@ pub struct ScriptTabs {
 }
 
 impl ScriptTabs {
+    /// Open tabs show `doc`'s Source. A tab with the focus doesn't follow the
+    /// document by itself, and typing in it writes its whole text back.
+    pub(crate) fn follow_document(&mut self, doc: &rustudio_core::doc::Document) {
+        for (r, buf) in &mut self.bufs {
+            let source = doc_source_str(&doc.dom, *r);
+            if buf.text != source {
+                buf.text = source.to_owned();
+            }
+        }
+    }
+
     /// Retains open script buffers (including inactive and detached tabs) and
     /// releases the native Luau worker only when all tabs close or the setting
     /// changes.

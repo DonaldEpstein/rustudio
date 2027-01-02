@@ -78,7 +78,8 @@ and GUIs, without Wine.
   `rustudio/skills/<name>/SKILL.md` in your local data folder (on Linux
   `~/.local/share`) the way Studio's Assistant does (turn each on or off, or
   open the folder, from the Assistant's ⋯ menu), plus an MCP server so
-  external AI agents can read and edit an open place, run Luau, inspect
+  external AI agents can read and edit an open place (also while Play runs,
+  without touching the running game), run Luau, inspect
   bytecode, capture profiles, upload assets, press Play and send input
   (`rustudio mcp`).
 - **Profiler:** MicroProfiler window (`Ctrl+F6`), Pixel Path Inspector (GPU
