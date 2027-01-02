@@ -6383,6 +6383,7 @@ impl Document {
     pub fn duplicate(&mut self, refs: &[Ref]) -> Vec<Ref> {
         let mut out = Vec::new();
         let mut changes = Vec::new();
+        let mut copied = Vec::new();
         for r in self.top_level(refs) {
             if !self.can_edit_structure(r) {
                 continue;
@@ -6405,12 +6406,52 @@ impl Document {
                 tmp.transfer(nr, &mut self.dom, parent);
                 changes.push(Change::Create { r: nr, parent });
                 out.push(nr);
+                copied.push((r, nr));
             }
         }
+        self.restore_duplicate_refs(copied);
         self.renew_script_guids(&out);
         self.strip_cloned_ids(&out);
         self.push("Duplicate", changes, None);
         out
+    }
+
+    /// A file of one subtree holds no reference that leaves it, so a copy read
+    /// back from one has those empty. Sets them as `Instance:Clone` does: to
+    /// the copy of the target when that was duplicated too, else to the target.
+    /// `roots` pairs each duplicated instance with its copy.
+    fn restore_duplicate_refs(&mut self, roots: Vec<(Ref, Ref)>) {
+        let mut copies = rustc_hash::FxHashMap::default();
+        let mut pending = roots;
+        while let Some((old, new)) = pending.pop() {
+            copies.insert(old, new);
+            let (Some(a), Some(b)) = (self.dom.get_by_ref(old), self.dom.get_by_ref(new)) else {
+                continue;
+            };
+            // (the file left out what isn't Archivable)
+            let kept = a.children().iter().copied().filter(|&c| self.dom.get_by_ref(c).is_some_and(is_archivable));
+            pending.extend(kept.zip(b.children().iter().copied()));
+        }
+        let mut restored = Vec::new();
+        for (&old, &new) in &copies {
+            let Some(inst) = self.dom.get_by_ref(old) else { continue };
+            for (name, value) in &inst.properties {
+                if let Variant::Ref(target) = value {
+                    if self.exists(*target) {
+                        restored.push((new, *name, *copies.get(target).unwrap_or(target)));
+                    }
+                }
+            }
+        }
+        for (r, name, target) in restored {
+            if let Some(i) = self.dom.get_by_ref_mut(r) {
+                let val = Variant::Ref(target);
+                for (twin, tv) in prop_twins(i.class.as_str(), Some(i), name.as_str(), &val) {
+                    i.properties.insert(ustr(twin), tv);
+                }
+                i.properties.insert(name, val);
+            }
+        }
     }
 
     /// Studio `GroupSelectionAction` (`Studio.SystemMenu.Title.GroupAsFrame`):
@@ -12775,6 +12816,57 @@ mod spill_tests {
                 assert_eq!(AsRef::<[u8]>::as_ref(b), crate::terrain::Voxels::EMPTY_PHYSICS_GRID.as_slice());
             }
             other => panic!("expected empty PhysicsGrid after clear, got {other:?}"),
+        }
+    }
+
+    /// Ctrl+D copies as `Instance:Clone` does: a reference to something that
+    /// isn't copied stays, and one between two selected instances follows them
+    /// to their copies.
+    #[test]
+    fn duplicate_keeps_references_out_of_each_copy() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let anchor = doc.insert(ws, InstanceBuilder::new("Part").with_name("Anchor"));
+        let door = doc.insert(ws, InstanceBuilder::new("Part").with_name("Door"));
+        let weld = doc.insert(
+            door,
+            InstanceBuilder::new("WeldConstraint").with_property("Part0", door).with_property("Part1", anchor),
+        );
+        let prop = |doc: &Document, r: Ref, name: &str| match doc.prop(r, name) {
+            Some(Variant::Ref(target)) => target,
+            other => panic!("{name}: {other:?}"),
+        };
+        let weld_of = |doc: &Document, part: Ref| doc.find_child(part, "WeldConstraint").unwrap();
+
+        let copy = doc.duplicate(&[door])[0];
+        assert_eq!(prop(&doc, weld_of(&doc, copy), "Part0"), copy);
+        assert_eq!(prop(&doc, weld_of(&doc, copy), "Part1"), anchor);
+        assert_eq!(prop(&doc, weld, "Part0"), door);
+
+        let copies = doc.duplicate(&[door, anchor]);
+        assert_eq!(prop(&doc, weld_of(&doc, copies[0]), "Part0"), copies[0]);
+        assert_eq!(prop(&doc, weld_of(&doc, copies[0]), "Part1"), copies[1]);
+
+        doc.undo();
+        doc.redo();
+        assert_eq!(prop(&doc, weld_of(&doc, copies[0]), "Part1"), copies[1]);
+
+        let saved = doc.encode_all(false).expect("encode binary place");
+        let mut reopened = Document::new_place();
+        reopened.dom = Document::decode(&saved).expect("decode binary place");
+        let reopened_ws = reopened.workspace().unwrap();
+        let reopened_welds: Vec<Ref> = reopened
+            .dom
+            .get_by_ref(reopened_ws)
+            .unwrap()
+            .children()
+            .iter()
+            .filter_map(|&p| reopened.find_child(p, "WeldConstraint"))
+            .collect();
+        assert_eq!(reopened_welds.len(), 3);
+        for w in reopened_welds {
+            assert!(reopened.exists(prop(&reopened, w, "Part0")));
+            assert!(reopened.exists(prop(&reopened, w, "Part1")));
         }
     }
 
