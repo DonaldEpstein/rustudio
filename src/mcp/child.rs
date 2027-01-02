@@ -72,10 +72,19 @@ impl Calls {
     }
 }
 
+/// Dedicated line prefix separating bridge replies from stray stdout output.
+const REPLY_PREFIX: &str = "\x1eRUSTUDIO_MCP_REPLY ";
+
 pub(super) fn answer(r: &ToolResult) {
     let mut out = std::io::stdout().lock();
     // (a bridge that is gone: `listen` ends the run)
-    let _ = writeln!(out, "{}", json!({ "content": r.content, "isError": r.is_error })).and_then(|_| out.flush());
+    let _ = writeln!(out, "{REPLY_PREFIX}{}", json!({ "content": r.content, "isError": r.is_error })).and_then(|_| out.flush());
+}
+
+fn parse_reply(line: &str) -> Option<J> {
+    let body = line.strip_prefix(REPLY_PREFIX)?;
+    let r = serde_json::from_str::<J>(body).ok()?;
+    r.get("content").is_some().then_some(r)
 }
 
 // ----------------------------------------------------------- in the bridge
@@ -151,8 +160,8 @@ impl Run {
         let out = BufReader::new(child.stdout.take().expect("piped"));
         std::thread::spawn(move || {
             // (other lines are what rustudio prints)
-            for r in out.lines().map_while(Result::ok).filter_map(|l| serde_json::from_str::<J>(&l).ok()) {
-                if r.get("content").is_some() && tx.send(r).is_err() {
+            for r in out.lines().map_while(Result::ok).filter_map(|l| parse_reply(&l)) {
+                if tx.send(r).is_err() {
                     break;
                 }
             }
@@ -243,5 +252,14 @@ mod tests {
             assert!(ask(bad.clone()).is_err(), "{bad}");
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stray_stdout_json_is_not_parsed_as_a_bridge_reply() {
+        assert_eq!(parse_reply(r#"{"content":[]}"#), None);
+        assert_eq!(
+            parse_reply(&format!("{REPLY_PREFIX}{{\"content\":[],\"isError\":false}}")),
+            Some(json!({ "content": [], "isError": false }))
+        );
     }
 }

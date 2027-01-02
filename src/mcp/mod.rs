@@ -1060,7 +1060,7 @@ impl crate::app::Editor {
     pub(crate) fn agent_call(&mut self, ctx: &egui::Context, tool: &str, args: &J) -> Step {
         // From here on the program's code, not the person, may be behind what
         // the place does.
-        if matches!(tool, "run_luau" | "load_plugin" | "reload_plugin" | "ui_action" | "play" | "send_input") {
+        if matches!(tool, "run_luau" | "load_plugin" | "reload_plugin" | "ui_action" | "play" | "send_input" | "advance") {
             rustudio_core::speech::agent_ran();
         }
         self.mcp_call(ctx, tool, args)

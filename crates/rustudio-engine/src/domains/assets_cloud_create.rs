@@ -339,13 +339,9 @@ fn upload(api: &CloudApi, spec: &UploadSpec, bytes: &[u8]) -> Result<UploadedAss
 }
 
 fn execute_upload(UploadJob { mut spec, payload, session }: UploadJob) -> CreateOutcome {
-    let bytes = match payload.into_bytes(&mut spec, &session) {
-        Ok(bytes) => bytes,
-        Err((result, message)) => return CreateOutcome::Err { result, message },
-    };
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = &bytes;
+        let _ = (&mut spec, payload, session);
         return CreateOutcome::Err {
             result: "PermissionDenied",
             message: "CreateAssetAsync is not supported on web".into(),
@@ -353,6 +349,10 @@ fn execute_upload(UploadJob { mut spec, payload, session }: UploadJob) -> Create
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+    let bytes = match payload.into_bytes(&mut spec, &session) {
+        Ok(bytes) => bytes,
+        Err((result, message)) => return CreateOutcome::Err { result, message },
+    };
     let api = match open_cloud_api() {
         Ok(api) => api,
         Err((result, message)) => return CreateOutcome::Err { result, message },
@@ -598,6 +598,22 @@ end
     .exec()?;
     #[cfg(not(target_arch = "wasm32"))]
     platform::install(lua)?;
+    #[cfg(target_arch = "wasm32")]
+    lua.load(
+        r#"
+local M = __rs_lua_methods
+local prevPlatform = M.CreatePlatformContentAsync
+M.CreatePlatformContentAsync = function(self, ...)
+    if typeof(self) ~= 'Instance' or not self:IsA('AssetService') then
+        if prevPlatform then return prevPlatform(self, ...) end
+        error('CreatePlatformContentAsync is not a valid member of ' .. tostring(self), 2)
+    end
+    error('CreatePlatformContentAsync is not supported on web', 0)
+end
+"#,
+    )
+    .set_name("=rustudio.assets_cloud.platform.wasm")
+    .exec()?;
     Ok(())
 }
 

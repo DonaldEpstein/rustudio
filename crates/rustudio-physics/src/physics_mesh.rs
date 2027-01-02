@@ -989,7 +989,7 @@ impl RayCast for ScaledCompound {
     fn cast_local_ray_and_get_normal(&self, ray: &Ray, max: f32, solid: bool) -> Option<RayIntersection> {
         let squeezed = Ray::new(ray.origin / self.scale, ray.dir / self.scale);
         let mut hit = self.source.unit().cast_local_ray_and_get_normal(&squeezed, max, solid)?;
-        hit.normal = if hit.normal == -squeezed.dir.normalize() {
+        hit.normal = if (hit.time_of_impact == 0.0 && solid) || (hit.normal + squeezed.dir.normalize()).length_squared() < 1e-6 {
             // From inside: the ray's own direction, not a face's.
             -ray.dir.normalize()
         } else {

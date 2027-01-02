@@ -226,6 +226,12 @@ impl CollisionEdits {
     }
 }
 
+fn queue_part(parts: &mut Vec<Ref>, r: Ref) {
+    if !parts.contains(&r) {
+        parts.push(r);
+    }
+}
+
 impl crate::app::Editor {
     pub(crate) fn has_collision_edits(&self) -> bool {
         !self.collision_edits.parts.is_empty()
@@ -246,10 +252,13 @@ impl crate::app::Editor {
         if let Marks::Some(marks) = doc.marks_for(Reader::CollisionData) {
             for mark in marks {
                 match mark {
-                    Mark::Prop(r, _) => edits.parts.push(r),
+                    Mark::Prop(r, _) => queue_part(&mut edits.parts, r),
                     Mark::Tree(r) => {
-                        let set = |r: &Ref| doc.dom.get_by_ref(*r).is_some_and(is_set);
-                        edits.parts.extend(doc.subtree(r).into_iter().filter(set));
+                        for child in doc.subtree(r) {
+                            if doc.dom.get_by_ref(child).is_some_and(is_set) {
+                                queue_part(&mut edits.parts, child);
+                            }
+                        }
                     }
                 }
             }
@@ -309,6 +318,7 @@ impl crate::app::Editor {
             if let Some(value) = plain_airflow {
                 doc.amend_props(None, r, fluid, airflow(value, Vec::new()));
             }
+            let mut retry = false;
             for (cause, value, same) in values {
                 if let Some(value) = value {
                     let shape = Shape { mesh: mesh_uri(doc, r).unwrap_or_default(), size: size.map(|s| s.map(f32::to_bits)), value };
@@ -331,7 +341,7 @@ impl crate::app::Editor {
                                 let property = value.property();
                                 warnings.push(format!("{name}: its mesh is still downloading, so this save doesn't have its new {property}"));
                             }
-                            edits.parts.push(r);
+                            retry = true;
                             continue;
                         }
                     }
@@ -345,6 +355,9 @@ impl crate::app::Editor {
                         inst.properties.remove(&precision);
                     }
                 }
+            }
+            if retry {
+                queue_part(&mut edits.parts, r);
             }
         }
         if edits.making.as_ref().is_some_and(|making| !making.wanted) {
@@ -780,5 +793,37 @@ mod tests {
                 assert!(sent, "{property}: {:?}", plan.ops);
             }
         }
+    }
+
+    /// A part waiting on both collision data and precise airflow stays queued
+    /// once per poll instead of doubling every frame.
+    #[test]
+    fn a_part_waiting_on_collision_and_airflow_is_queued_once() {
+        let (mut app, [mesh_ref, _]) = editor(&egui::Context::default());
+        let ed = &mut app.ed;
+        ed.game.doc.set_prop_live(mesh_ref, ustr("CollisionFidelity"), Variant::Enum(Enum::from_u32(FIDELITY_PRECISE)));
+        ed.game.doc.set_prop_live(mesh_ref, ustr("FluidFidelity"), Variant::Enum(Enum::from_u32(PRECISE_AIRFLOW)));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        for _ in 0..20 {
+            ed.settle_collision_data(false);
+            assert!(
+                ed.collision_edits.parts.len() <= 1,
+                "duplicate retry entries: {:?}",
+                ed.collision_edits.parts
+            );
+            if !ed.has_collision_edits() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        ed.settle_collision_data(true);
+        assert!(!ed.has_collision_edits());
+        assert_eq!(fidelity(&ed.game.doc, mesh_ref), FIDELITY_PRECISE);
+        let (mode, verts, indices) = airflow_of(&ed.game.doc, mesh_ref);
+        assert_eq!(mode, PRECISE_AIRFLOW);
+        assert!(!verts.is_empty() && !indices.is_empty());
     }
 }

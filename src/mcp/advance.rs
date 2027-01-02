@@ -66,7 +66,13 @@ impl Editor {
             return Err("Play isn't running: call play first".into());
         }
         let seconds = num(a, "seconds").ok_or("seconds: a number")?.clamp(0.0, 3600.0);
-        let mut shots: Vec<f64> = a.get("shots").and_then(|s| s.as_array()).into_iter().flatten().filter_map(|t| t.as_f64()).collect();
+        let mut shots = Vec::new();
+        if let Some(arr) = a.get("shots").and_then(|s| s.as_array()) {
+            for item in arr {
+                let t = item.as_f64().filter(|t| t.is_finite()).ok_or("shots: numbers from 0 to seconds")?;
+                shots.push(t);
+            }
+        }
         if shots.len() > 12 || shots.iter().any(|t| !(0.0..=seconds).contains(t)) {
             return Err(format!("shots: at most 12 times, from 0 to {seconds}"));
         }
@@ -132,6 +138,7 @@ impl Editor {
         }
         let mut content = Vec::new();
         let mut shots = Vec::new();
+        let mut shot_error = false;
         for s in std::mem::take(&mut adv.taken) {
             let path = adv.shots_path.as_ref().map(|p| crate::run_harness::timed_shot_path(p, s.at as f32));
             let r = match s.came {
@@ -139,8 +146,13 @@ impl Editor {
                 Some(Err(e)) => ToolResult::error(e),
                 None => continue,
             };
-            shots.push(json!({ "at": s.at, "picture": r.summary() }));
-            content.extend(r.content.into_iter().filter(|c| c["type"] == "image"));
+            if r.is_error {
+                shot_error = true;
+                shots.push(json!({ "at": s.at, "error": r.summary() }));
+            } else {
+                shots.push(json!({ "at": s.at, "picture": r.summary() }));
+                content.extend(r.content.into_iter().filter(|c| c["type"] == "image"));
+            }
         }
         if !shots.is_empty() {
             body["shots"] = json!(shots);
@@ -157,7 +169,7 @@ impl Editor {
         body["output"] = json!(self.mcp.output.text_since(adv.out_from, 400));
         body["output_next"] = json!(self.mcp.output.next);
         let mut r = ToolResult::json(&body);
-        r.is_error = body.get("video_error").is_some();
+        r.is_error = shot_error || body.get("video_error").is_some();
         content.append(&mut r.content);
         r.content = content;
         Some(r)

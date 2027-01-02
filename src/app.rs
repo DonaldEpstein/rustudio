@@ -6706,6 +6706,8 @@ impl RustudioApp {
             && ed.harness.plugins_started
             && ed.harness.selftest.is_none()
             && !ed.plugins.has_pending_commands()
+            && !ed.mcp.pending.iter().any(|p| matches!(p.op, crate::mcp::Op::Eval { side: None, done: None, .. }))
+            && !ed.command_evals.iter().any(|(side, _)| side.is_none())
     }
 
     pub fn tick_plugins_between_frames(&mut self, now: Instant) -> Option<Instant> {

@@ -197,7 +197,7 @@ fn halve(points: &[Vec3], triangles: &[[u32; 3]], cuts: u32, whole: Option<f32>,
     if cuts < CUTS {
         work.spend(triangles.len() * (TRIANGLE_STEPS + around.triangles.len() / SIDES_PER_STEP))?;
         let whole = whole.unwrap_or_else(|| volume(&around.points, &around.triangles));
-        if missing(points, triangles, &around) / whole > MISSING {
+        if whole > 0.0 && missing(points, triangles, &around) / whole > MISSING {
             let [a, b] = cut(points, triangles);
             let half = |m: &Mesh| halve(&m.points, &m.triangles, cuts + 1, Some(whole), work);
             let (first, second) = rayon::join(|| half(&a), || half(&b));

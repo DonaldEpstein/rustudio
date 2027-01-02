@@ -219,13 +219,24 @@ impl Bridge {
 }
 
 /// Ends the process when nobody reads its stdout any more: a client that was
-/// killed during a long call.
+/// killed during a long call. Only applies when stdout is a pipe or socket so
+/// redirecting stdout to a regular file still drains queued calls cleanly.
 #[cfg(unix)]
 fn exit_with_reader() {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(libc::STDOUT_FILENO, &mut st) } != 0 {
+        return;
+    }
+    let mode = st.st_mode & libc::S_IFMT;
+    if mode != libc::S_IFIFO && mode != libc::S_IFSOCK {
+        return;
+    }
     let mut out = libc::pollfd { fd: libc::STDOUT_FILENO, events: 0, revents: 0 };
     // SAFETY: one pollfd, for the call alone.
     while unsafe { libc::poll(&mut out, 1, -1) } < 0 {}
-    std::process::exit(0);
+    if out.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+        std::process::exit(0);
+    }
 }
 
 /// Runs the bridge until stdin closes. `argv`: the arguments after `mcp`.

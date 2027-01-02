@@ -49,8 +49,14 @@ impl Save {
     /// Refuses what couldn't be saved, before recording rather than after.
     pub(crate) fn prepare(&self) -> Result<(), String> {
         if let Save::Folder(d) = self {
-            if picture_path(d, 0).exists() {
-                return Err(format!("{} already exists; use a fresh folder", picture_path(d, 0).display()));
+            if d.exists() {
+                if !d.is_dir() {
+                    return Err(format!("{} is not a folder", d.display()));
+                }
+                if std::fs::read_dir(d).map_err(|e| format!("{}: {e}", d.display()))?.next().is_some() {
+                    return Err(format!("{} is not empty; use a fresh folder", d.display()));
+                }
+                return Ok(());
             }
             return std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()));
         }
@@ -195,7 +201,13 @@ impl Writer {
             To::Folder { next } => {
                 let p = picture_path(&self.path, *next);
                 *next += 1;
-                img.save(&p).map_err(|e| format!("{}: {e}", p.display()))
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&p)
+                    .map_err(|e| format!("{}: {e}", p.display()))?;
+                img.write_to(&mut std::io::BufWriter::new(file), image::ImageFormat::Png)
+                    .map_err(|e| format!("{}: {e}", p.display()))
             }
             To::Gif(gif) => {
                 // Viewers play less than 2 hundredths as 10.
@@ -281,9 +293,21 @@ mod film {
         /// On simulated time (`dt`) the nearest rate with a whole number of
         /// steps between two pictures: 25 a second at 1/60 gives 30.
         pub(super) fn new(fps: f64, seconds: Option<f64>, dt: Option<f64>) -> Rate {
+            Self::new_for(fps, seconds, dt, false)
+        }
+
+        /// For GIFs (`gif = true`), viewers clamp frame delays below 20 ms
+        /// (50 fps), so cap the capture rate at <= 50 fps before sampling so
+        /// playback duration stays in sync with reported metadata.
+        pub(super) fn new_for(fps: f64, seconds: Option<f64>, dt: Option<f64>, gif: bool) -> Rate {
+            let max_fps = if gif { fps.min(50.0) } else { fps };
             let fps = match dt {
-                Some(dt) => 1.0 / (dt * (1.0 / (dt * fps)).round().max(1.0)),
-                None => fps,
+                Some(dt) => {
+                    let raw = 1.0 / (dt * max_fps);
+                    let every = if gif { raw.ceil() } else { raw.round() }.max(1.0);
+                    1.0 / (dt * every)
+                }
+                None => max_fps,
             };
             Rate { fps, frames: seconds.map_or(usize::MAX, |s| ((s * fps).round() as usize).max(1)) }
         }
@@ -311,7 +335,7 @@ mod film {
         /// `seconds`: how long (None: until `finish`).
         pub(crate) fn new(save: Save, fps: f64, seconds: Option<f64>) -> Result<Clip, String> {
             save.prepare()?;
-            let rate = Rate::new(fps, seconds, rustudio_core::sim_clock::dt_f64());
+            let rate = Rate::new_for(fps, seconds, rustudio_core::sim_clock::dt_f64(), matches!(save, Save::Gif(_)));
             let (tx, rx) = sync_channel::<(usize, RgbaImage)>(WAITING);
             let to = save.clone();
             let thread = std::thread::Builder::new()
@@ -542,6 +566,48 @@ mod tests {
         let gray: Vec<u8> = (0..6).map(|i| image::open(picture_path(&d, i)).unwrap().to_rgba8().get_pixel(0, 0).0[0]).collect();
         assert_eq!(gray, [0, 10, 10, 10, 20, 30]);
         assert!(Clip::new(Save::Folder(d.clone()), 10.0, None).is_err(), "earlier pictures aren't replaced");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn folder_prepare_refuses_non_empty_folder_even_without_0000_png() {
+        let d = dir("nonempty");
+        let save = Save::Folder(d.clone());
+        save.prepare().unwrap();
+        // An existing empty folder (as left by Record::prepare before Clip::new) is allowed.
+        save.prepare().unwrap();
+        // A folder with 0001.png (and no 0000.png) must be refused so nothing is overwritten.
+        std::fs::write(picture_path(&d, 1), b"keep").unwrap();
+        assert!(save.prepare().is_err());
+        assert_eq!(std::fs::read(picture_path(&d, 1)).unwrap(), b"keep");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn gif_caps_rate_so_playback_duration_matches_reported_seconds() {
+        // At dt = 1/60, a 60 fps GIF drops to 30 fps (every 2 steps, >= 20 ms/frame).
+        let sim = Rate::new_for(60.0, Some(1.0), Some(1.0 / 60.0), true);
+        assert!((sim.fps - 30.0).abs() < 1e-9 && sim.frames == 30);
+        // Real-time 60 fps GIF caps at 50 fps (20 ms/frame) so 1.0 s plays in 1.0 s.
+        let real = Rate::new_for(60.0, Some(1.0), None, true);
+        assert!((real.fps - 50.0).abs() < 1e-9 && real.frames == 50);
+
+        let d = dir("gif-sync");
+        std::fs::create_dir_all(&d).unwrap();
+        let gif_path = d.join("out.gif");
+        let img = RgbaImage::from_pixel(4, 2, Rgba([10, 20, 30, 255]));
+        let mut w = Writer::open(&Save::Gif(gif_path.clone()), (4, 2), real.fps).unwrap();
+        for _ in 0..real.frames {
+            w.add(&img, 1.0 / real.fps).unwrap();
+        }
+        w.finish().unwrap();
+        use image::AnimationDecoder;
+        let dec = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(std::fs::File::open(&gif_path).unwrap())).unwrap();
+        let total_ms: u32 = dec.into_frames().map(|f| {
+            let (n, d) = f.unwrap().delay().numer_denom_ms();
+            n / d
+        }).sum();
+        assert_eq!(total_ms, 1000);
         let _ = std::fs::remove_dir_all(d);
     }
 }
