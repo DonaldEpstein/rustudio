@@ -304,7 +304,8 @@ pub(crate) enum Op {
     Record(Box<record::Recording>),
     /// `out_from`: the Output when it was asked.
     Play { want: bool, out_from: u64 },
-    Input { until: f32 },
+    /// `send_input`; pad: it drives the Controller Emulator meanwhile.
+    Input { until: f32, pad: bool },
     /// `advance`: the game going on for a while, with pictures of it.
     #[cfg(not(target_arch = "wasm32"))]
     Advance(Box<advance::Advance>),
