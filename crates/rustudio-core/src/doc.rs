@@ -316,6 +316,9 @@ pub struct Document {
     pub id: u64,
     /// Bumped when instances are added, moved, removed or renamed.
     pub tree_revision: u64,
+    /// Bumped on detached tree moves (`mark_tree_detached`) so Actor VMs can
+    /// invalidate cached `ModelParts` without reading general marks.
+    pub detached_tree_revision: u64,
     /// Explorer retains its painted rows independently of the tree structure.
     pub icon_revision: u64,
     /// Bumped only on structural tree mutations (`mark_tree` / `mark_all`),
@@ -2715,6 +2718,7 @@ impl Document {
             selection: Vec::new(),
             id: NEXT_DOC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             tree_revision: 0,
+            detached_tree_revision: 0,
             icon_revision: 0,
             structure_revision: 0,
             place_tree_revision: 0,
@@ -3069,6 +3073,7 @@ impl Document {
     pub fn mark_tree_detached(&mut self, r: Ref) {
         self.revision += 1;
         self.tree_revision += 1;
+        self.detached_tree_revision += 1;
         self.structure_revision += 1;
         let mark = Mark::Tree(r);
         if let Some(marks) = self.journal.filtered[2].as_mut() {

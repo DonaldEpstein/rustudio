@@ -11182,6 +11182,7 @@ struct ModelParts {
     doc_id: u64,
     /// An Actor VM's place in the document's journal (World::vm_marks).
     cursor: Option<u64>,
+    detached_tree_rev: u64,
     lists: rustc_hash::FxHashMap<Ref, ModelPartList>,
     trees: Vec<Ref>,
 }
@@ -11210,14 +11211,17 @@ pub(crate) fn model_parts(lua: &Lua, model: Ref) -> mlua::Result<std::rc::Rc<[(R
     if c.doc_id != d.id || c.lists.is_empty() {
         c.lists.clear();
         c.doc_id = d.id;
+        c.detached_tree_rev = d.detached_tree_revision;
         if actor_marks.is_none() {
             d.discard_marks_for(doc::Reader::ModelParts);
         }
     } else {
         let trees = &mut c.trees;
         trees.clear();
+        let detached_changed = actor_marks.is_some() && c.detached_tree_rev != d.detached_tree_revision;
+        c.detached_tree_rev = d.detached_tree_revision;
         let current = match actor_marks {
-            Some(doc::Marks::Some(marks)) => {
+            Some(doc::Marks::Some(marks)) if !detached_changed => {
                 trees.extend(marks.iter().filter_map(|m| match *m {
                     doc::Mark::Tree(t) => Some(t),
                     _ => None,
