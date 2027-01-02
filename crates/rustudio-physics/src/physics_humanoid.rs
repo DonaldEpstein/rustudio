@@ -62,8 +62,10 @@ pub struct HumBody {
     /// Local pose of the character root in the moving seat's body frame (used
     /// by the Studio solver's rigid seat weld).
     pub seat_local: rp::Pose,
-    /// Held by an Anchored HumanoidRootPart (`anchor_humanoid`).
-    anchored: bool,
+    /// Where an Anchored HumanoidRootPart holds it (`anchor_humanoid`), as the
+    /// document has it: the body's own pose is a quaternion, and reading the
+    /// CFrame back from that changes its last bits.
+    held_at: Option<Xform>,
     /// Simulated authoritatively by a remote owning client (`set_humanoid_remote_owned`):
     /// kinematic position-based body preserving replicated velocities and touch detection.
     pub remote_owned: bool,
@@ -906,7 +908,7 @@ impl Physics {
                 eprintln!("HUMDBG   {name} {:?} doc {:.4}", p.mp.mass(), part_mass(doc, p.part).mass);
             }
         }
-        self.hums.by_model.insert(model, HumBody { body, root, parts: list, ctl: None, seat: None, seat_local: rp::Pose::IDENTITY, anchored: false, remote_owned: false, shown: None, lvl: 1, debounce: 0, rose: false, hold: None, span: 1, ref_v: None, hits: Vec::new(), lambda: HashMap::default(), sig: sig_hash, solve0: None, arb: [0, 0], gravity_override: None });
+        self.hums.by_model.insert(model, HumBody { body, root, parts: list, ctl: None, seat: None, seat_local: rp::Pose::IDENTITY, held_at: None, remote_owned: false, shown: None, lvl: 1, debounce: 0, rose: false, hold: None, span: 1, ref_v: None, hits: Vec::new(), lambda: HashMap::default(), sig: sig_hash, solve0: None, arb: [0, 0], gravity_override: None });
     }
 
     /// What a character's body depends on besides its pose: each part's
@@ -1728,6 +1730,9 @@ impl Physics {
     /// velocity, as of the assembly's last solve (`HumBody::shown`).
     pub fn humanoid_root(&self, model: Ref) -> Option<(Xform, Vec3, Vec3)> {
         if let Some(h) = self.hums.by_model.get(&model) {
+            if let Some(at) = h.held_at.filter(|_| !h.remote_owned && h.seat.is_none()) {
+                return Some((at, Vec3::ZERO, Vec3::ZERO));
+            }
             return match h.shown {
                 Some(s) => Some(s),
                 None => self.humanoid_root_now(model),
@@ -1754,7 +1759,7 @@ impl Physics {
         let Some(hb) = self.hums.by_model.get(&model) else {
             return Some((xf, v, w));
         };
-        if hb.remote_owned {
+        if hb.remote_owned || (hb.held_at.is_some() && hb.seat.is_none()) {
             return Some((xf, v, w));
         }
         let body = hb.body;
@@ -2189,7 +2194,7 @@ impl Physics {
         }
         let body = hb.body;
         let seat_joint = hb.seat.take().and_then(|(_, j)| j);
-        let anchored = hb.anchored;
+        let anchored = hb.held_at.is_some();
         if let Some(j) = seat_joint {
             self.world.impulse_joints.remove(j, true);
         }
@@ -2223,6 +2228,8 @@ impl Physics {
                     }
                 }
                 self.reset_motion_history(body);
+            } else if let Some((xf, _, _)) = restored {
+                hb.held_at = Some(xf);
             }
         }
     }
@@ -2304,6 +2311,9 @@ impl Physics {
         }
         let Some(h) = self.hums.by_model.get_mut(&model) else { return };
         h.shown = None;
+        if let Some(at) = h.held_at.as_mut() {
+            *at = *root;
+        }
         if let Some(b) = self.world.bodies.get_mut(h.body) {
             b.set_position(pose(root), true);
         }
@@ -2963,20 +2973,20 @@ impl Physics {
                     b.set_angvel(rp::Vector::ZERO, true);
                 }
                 if let Some(h) = self.hums.by_model.get_mut(&model) {
-                    h.anchored = true;
+                    h.held_at = Some(root_at);
                     h.shown = None;
                     h.hold = None;
                 }
             }
             None => {
-                if !hb.anchored {
+                if hb.held_at.is_none() {
                     return;
                 }
                 if let Some(b) = self.world.bodies.get_mut(body) {
                     b.set_body_type(rp::RigidBodyType::Dynamic, true);
                 }
                 if let Some(h) = self.hums.by_model.get_mut(&model) {
-                    h.anchored = false;
+                    h.held_at = None;
                 }
             }
         }
@@ -3007,6 +3017,9 @@ impl Physics {
                 }
                 if let Some(h) = self.hums.by_model.get_mut(&model) {
                     h.seat = None;
+                    if had.is_some() {
+                        h.held_at = None;
+                    }
                 }
             }
             Some((part, root_at)) => {
@@ -3043,6 +3056,7 @@ impl Physics {
                         }
                         if let Some(h) = self.hums.by_model.get_mut(&model) {
                             h.seat = Some((part, None));
+                            h.held_at = None;
                         }
                     }
                     Some(sb) => {
@@ -3347,7 +3361,7 @@ impl Physics {
             return (Vec3::ZERO, Vec3::ZERO);
         }
         let Some(hb) = self.hums.by_model.get(&model) else { return (Vec3::ZERO, Vec3::ZERO) };
-        if hb.anchored || hb.remote_owned || hb.seat.is_some() {
+        if hb.held_at.is_some() || hb.remote_owned || hb.seat.is_some() {
             return (Vec3::ZERO, Vec3::ZERO);
         }
         let Some(b) = self.world.bodies.get(hb.body) else { return (Vec3::ZERO, Vec3::ZERO) };
@@ -3695,7 +3709,7 @@ impl Physics {
         if self.voxels.is_some() && self.terrain_water_bounds.is_some() {
             let mut idle: Vec<(Ref, rp::RigidBodyHandle)> = Vec::new();
             for (&m, hb) in &self.hums.by_model {
-                if hb.ctl.is_none() && !hb.anchored && hb.seat.is_none() {
+                if hb.ctl.is_none() && hb.held_at.is_none() && hb.seat.is_none() {
                     idle.push((m, hb.body));
                 }
             }
