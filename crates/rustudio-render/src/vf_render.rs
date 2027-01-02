@@ -285,6 +285,11 @@ impl Renderer {
         }
     }
 
+    /// Whether `r` was last drawn in a ViewportFrame.
+    pub fn is_layered(&self, r: Ref) -> bool {
+        self.vf.layer_of.contains_key(&r)
+    }
+
     /// Every ViewportFrame part goes (their scene is rebuilt).
     pub fn clear_layered_items(&mut self) {
         let all: Vec<Ref> = self.vf.layer_of.keys().copied().collect();
