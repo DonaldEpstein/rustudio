@@ -36,6 +36,8 @@ mod advance;
 mod badges;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bridge;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod ctl;
 mod bee;
 #[cfg(not(target_arch = "wasm32"))]
 mod child;
