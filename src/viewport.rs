@@ -3695,13 +3695,14 @@ impl Editor {
         if another_or_up || ctx.input(|i| !i.any_touches() || i.events.contains(&egui::Event::WindowFocused(false))) {
             self.mobile_ui.part_touch = None;
         }
+        let touch_now = ctx.input(|i| i.time);
         if let Some((id, since, origin)) = self.mobile_ui.part_touch {
             let slop = ctx.options(|o| o.input_options.max_click_dist);
             let moved = raw_touch_events.iter().any(|&(tid, phase, pos)| {
                 tid == id && phase == egui::TouchPhase::Move && (pos - origin).length() > slop
             });
             if moved
-                && ctx.input(|i| i.time) - since >= mech::TOUCH_PART_DRAG_HOLD_S
+                && touch_now - since >= mech::TOUCH_PART_DRAG_HOLD_S
                 && !in_play
                 && !in_game
                 && !alt
@@ -3800,7 +3801,7 @@ impl Editor {
                 self.mobile_ui.altitude_touch.map(|(id, _)| id),
             ];
 
-            // Stationary long-press (~420ms, <12dp drift from initial touch-down) opens the
+            // Stationary long-press (380ms, at most 16dp drift from touch-down) opens the
             // quick action / insert popover. Once a touch drifts, pinches, drags, or uses
             // the fly joystick, it stays Cancelled until lifted so pausing mid-camera-move
             // never opens the menu.
@@ -3846,7 +3847,7 @@ impl Editor {
                                 *phase = LongPressPhase::Cancelled;
                             }
                         } else if *phase == LongPressPhase::Pending {
-                            if started_at.elapsed().as_millis() >= 380 {
+                            if touch_now - *started_at >= 0.380 {
                                 *phase = LongPressPhase::Fired;
                                 let pos = cur_pos.unwrap_or(origin);
                                 self.mobile_ui.look_touch = None;
@@ -3894,11 +3895,7 @@ impl Editor {
                                 && !self.gui_gizmo_wants_pointer(rect, pos)
                                 && self.handle_at(rect, &handles, pos).is_none()
                             {
-                                self.mobile_ui.long_press = Some((
-                                    rustudio_core::time::Instant::now(),
-                                    pos,
-                                    LongPressPhase::Pending,
-                                ));
+                                self.mobile_ui.long_press = Some((touch_now, pos, LongPressPhase::Pending));
                                 ctx.request_repaint_after(std::time::Duration::from_millis(60));
                             }
                         }
@@ -3923,7 +3920,6 @@ impl Editor {
             let mut secondary_look_delta = Vec2::ZERO;
             let mut secondary_look_active = false;
             let mut two_finger_undo_fired = false;
-            let touch_now = ctx.input(|i| i.time);
             let pad_touch_starting_now = raw_touch_events
                 .iter()
                 .any(|&(_, phase, pos)| phase == egui::TouchPhase::Start && in_pad_zone(pos));
@@ -10089,9 +10085,10 @@ pub(crate) mod gizmo_tests {
             "tiny jitter while holding still must not rotate camera"
         );
 
-        // Hold stationary past 420ms threshold: popover must open on the part.
-        std::thread::sleep(std::time::Duration::from_millis(440));
-        run_frame(ed, vec![]);
+        // Advance 450ms on the input clock.
+        for _ in 0..9 {
+            run_frame(ed, vec![]);
+        }
         let pop = ed
             .mobile_ui
             .context_popover
@@ -10167,8 +10164,9 @@ pub(crate) mod gizmo_tests {
             (ed.game.cam.yaw - yaw_before).abs() > 1e-4,
             "dragging look_touch must rotate camera"
         );
-        std::thread::sleep(std::time::Duration::from_millis(440));
-        run_frame(ed, vec![]);
+        for _ in 0..9 {
+            run_frame(ed, vec![]);
+        }
         assert!(
             ed.mobile_ui.context_popover.is_none(),
             "pausing after a camera drag must never open the long-press popover"
@@ -10235,25 +10233,8 @@ pub(crate) mod gizmo_tests {
         let mut events: Vec<_> = finger(egui::TouchPhase::Start, start).into_iter().collect();
         events.extend([egui::Event::PointerMoved(start), button(start, true)]);
         run_frame(ed, 0.1, events);
-        // The long press is timed by the wall clock (380ms), the rest by egui's time.
-        // Anchor `started_at` deterministically instead of racing `thread::sleep`
-        // against slow parallel CI frames.
         if hold > 0.0 {
-            let sync_long_press_clock = |ed: &mut Editor| {
-                if let Some((started_at, _, _)) = &mut ed.mobile_ui.long_press {
-                    let now = rustudio_core::time::Instant::now();
-                    if hold >= 0.38 {
-                        *started_at = now
-                            .checked_sub(std::time::Duration::from_secs_f64(hold))
-                            .unwrap_or(now);
-                    } else {
-                        *started_at = now;
-                    }
-                }
-            };
-            sync_long_press_clock(ed);
             run_frame(ed, 0.1 + hold - 0.01, vec![]);
-            sync_long_press_clock(ed);
             run_frame(ed, 0.1 + hold, vec![]);
         }
         let menu_before = ed.mobile_ui.context_popover.is_some();
@@ -10363,8 +10344,6 @@ pub(crate) mod gizmo_tests {
 
             frame(ed, None);
             frame(ed, Some((egui::TouchPhase::Start, start)));
-            // The long press is timed by the wall clock, the hold by egui's time.
-            std::thread::sleep(std::time::Duration::from_millis(440));
             for _ in 0..20 {
                 frame(ed, None);
             }

@@ -3392,8 +3392,7 @@ impl Editor {
         {
             if let Some(res) = PendingLocalAnalysis::poll(&mut buf.pending_local, &buf.text, dom_rev) {
                 buf.analysis = res;
-                buf.cached_galley = None;
-                buf.cached_gutter = None;
+                // Layout keys already track diagnostic spans and gutter severities.
                 buf.cached_sig_help = None;
             }
             // Wait until the background local pass lands before merging `pending_types`
@@ -3401,8 +3400,6 @@ impl Editor {
             if buf.pending_local.is_none() {
                 if let Some(items) = luau::Pending::poll(&mut buf.pending_types, &buf.text) {
                     buf.analysis.merge_luau(&buf.text, items);
-                    buf.cached_galley = None;
-                    buf.cached_gutter = None;
                     buf.cached_sig_help = None;
                 }
             }
@@ -4634,6 +4631,7 @@ impl Editor {
                         for d in &all_diags {
                             d.line.hash(&mut h);
                             d.col.hash(&mut h);
+                            d.end_line.hash(&mut h);
                             d.end_col.hash(&mut h);
                             std::mem::discriminant(&d.severity).hash(&mut h);
                         }
@@ -8412,6 +8410,18 @@ mod tests {
             .map(|(k, g)| (*k, Arc::clone(g)))
             .expect("cached_gutter populated");
 
+        // Deliver unchanged diagnostics between frames, independent of worker timing.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let buf = app.ed.scripts.bufs.get_mut(&script).unwrap();
+            let (tx, reply) = std::sync::mpsc::channel();
+            tx.send(std::mem::take(&mut buf.analysis)).unwrap();
+            buf.pending_local = Some(PendingLocalAnalysis {
+                source: Arc::from(buf.text.as_str()),
+                dom_rev: buf.checked_dom_rev,
+                reply,
+            });
+        }
         // Installing fonts in another context must not invalidate this atlas.
         rustudio_engine::ti::install(&egui::Context::default());
         draw_frame(&mut app);
