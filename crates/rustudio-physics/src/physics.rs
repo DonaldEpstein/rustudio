@@ -3994,6 +3994,29 @@ impl Physics {
                         continue;
                     }
                     if matches!(name.as_str(), "AssemblyLinearVelocity" | "AssemblyAngularVelocity" | "Velocity" | "RotVelocity") {
+                        // Properties panel edits arrive as document marks, while
+                        // Luau setters call these physics methods directly. Apply
+                        // an explicit velocity property edit to the live server
+                        // body too; client replicas must not author the velocity.
+                        if self.fresh.is_none() && self.prediction_surfaces.is_none() {
+                            let is_linear = matches!(name.as_str(), "AssemblyLinearVelocity" | "Velocity");
+                            let val = vec3_of(doc.prop(r, name.as_str()))
+                                .filter(|v| v.is_finite())
+                                .unwrap_or(Vec3::ZERO);
+                            if let Some(&model) = self.hums.of_part.get(&r) {
+                                if is_linear {
+                                    self.set_humanoid_velocity(model, Some(val), None);
+                                } else {
+                                    self.set_humanoid_velocity(model, None, Some(val));
+                                }
+                            } else if self.parts.get(&r).is_some_and(|p| p.asm.is_some()) {
+                                if is_linear {
+                                    self.set_velocity(r, val);
+                                } else {
+                                    self.set_spin(r, val, false);
+                                }
+                            }
+                        }
                         if let Some(p) = self.parts.get(&r).filter(|p| p.asm.is_none()) {
                             self.read_conveyor(doc, r, p.collider, true);
                         }
