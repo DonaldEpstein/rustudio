@@ -1924,6 +1924,10 @@ pub const SELECTION_SPHERE_OUTLINE_SHELL: f32 = 1.0;
 /// Half-width (in studs) of each 3D border bar on SurfaceSelection face outlines (full bar width = 0.4).
 pub const SURFACE_SELECTION_BORDER_THICKNESS: f32 = 0.2;
 
+// "Class.Member is a stub (it does nothing here)" in the Output (rustudio's own message; stubs.rs)
+pub const STUB_LINES: usize = 5; // members named on a line of their own in a session; later ones share one line
+pub const STUB_GROUP_QUIET: f64 = 1.0; // seconds without another such member before that shared line is printed
+pub const STUB_GROUP_NAMES: usize = 20; // members the shared line names; the rest are counted
 // Voice chat (rustudio's own, between its players). Estimates unless noted.
 /// Opus bits per second of one voice: wideband speech, clear at this rate.
 pub const VOICE_BITRATE: i32 = 32_000;
