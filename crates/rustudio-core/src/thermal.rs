@@ -59,7 +59,7 @@ impl ThermalStatus {
     /// Converts a raw Apple `ProcessInfo.ThermalState` integer (`0..=3`):
     /// - `0` (`nominal`) -> `None`
     /// - `1` (`fair`) -> `Light` (mild warmth: step off L15 uber-shader, keep full DPR/FPS)
-    /// - `2` (`serious`) -> `Moderate` (reduce quality/DPR, but do not cap FPS at 30)
+    /// - `2` (`serious`) -> `Moderate` (reduce quality/DPR without capping FPS at 30)
     /// - `3` (`critical`) -> `Critical` (extreme throttling / imminent thermal limit)
     pub const fn from_ios(raw: i32) -> Option<Self> {
         match raw {
@@ -506,14 +506,13 @@ pub fn render_dpr_cap() -> Option<f32> {
     pressure().render_dpr_cap()
 }
 
-/// Optional FPS ceiling requested by the current thermal state.
+/// Optional FPS ceiling requested by the current thermal state, unless the
+/// user turned it off. The setting is only read while there is a ceiling.
 #[inline]
 pub fn fps_cap() -> Option<f32> {
-    if !crate::rustudio_settings::thermal_fps_limiting_enabled() {
-        return None;
-    }
     let status = ThermalStatus::from_u8(STATUS.load(Ordering::Acquire));
-    pressure().fps_cap_for(status)
+    let cap = pressure().fps_cap_for(status)?;
+    crate::rustudio_settings::fps_lowered_when_hot().then_some(cap)
 }
 
 /// Consumes a pending one-shot loose-cache trim triggered by escalating into
@@ -778,6 +777,27 @@ mod tests {
         assert_eq!(ThermalPressure::Moderate.render_dpr_cap(), Some(1.5));
         assert_eq!(ThermalPressure::Severe.render_dpr_cap(), Some(1.25));
         assert_eq!(ThermalPressure::Critical.render_dpr_cap(), Some(1.0));
+    }
+
+    #[test]
+    fn the_hot_frame_limit_can_be_turned_off() {
+        use crate::rustudio_settings::set_choice;
+        // iOS serious (2) lowers quality/DPR without capping FPS at 30.
+        on_ios_thermal_changed(2, false);
+        assert_eq!(pressure(), ThermalPressure::Moderate);
+        assert_eq!(fps_cap(), None);
+        // iOS critical (3) caps FPS at 30 unless fps_when_hot is turned off.
+        on_ios_thermal_changed(3, false);
+        assert_eq!(pressure(), ThermalPressure::Critical);
+        assert_eq!(fps_cap(), Some(30.0));
+        set_choice("fps_when_hot", "usual", "30");
+        assert_eq!(fps_cap(), None);
+        // Only the frame rate: quality and resolution still go down.
+        assert_eq!(render_dpr_cap(), Some(1.0));
+        set_choice("fps_when_hot", "30", "30");
+        assert_eq!(fps_cap(), Some(30.0));
+        on_ios_thermal_changed(0, false);
+        assert_eq!(fps_cap(), None);
     }
 
     #[test]
