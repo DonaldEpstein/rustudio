@@ -1822,6 +1822,9 @@ fn see_out(c: vec3<f32>, w: f32, a: f32) -> vec4<f32> {
         if (a < 0.5) {
             discard;
         }
+        if (ENC_OUT) {
+            return vec4<f32>(scene_enc(c), 1.0);
+        }
         return vec4<f32>(c, 1.0);
     }
     if (ENC_OUT) {
@@ -1839,6 +1842,18 @@ fn fs_part(in: PartOut) -> @location(0) vec4<f32> {
 fn fs_part_enc(in: PartOut) -> @location(0) vec4<f32> {
     ENC_OUT = true;
     DITHER_OUT = true;
+    FRAG_XY = in.clip.xy;
+    return part_shade(in);
+}
+
+// Opaque foliage in the main view: solid where `fs_decal_depth` wrote depth
+// (alpha >= 0.5), nothing elsewhere. Blending the texel alpha showed trunks
+// through needle canopies.
+@fragment
+fn fs_part_enc_cutout(in: PartOut) -> @location(0) vec4<f32> {
+    ENC_OUT = true;
+    DITHER_OUT = true;
+    CUTOUT_OUT = 2u;
     FRAG_XY = in.clip.xy;
     return part_shade(in);
 }
@@ -1902,7 +1917,7 @@ fn part_shade_low(in: PartOut, base: vec3<f32>, alpha: f32, kind: f32, udx: vec2
         let emask = textureSampleGrad(emissive_tex, tex_sampler, euv, udx, udy).r;
         c += base * emask * pd.emissive;
     }
-    let see_through_neon = kind > 0.5 && kind < 1.5 && alpha < 0.999;
+    let see_through_neon = CUTOUT_OUT == 0u && kind > 0.5 && kind < 1.5 && alpha < 0.999;
     var visibility = 1.0;
     if (g.fog.z > 0.5) {
         let f = fog_amount(length(in_world - g.cam_pos.xyz));
@@ -2839,7 +2854,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         c = vec3<f32>(light_grid(in_world, n));
     }
     // Premultiplied (see-through parts blend One, OneMinusSrcAlpha).
-    let see_through_neon = kind > 0.5 && kind < 1.5 && alpha < 0.999;
+    let see_through_neon = CUTOUT_OUT == 0u && kind > 0.5 && kind < 1.5 && alpha < 0.999;
     // Fog (FogStart..FogEnd, FogColor); neon shader mixes Neon
     // toward the fog colour by the same visibility.
     var visibility = 1.0;

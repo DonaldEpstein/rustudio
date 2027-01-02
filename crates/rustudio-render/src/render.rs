@@ -7079,10 +7079,12 @@ struct ViewportPipelines {
     plain_spec: std::sync::Arc<std::sync::Mutex<HashMap<u32, Option<[wgpu::RenderPipeline; 2]>>>>,
     plain_src: (std::sync::Arc<String>, wgpu::PipelineLayout, wgpu::MultisampleState),
     transparent_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
+    foliage_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
     glass: std::sync::OnceLock<wgpu::RenderPipeline>,
     glass_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
     layered_glass: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
     transparent: std::sync::OnceLock<wgpu::RenderPipeline>,
+    foliage: std::sync::OnceLock<wgpu::RenderPipeline>,
     decal_depth: std::sync::OnceLock<wgpu::RenderPipeline>,
     decal_depth_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
     /// Decals and Textures: drawn one-sided (back-face culled) on the face's
@@ -7459,10 +7461,12 @@ impl ViewportPipelines {
             plain_spec: Default::default(),
             plain_src: (spec_base, part_layout, ms),
             transparent_culled: std::sync::OnceLock::new(),
+            foliage_culled: std::sync::OnceLock::new(),
             glass: std::sync::OnceLock::new(),
             glass_culled: std::sync::OnceLock::new(),
             layered_glass: Default::default(),
             transparent: std::sync::OnceLock::new(),
+            foliage: std::sync::OnceLock::new(),
             decal_depth: std::sync::OnceLock::new(),
             decal_depth_culled: std::sync::OnceLock::new(),
             decal_color: std::sync::OnceLock::new(),
@@ -7877,12 +7881,26 @@ impl ViewportPipelines {
         })
     }
 
+    fn foliage(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.foliage.get_or_init(|| {
+            let buffers = part_vertex_buffers();
+            self.make(device, "parts-foliage", "vs_part", "fs_part_enc_cutout", &buffers, wgpu::PrimitiveTopology::TriangleList, None, false, wgpu::CompareFunction::GreaterEqual, None)
+        })
+    }
+
     // See-through built-in shapes show their front faces only, as in
     // Studio (round 19: from inside a translucent part it draws nothing).
     fn transparent_culled(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.transparent_culled.get_or_init(|| {
             let buffers = part_vertex_buffers();
             self.make(device, "parts-transparent-culled", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING))
+        })
+    }
+
+    fn foliage_culled(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.foliage_culled.get_or_init(|| {
+            let buffers = part_vertex_buffers();
+            self.make(device, "parts-foliage_culled", "vs_part", "fs_part_enc_cutout", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), false, wgpu::CompareFunction::GreaterEqual, None)
         })
     }
 
@@ -16519,25 +16537,25 @@ impl Renderer {
             if has_cutout {
                 // Opaque SurfaceAppearance AlphaMode=Transparency (Cutout) parts:
                 // opaque texels (>= 0.5) wrote scene depth in decal_depth; color
-                // blends in Studio's sqrt-encoded scene (before split water/glass
+                // draws into Studio's sqrt-encoded scene (before split water/glass
                 // copy so foliage shows through glass and water).
                 unbind();
                 pass.set_bind_group(2, &target.glass_bg, &[]);
                 pass.set_vertex_buffer(1, self.static_buf.slice(..));
                 for r in static_ranges.iter().filter(|r| r.0 == Pass::Cutout) {
                     pass.set_pipeline(if self.culls_back(r.1 .0) {
-                        viewport.transparent_culled(device)
+                        viewport.foliage_culled(device)
                     } else {
-                        viewport.transparent(device)
+                        viewport.foliage(device)
                     });
                     draw(pass, r.1, r.2..r.3, r.4, calls);
                 }
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
                 for r in &cutout_runs {
                     pass.set_pipeline(if self.culls_back(r.0 .0) {
-                        viewport.transparent_culled(device)
+                        viewport.foliage_culled(device)
                     } else {
-                        viewport.transparent(device)
+                        viewport.foliage(device)
                     });
                     draw_scene_dynamic(pass, r.0, r.1..r.2, calls);
                 }
@@ -20498,6 +20516,7 @@ mod gles_shader_tests {
             for entry in [
                 "fs_part",
                 "fs_part_enc",
+                "fs_part_enc_cutout",
                 "fs_part_cutout_test",
                 "fs_part_opaque_low",
                 "fs_part_opaque_shadowed",
@@ -20684,6 +20703,7 @@ mod gles_shader_tests {
             for entry in [
                 "fs_part",
                 "fs_part_enc",
+                "fs_part_enc_cutout",
                 "fs_part_cutout_test",
                 "fs_part_opaque_low",
                 "fs_part_opaque_shadowed",
