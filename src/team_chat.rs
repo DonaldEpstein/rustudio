@@ -410,7 +410,7 @@ impl TeamChatState {
         egui::ScrollArea::vertical()
             .stick_to_bottom(true)
             .auto_shrink([false, false])
-            .max_height(ui.available_height().max(120.0))
+            .max_height((ui.available_height() - 36.0).max(120.0))
             .show(ui, |ui| {
                 if self.messages.is_empty() {
                     ui.weak("No messages yet.");
@@ -489,15 +489,20 @@ mod relay {
     use std::collections::HashMap;
     use std::io;
     use std::net::{TcpListener, TcpStream};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use rustudio_core::time::Instant;
     use tungstenite::handshake::server::{ErrorResponse, Request, Response};
     use tungstenite::http::header::AUTHORIZATION;
     use tungstenite::Message;
 
+    const MAX_TOTAL_CLIENTS: usize = 256;
+    const PEER_OUTBOX_CAP: usize = 256;
+    const OUTBOX_DRAIN_BATCH: usize = 64;
+
     struct Room {
-        clients: Vec<(u64, mpsc::Sender<ServerFrame>)>,
+        clients: Vec<(u64, mpsc::SyncSender<ServerFrame>)>,
         history: VecDeque<ChatMessage>,
     }
 
@@ -506,12 +511,42 @@ mod relay {
         rooms: Mutex<HashMap<(u64, u64), Room>>,
         next_client: AtomicU64,
         next_message: AtomicU64,
+        active_connections: AtomicUsize,
+    }
+
+    struct ConnGuard(Arc<Relay>);
+    impl Drop for ConnGuard {
+        fn drop(&mut self) {
+            self.0.active_connections.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    struct PeerGuard {
+        relay: Arc<Relay>,
+        key: (u64, u64),
+        client_id: u64,
+    }
+    impl Drop for PeerGuard {
+        fn drop(&mut self) {
+            remove_peer(&self.relay, self.key, self.client_id);
+        }
+    }
+
+    fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        diff == 0
     }
 
     struct Peer {
         user_id: u64,
         name: String,
-        rate_window: VecDeque<u64>,
+        rate_window: VecDeque<Instant>,
     }
 
     struct JoinFrame {
@@ -532,16 +567,26 @@ mod relay {
         for stream in listener.incoming() {
             match stream {
                 Ok(stream) => {
-                    let relay = relay.clone();
+                    let prev = relay.active_connections.fetch_add(1, Ordering::AcqRel);
+                    if prev >= MAX_TOTAL_CLIENTS {
+                        relay.active_connections.fetch_sub(1, Ordering::AcqRel);
+                        log::warn!("Team Chat relay at max connections ({MAX_TOTAL_CLIENTS}); rejecting peer");
+                        continue;
+                    }
+                    let guard = ConnGuard(relay.clone());
+                    let relay_c = relay.clone();
                     let token = token.to_string();
-                    std::thread::Builder::new()
+                    if let Err(error) = std::thread::Builder::new()
                         .name("rustudio-chat-peer".into())
                         .spawn(move || {
-                            if let Err(error) = serve_peer(stream, &token, relay) {
+                            let _guard = guard;
+                            if let Err(error) = serve_peer(stream, &token, relay_c) {
                                 log::debug!("Team Chat peer disconnected: {error}");
                             }
                         })
-                        .map_err(|error| format!("Could not start relay connection: {error}"))?;
+                    {
+                        log::warn!("Could not start relay peer thread: {error}");
+                    }
                 }
                 Err(error) => log::warn!("Team Chat accept failed: {error}"),
             }
@@ -551,8 +596,8 @@ mod relay {
 
     fn serve_peer(stream: TcpStream, token: &str, relay: Arc<Relay>) -> Result<(), String> {
         stream
-            .set_read_timeout(Some(Duration::from_millis(200)))
-            .map_err(|error| format!("Could not set relay read timeout: {error}"))?;
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|error| format!("Could not set relay handshake timeout: {error}"))?;
         stream
             .set_write_timeout(Some(Duration::from_secs(2)))
             .map_err(|error| format!("Could not set relay write timeout: {error}"))?;
@@ -568,7 +613,7 @@ mod relay {
                     .headers()
                     .get(AUTHORIZATION)
                     .and_then(|value| value.to_str().ok());
-                if supplied == Some(expected.as_str()) {
+                if supplied.is_some_and(|s| constant_time_eq(s.as_bytes(), expected.as_bytes())) {
                     Ok(response)
                 } else {
                     let error: ErrorResponse = tungstenite::http::Response::builder()
@@ -581,6 +626,10 @@ mod relay {
             Some(config),
         )
         .map_err(|error| format!("Team Chat authorization failed: {error}"))?;
+        socket
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .map_err(|error| format!("Could not set relay read timeout: {error}"))?;
         serve_socket(socket, relay)
     }
 
@@ -601,9 +650,9 @@ mod relay {
             }
         };
         let client_id = relay.next_client.fetch_add(1, Ordering::Relaxed);
-        let (out_tx, out_rx) = mpsc::channel();
+        let (out_tx, out_rx) = mpsc::sync_channel(PEER_OUTBOX_CAP);
         let key = (join.universe, join.place);
-        {
+        let _peer_guard = {
             let mut rooms = relay
                 .rooms
                 .lock()
@@ -624,29 +673,24 @@ mod relay {
             }
             let history = room.history.iter().cloned().collect();
             room.clients.push((client_id, out_tx));
+            let guard = PeerGuard { relay: relay.clone(), key, client_id };
             drop(rooms);
-            if let Err(error) =
-                send_server_frame(&mut socket, &ServerFrame::History { messages: history })
-            {
-                remove_peer(&relay, key, client_id);
-                return Err(error);
-            }
-        }
+            send_server_frame(&mut socket, &ServerFrame::History { messages: history })?;
+            guard
+        };
 
         let mut peer = Peer {
             user_id: join.user_id,
             name: join.name,
             rate_window: VecDeque::new(),
         };
-        let result = loop {
-            match out_rx.try_recv() {
-                Ok(frame) => {
-                    if let Err(error) = send_server_frame(&mut socket, &frame) {
-                        break Err(error);
-                    }
+        loop {
+            for _ in 0..OUTBOX_DRAIN_BATCH {
+                match out_rx.try_recv() {
+                    Ok(frame) => send_server_frame(&mut socket, &frame)?,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => break Ok(()),
             }
 
             match socket.read() {
@@ -698,27 +742,24 @@ mod relay {
                 Ok(Message::Ping(payload)) => socket
                     .send(Message::Pong(payload))
                     .map_err(|error| format!("Team Chat write failed: {error}"))?,
-                Ok(Message::Close(_)) => break Ok(()),
+                Ok(Message::Close(_)) => return Ok(()),
                 Ok(_) => {}
                 Err(tungstenite::Error::Io(error)) if is_timeout(&error) => {}
                 Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
-                    break Ok(())
+                    return Ok(())
                 }
                 Err(tungstenite::Error::Protocol(
                     tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
-                )) => break Ok(()),
-                Err(error) => break Err(format!("Team Chat read failed: {error}")),
+                )) => return Ok(()),
+                Err(error) => return Err(format!("Team Chat read failed: {error}")),
             }
-        };
-
-        remove_peer(&relay, key, client_id);
-        result
+        }
     }
 
     fn read_join(socket: &mut tungstenite::WebSocket<TcpStream>) -> Result<JoinFrame, String> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if std::time::Instant::now() >= deadline {
+            if Instant::now() >= deadline {
                 return Err("Team Chat join timed out.".into());
             }
             match socket.read() {
@@ -774,7 +815,7 @@ mod relay {
             room.history.pop_front();
         }
         room.clients.retain(|(_, tx)| {
-            tx.send(ServerFrame::Message {
+            tx.try_send(ServerFrame::Message {
                 message: message.clone(),
             })
             .is_ok()
@@ -793,14 +834,11 @@ mod relay {
         }
     }
 
-    fn take_rate_slot(window: &mut VecDeque<u64>) -> bool {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+    fn take_rate_slot(window: &mut VecDeque<Instant>) -> bool {
+        let now = Instant::now();
         while window
             .front()
-            .is_some_and(|time| now.saturating_sub(*time) >= 10)
+            .is_some_and(|time| now.saturating_duration_since(*time) >= Duration::from_secs(10))
         {
             window.pop_front();
         }
@@ -838,8 +876,8 @@ mod relay {
             let relay = Relay::default();
             let room_key = (100, 200);
             let other_key = (100, 201);
-            let (sender, receiver) = mpsc::channel();
-            let (other_sender, other_receiver) = mpsc::channel();
+            let (sender, receiver) = mpsc::sync_channel(PEER_OUTBOX_CAP);
+            let (other_sender, other_receiver) = mpsc::sync_channel(PEER_OUTBOX_CAP);
             {
                 let mut rooms = relay.rooms.lock().unwrap();
                 rooms.insert(
