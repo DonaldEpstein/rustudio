@@ -8133,6 +8133,31 @@ mod saved_terrain_tests {
     }
 
     #[test]
+    fn write_live_terrain_keeps_custom_material_slots() {
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        use rustudio_core::terrain::Voxels;
+        use rustudio_net::replicator::{TerrainChunk, TerrainRun};
+
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let ws = dom.insert(dom.root_ref(), InstanceBuilder::new("Workspace"));
+        let terrain = dom.insert(ws, InstanceBuilder::new("Terrain"));
+        // Slot 63 has no `Terrain.Materials` entry at all: the worst case.
+        let chunk = TerrainChunk {
+            mode: None,
+            origin: [0, 0, 0],
+            size_log2: 2,
+            lod: 0,
+            runs: vec![TerrainRun { length: 64, material: 63, occupancy: 255, water: 0 }],
+            boxes: Vec::new(),
+        };
+        let (mut lods, mut shared) = (Default::default(), None);
+        let inst = dom.get_by_ref_mut(terrain).unwrap();
+        assert_eq!(crate::live_sync::write_live_terrain(inst, &mut lods, &mut shared, vec![chunk]), 1);
+        let grid = Voxels::from_dom(&dom).unwrap().unwrap();
+        assert_eq!(grid.get_raw([3, 3, 3]), (63, 255, 0));
+    }
+
+    #[test]
     fn smooth_grid_comes_from_the_saved_place() {
         let mut v = rustudio_core::terrain::Voxels::empty();
         let grass = rustudio_core::terrain::material_index("Grass").unwrap();
