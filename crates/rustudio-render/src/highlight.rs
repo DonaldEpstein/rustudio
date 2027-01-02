@@ -763,8 +763,10 @@ impl HighlightPass {
                         // mobile GPUs, retaining texels outside this pass's
                         // scissor rectangle can leave the previous outline in
                         // the separable distance transform and composite pass.
+                        // Clear to WHITE (1.0 = distance 255 = no outline hit);
+                        // TRANSPARENT (0.0) represents distance 0 (on the edge).
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
                             store: wgpu::StoreOp::Store,
                         },
                     })],
